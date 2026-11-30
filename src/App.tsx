@@ -13,6 +13,7 @@ const ComposeModal = lazy(() =>
   import("@/components/ComposeModal").then((m) => ({ default: m.ComposeModal }))
 );
 import { AddAccountModal } from "@/components/AddAccountModal";
+import { FirstRunTour } from "@/components/FirstRunTour";
 const SettingsModal = lazy(() =>
   import("@/components/SettingsModal").then((m) => ({
     default: m.SettingsModal,
@@ -297,6 +298,7 @@ export function App() {
           </Suspense>
 
           <MailConfirmation />
+          <FirstRunTour />
           <Toaster
             position="bottom-right"
             richColors

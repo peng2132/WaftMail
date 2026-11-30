@@ -139,6 +139,7 @@ export function Sidebar() {
 
   return (
     <motion.aside
+      data-tour="sidebar"
       initial={false}
       animate={{ width: sidebarCollapsed ? 64 : 220 }}
       transition={SPRING_GENTLE}
@@ -323,6 +324,7 @@ export function Sidebar() {
         {/* 逐封待处理入口 */}
         <button
           type="button"
+          data-tour="flow"
           onClick={() => setViewMode("flow")}
           title={sidebarCollapsed ? uiText("待处理") : undefined}
           className={cn(
@@ -494,6 +496,7 @@ export function Sidebar() {
           <>
             <button
               type="button"
+              data-tour="add-account"
               onClick={() => setAddAccountOpen(true)}
               className="flex items-center gap-1.5 rounded-lg px-2 py-1 text-[11.5px] font-medium text-[var(--waftmail-ink-2)] hover:bg-[var(--waftmail-wash)] hover:text-[var(--waftmail-ink)] press-scale cursor-default"
             >

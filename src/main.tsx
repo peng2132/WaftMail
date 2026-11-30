@@ -3,6 +3,8 @@ import { Component, StrictMode, useEffect, useState, type ErrorInfo, type ReactN
 import { createRoot } from "react-dom/client";
 import App from "./App";
 import { api, type StartupIssue } from "@/lib/tauri";
+import { installIntroDevTools, startLaunchIntro } from "@/lib/launchIntro";
+import { forgetFirstRun, useFirstRun } from "@/lib/firstRun";
 import "./styles/index.css";
 
 interface ErrorBoundaryState {
@@ -80,6 +82,12 @@ function StartupGate() {
     </main>
   );
 }
+
+// The first time Waft is opened on this computer it greets the newcomer; the guided
+// tour follows once they choose to enter.
+const firstRun = useFirstRun.getState();
+if (firstRun.phase === "intro") startLaunchIntro(firstRun.finishIntro);
+if (import.meta.env.DEV) installIntroDevTools(forgetFirstRun);
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

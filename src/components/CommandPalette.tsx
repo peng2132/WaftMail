@@ -16,10 +16,12 @@ import {
   Paperclip,
   ListTodo,
   Loader2,
+  Compass,
 } from "lucide-react";
 import { useWaftmailSelect } from "@/store/useWaftmailStore";
 import { SPRING_GENTLE, TRANSITION_FAST } from "@/lib/motion";
 import { api } from "@/lib/tauri";
+import { useFirstRun } from "@/lib/firstRun";
 import type { SearchResultItem } from "@/types/mail";
 import { PressButton } from "@/components/motion/PressButton";
 
@@ -380,6 +382,13 @@ export function CommandPalette() {
                   >
                     <Plus className="w-4 h-4 text-[var(--waftmail-accent)]" />
                     <span>{uiText("添加新邮箱账号")}</span>
+                  </Command.Item>
+                  <Command.Item
+                    onSelect={() => runAndClose(() => useFirstRun.getState().replayTour())}
+                    className="flex items-center gap-2.5 rounded-xl px-3 py-2 text-[13px] text-[var(--waftmail-ink)] transition-colors aria-selected:bg-[var(--waftmail-wash)] cursor-default"
+                  >
+                    <Compass className="w-4 h-4 text-[var(--waftmail-ink-2)]" />
+                    <span>{uiText("新手引导")}</span>
                   </Command.Item>
                   <Command.Item
                     onSelect={() => runAndClose(() => setSettingsOpen(true))}

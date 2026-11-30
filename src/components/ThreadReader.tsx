@@ -693,7 +693,7 @@ export const ThreadReader = memo(function ThreadReader({
 
   if (!activeDetail) {
     return (
-      <section className="h-full flex-1 flex flex-col bg-[var(--waftmail-paper)] min-w-0 overflow-hidden">
+      <section data-tour="reader" className="h-full flex-1 flex flex-col bg-[var(--waftmail-paper)] min-w-0 overflow-hidden">
         <div
           data-tauri-drag-region
           className="h-[52px] shrink-0 px-4 flex items-center justify-between gap-2"
@@ -970,7 +970,7 @@ export const ThreadReader = memo(function ThreadReader({
   );
 
   return (
-    <section className="relative h-full flex-1 flex flex-col bg-[var(--waftmail-paper)] min-w-0 overflow-hidden">
+    <section data-tour="reader" className="relative h-full flex-1 flex flex-col bg-[var(--waftmail-paper)] min-w-0 overflow-hidden">
       {/* Apple Mail Tahoe Liquid Glass Top Toolbar */}
       <div
         data-tauri-drag-region

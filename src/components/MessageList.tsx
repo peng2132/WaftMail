@@ -638,7 +638,7 @@ export const MessageList = memo(function MessageList() {
   const firstLoad = threads.length === 0 && listStatus === "loading";
 
   return (
-    <section className="h-full flex flex-col border-r border-[var(--waftmail-border)] bg-[var(--waftmail-list-bg)] min-w-0">
+    <section data-tour="list" className="h-full flex flex-col border-r border-[var(--waftmail-border)] bg-[var(--waftmail-list-bg)] min-w-0">
       {/* Integrated 52px Draggable Header */}
       <div
         data-tauri-drag-region
