@@ -1,5 +1,6 @@
 pub mod schema;
 pub mod seed;
+pub mod triage;
 
 use crate::credentials::{load_ai_api_key, load_translation_api_key, local_ai};
 use crate::models::{
@@ -1290,10 +1291,14 @@ impl Database {
         }
         // Recompute thread aggregates
         recompute_thread_aggregates(&conn, &thread_id, &input.labels)?;
+        // A new message changes what the decision model's conclusion about the conversation
+        // refers to (and a reply of the user's own settles "needs a reply").
+        triage::refresh_thread_triage(conn, &thread_id)?;
 
         let previous_thread = previous.map(|(_, old)| old).filter(|old| old != &thread_id);
         if let Some(old) = &previous_thread {
             recompute_thread_aggregates(conn, old, &[])?;
+            triage::refresh_thread_triage(conn, old)?;
         }
         Ok((thread_id, previous_thread))
     }
@@ -1595,9 +1600,28 @@ impl Database {
         limit: i64,
         before: Option<&ThreadCursor>,
     ) -> Result<Vec<ThreadSummary>, String> {
+        self.list_threads_triaged(
+            account_id, folder_role, folder_id, only_unread, has_attachment, limit, before, None,
+        )
+    }
+
+    /// `list_threads`, optionally narrowed to conversations that need a reply or belong to
+    /// one category (what the decision model concluded; see `db::triage`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_threads_triaged(
+        &self,
+        account_id: Option<&str>,
+        folder_role: &str,
+        folder_id: Option<&str>,
+        only_unread: bool,
+        has_attachment: bool,
+        limit: i64,
+        before: Option<&ThreadCursor>,
+        triage: Option<&triage::TriageFilter>,
+    ) -> Result<Vec<ThreadSummary>, String> {
         let conn = self.read.lock().map_err(|e| e.to_string())?;
-        let (sql, bind_values) = thread_list_query(
-            account_id, folder_role, folder_id, only_unread, has_attachment, limit, before,
+        let (sql, bind_values) = thread_list_query_triaged(
+            account_id, folder_role, folder_id, only_unread, has_attachment, limit, before, triage,
         );
         let only_spam = i64::from(folder_role == "spam");
 
@@ -1645,6 +1669,7 @@ impl Database {
 }
 
 /// The statement behind a thread list and the values it is run with.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn thread_list_query(
     account_id: Option<&str>,
@@ -1655,8 +1680,35 @@ pub(crate) fn thread_list_query(
     limit: i64,
     before: Option<&ThreadCursor>,
 ) -> (String, Vec<rusqlite::types::Value>) {
+    thread_list_query_triaged(
+        account_id, folder_role, folder_id, only_unread, has_attachment, limit, before, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn thread_list_query_triaged(
+    account_id: Option<&str>,
+    folder_role: &str,
+    folder_id: Option<&str>,
+    only_unread: bool,
+    has_attachment: bool,
+    limit: i64,
+    before: Option<&ThreadCursor>,
+    triage: Option<&triage::TriageFilter>,
+) -> (String, Vec<rusqlite::types::Value>) {
         let (mut conditions, mut bind_values) =
             thread_scope_filter(account_id, folder_role, folder_id, only_unread, has_attachment);
+        match triage {
+            Some(triage::TriageFilter::NeedsReply) => {
+                conditions.push("t.triage_reply >= ?".to_string());
+                bind_values.push(triage::REPLY_THRESHOLD.into());
+            }
+            Some(triage::TriageFilter::Category(category)) => {
+                conditions.push("t.triage_category = ?".to_string());
+                bind_values.push(category.clone().into());
+            }
+            None => {}
+        }
 
         let only_spam = i64::from(folder_role == "spam");
         if let Some(cursor) = before {

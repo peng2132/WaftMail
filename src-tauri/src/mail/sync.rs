@@ -555,6 +555,8 @@ async fn sync_locked(app: &AppHandle, db: &Database, account_id: &str) -> Result
     };
     // Publish unannounced commits even if the provider failed partway through the sync.
     emit_data_changes(app, db);
+    // New inbox mail is handed to the decision model, if the user has one turned on.
+    crate::decision::schedule(app, db);
     result
 }
 

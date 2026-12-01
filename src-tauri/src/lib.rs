@@ -3,12 +3,15 @@ pub mod commands;
 mod compose_window;
 pub mod credentials;
 pub mod db;
+pub mod decision;
 mod desktop_update;
 mod http;
 pub mod mail;
 pub mod models;
 #[cfg(test)]
 mod perf_tests;
+#[cfg(test)]
+mod decision_tests;
 pub mod privacy;
 pub mod providers;
 #[cfg(test)]
@@ -237,6 +240,13 @@ pub fn run() {
             }
 
             tauri::async_runtime::spawn(mail::sync::background_sync(app.handle().clone(), db.clone()));
+            // Mail that arrived while the decision model was off or unreachable is caught up
+            // on shortly after launch.
+            let (decision_app, decision_db) = (app.handle().clone(), db.clone());
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                decision::schedule(&decision_app, &decision_db);
+            });
 
             app.manage(AppState { db });
             Ok(())
@@ -249,6 +259,12 @@ pub fn run() {
             desktop_update::reserve_desktop_update,
             desktop_update::release_desktop_update,
             desktop_update::restart_after_update,
+            commands::get_decision_config,
+            commands::save_decision_config,
+            commands::test_decision_connection,
+            commands::decision_check_draft,
+            commands::get_message_triage,
+            commands::get_triage_counts,
             commands::list_provider_presets,
             commands::discover_email_autoconfig,
             commands::get_domain_icon,

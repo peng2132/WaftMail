@@ -403,8 +403,10 @@ pub fn list_threads(
     has_attachment: bool,
     limit: Option<i64>,
     before: Option<ThreadCursor>,
+    triage: Option<String>,
 ) -> Result<Vec<ThreadSummary>, String> {
-    state.db.list_threads(
+    let triage = crate::db::triage::TriageFilter::parse(triage.as_deref());
+    state.db.list_threads_triaged(
         account_id.as_deref(),
         &folder_role,
         folder_id.as_deref(),
@@ -412,7 +414,144 @@ pub fn list_threads(
         has_attachment,
         limit.unwrap_or(150),
         before.as_ref(),
+        triage.as_ref(),
     )
+}
+
+// ---- The optional decision model (see `decision.rs`) ----
+
+#[tauri::command(async)]
+pub fn get_decision_config(
+    state: State<'_, AppState>,
+) -> Result<crate::decision::DecisionConfig, String> {
+    state.db.get_decision_config()
+}
+
+/// The settings as they would be saved: a known provider keeps its own address and wire
+/// format, whatever the request says; only a custom service chooses them.
+pub(crate) fn decision_config_from(
+    req: &crate::decision::SaveDecisionConfigRequest,
+) -> Result<crate::decision::DecisionConfig, String> {
+    let known = crate::decision::PROVIDERS.iter().find(|p| p.id == req.provider);
+    let (base_url, protocol) = match known {
+        // Alibaba Cloud's address contains the user's workspace id. Anything that is not
+        // one of its own hosts is refused; an unfinished entry can be kept while off.
+        Some(provider) if provider.id == "aliyun" => (
+            match crate::decision::aliyun_endpoint(&req.base_url) {
+                Some(address) => address,
+                None if !req.enabled => String::new(),
+                None => return Err("请填写阿里云百炼的业务空间 ID".into()),
+            },
+            provider.protocol.to_owned(),
+        ),
+        Some(provider) => (provider.base_url.to_owned(), provider.protocol.to_owned()),
+        None if req.provider == "custom" => (
+            req.base_url.trim().to_owned(),
+            if req.protocol == "systemone" { "systemone" } else { "chat" }.to_owned(),
+        ),
+        None => return Err("未知的决策模型服务".into()),
+    };
+    if req.enabled || !base_url.is_empty() {
+        ai_endpoint(&base_url).map_err(|_| "决策模型的服务地址无效，需使用 HTTPS（本机服务可用 HTTP）".to_string())?;
+    }
+    let model = match (req.model.trim(), known) {
+        ("", Some(provider)) => provider.model.to_owned(),
+        (model, _) => model.to_owned(),
+    };
+    Ok(crate::decision::DecisionConfig {
+        enabled: req.enabled,
+        provider: req.provider.clone(),
+        base_url,
+        model,
+        protocol,
+        reply: req.reply,
+        categories: req.categories,
+        send_check: req.send_check,
+        phishing: req.phishing,
+        has_api_key: false,
+    })
+}
+
+#[tauri::command(async)]
+pub fn save_decision_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    req: crate::decision::SaveDecisionConfigRequest,
+) -> Result<crate::decision::DecisionConfig, String> {
+    use crate::credentials::{delete_decision_api_key, load_decision_api_key, save_decision_api_key};
+    let mut cfg = decision_config_from(&req)?;
+    if let Some(key) = req.api_key.as_deref() {
+        if !cfg.base_url.is_empty() {
+            if key.trim().is_empty() {
+                delete_decision_api_key(&cfg.provider, &cfg.base_url)?;
+            } else {
+                save_decision_api_key(&cfg.provider, &cfg.base_url, key.trim())?;
+            }
+        }
+    }
+    cfg.has_api_key = load_decision_api_key(&cfg.provider, &cfg.base_url).is_some();
+    state.db.save_decision_config(&cfg)?;
+    // Turning it on (or changing what it does) starts on the newest inbox mail right away.
+    crate::decision::schedule(&app, &state.db);
+    let _ = app.emit("waftmail://data-changed", ());
+    Ok(cfg)
+}
+
+#[tauri::command]
+pub async fn test_decision_connection(
+    req: crate::decision::SaveDecisionConfigRequest,
+) -> AiTestResult {
+    let cfg = match decision_config_from(&req) {
+        Ok(cfg) => cfg,
+        Err(message) => return AiTestResult { ok: false, message, latency_ms: 0 },
+    };
+    let key = match req.api_key {
+        Some(key) if !key.trim().is_empty() => Some(key),
+        _ => crate::credentials::load_decision_api_key(&cfg.provider, &cfg.base_url),
+    };
+    crate::decision::test_connection(&cfg, key.as_deref()).await
+}
+
+/// How likely the draft is to mention an attachment, or `None` when the decision model is
+/// off, not asked to check drafts, or did not answer in time. Sending never fails on this.
+#[tauri::command]
+pub async fn decision_check_draft(
+    state: State<'_, AppState>,
+    subject: String,
+    text: String,
+) -> Result<Option<f64>, String> {
+    let cfg = state.db.get_decision_config()?;
+    if !cfg.usable() || !cfg.send_check || text.trim().is_empty() {
+        return Ok(None);
+    }
+    let key = crate::credentials::load_decision_api_key(&cfg.provider, &cfg.base_url);
+    Ok(crate::decision::draft_mentions_attachment(&cfg, key.as_deref(), &subject, &text)
+        .await
+        .ok())
+}
+
+#[tauri::command(async)]
+pub fn get_message_triage(
+    state: State<'_, AppState>,
+    message_id: String,
+) -> Result<Option<crate::db::triage::MessageTriage>, String> {
+    state.db.message_triage(&message_id)
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriageCounts {
+    reply: i64,
+    categories: std::collections::BTreeMap<String, i64>,
+}
+
+#[tauri::command(async)]
+pub fn get_triage_counts(
+    state: State<'_, AppState>,
+    account_id: Option<String>,
+) -> Result<TriageCounts, String> {
+    let (reply, categories) = state.db.triage_counts(account_id.as_deref())?;
+    Ok(TriageCounts { reply, categories: categories.into_iter().collect() })
 }
 
 #[tauri::command(async)]

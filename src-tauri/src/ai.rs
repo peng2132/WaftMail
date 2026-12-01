@@ -223,7 +223,7 @@ pub(crate) fn security_review_key(cfg: &AiConfig) -> String {
     format!("{:x}", Sha256::digest(context.join("\0").as_bytes()))
 }
 
-fn mask_security_excerpt(raw: &str, limit: usize) -> String {
+pub(crate) fn mask_security_excerpt(raw: &str, limit: usize) -> String {
     static PRIVATE_TEXT: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
         regex::Regex::new(
             r#"(?i)https?://[^\s<>"']+|[\w.+%-]+@[\w.-]+\.\p{L}{2,}|\p{Nd}{4,}|[A-Za-z0-9_-]{24,}"#,

@@ -318,6 +318,32 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         }
         tx.commit()?;
     }
+    if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 7 {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        if tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? < 7 {
+            // What the optional decision model (or a local rule) concluded about a message:
+            // its category, how likely it needs a reply, and anything that looks like
+            // phishing. The two thread columns repeat the conclusion for the conversation's
+            // latest incoming message so the list can filter on it. Nothing is stored here
+            // while the decision model is off.
+            tx.execute_batch(
+                "CREATE TABLE message_triage (
+                     message_id TEXT PRIMARY KEY NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                     body_version INTEGER NOT NULL,
+                     source TEXT NOT NULL,
+                     category TEXT,
+                     category_p REAL,
+                     reply_p REAL,
+                     phishing_json TEXT,
+                     decided_at INTEGER NOT NULL
+                 ) WITHOUT ROWID;
+                 ALTER TABLE threads ADD COLUMN triage_category TEXT;
+                 ALTER TABLE threads ADD COLUMN triage_reply REAL;",
+            )?;
+            tx.pragma_update(None, "user_version", 7)?;
+        }
+        tx.commit()?;
+    }
     Ok(())
 }
 
