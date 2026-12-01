@@ -1,7 +1,7 @@
 {
   "name": "waftmail",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.2.1",
   "license": "Apache-2.0",
   "packageManager": "pnpm@10.32.0",
   "type": "module",
@@ -10,6 +10,8 @@
     "build": "tsc && vite build",
     "tauri": "tauri",
     "test:i18n": "node --test tests/ui-localization.test.mjs",
+    "test:unit": "node --test \"tests/unit/*.test.mjs\"",
+    "test:browser": "node --test \"tests/browser/*.test.mjs\"",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

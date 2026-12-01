@@ -11,9 +11,12 @@ GitHub 的 `verify` 汇总 Apple 芯片 Mac、Windows x64 和 Linux x64 的检�
 ```sh
 pnpm install --frozen-lockfile
 pnpm test:i18n
+pnpm test:unit
 pnpm build
 cargo test --locked --manifest-path src-tauri/Cargo.toml
 ```
+
+`pnpm test:browser` 在真实的 WebKit 和 Chromium 里核对邮件正文的清洗、深色模式和时间显示。它使用本机已有的 Playwright 浏览器（`~/Library/Caches/ms-playwright`），找不到时跳过并说明。改到这些部分时在本机运行。
 
 ## 按改动范围验收
 
@@ -26,6 +29,7 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml
 | 写信、回复、转发或附件 | 核对实际发件账号、最终收件人、抄送与密送、转发附件字节和草稿恢复。验证取消、发送失败、结果未知和重试，检查重复发信。默认使用测试夹具。真实收发使用已授权的测试账号和测试收件人。 |
 | 邮件内容或链接安全 | 验证高风险内容被正确限制，普通邮件还能显示。测试外部图片、附件、被拦截地址和对应的用户提示。使用合成邮件与本地测试夹具。 |
 | SQLite、索引或数据迁移 | 验证空库安装和旧版样本升级。核对邮件、草稿、附件索引和账号关联。测试失败中断后再次启动，确认原数据及可恢复路径。 |
+| 同步、查询或渲染的速度 | 结果必须与改动前一致：用较慢但直接的做法算出同一份结果来对照（见 `src-tauri/src/perf_tests.rs` 和 `tests/unit/`），并核对列表查询的执行计划。改动前后各运行一次 `cargo test --release --manifest-path src-tauri/Cargo.toml perf_tests::bench -- --ignored --nocapture --test-threads=1`，记录存一封邮件和 20 万封邮箱下各列表的耗时。 |
 | 打包、版本或发版工作流 | 验证标签、版本、必过 CI、平台产物和校验文件。执行下面的发布候选验收。 |
 | macOS 或 Windows 应用内更新 | 使用签过名的两个测试版本，验证侧栏提示、版本说明、重启安装、失败恢复及数据保留。按照[自动更新验收](automatic-updates.md#实施与验收)分别记录两平台结果。 |
 | 图标或安装器品牌素材 | 用打包产物核对 macOS Finder 列表和图标视图、Dock、应用启动器和「关于」页。macOS 26 及以上使用 `Waft.icon` 编译的原生图标，旧系统使用 1024 像素画布上居中的 824 像素 ICNS 图标。两份资源都要入包。Windows 检查资源管理器、开始菜单、任务栏、窗口及安装器，覆盖 100%、125%、150% 和 200% 缩放。确认应用和 NSIS 的 ICO 包含各缩放档位。 |

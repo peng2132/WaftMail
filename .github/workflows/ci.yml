@@ -55,6 +55,8 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Verify interface translations
         run: pnpm test:i18n
+      - name: Run interface unit tests
+        run: pnpm test:unit
       - name: Check types and build frontend
         run: pnpm build
       - name: Run Rust tests
