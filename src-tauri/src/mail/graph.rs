@@ -2,6 +2,7 @@ use crate::db::{Database, UpsertMessageInput};
 use crate::models::{AttachmentInfo, ComposeRequest, Participant, SendOutcome, SendResponse};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use chrono::DateTime;
+use futures::StreamExt;
 use reqwest::Client;
 use serde::Deserialize;
 
@@ -111,13 +112,68 @@ pub(crate) async fn sync_graph_folders_at(
             role,
         );
     }
+    // The folders are listed first and read afterwards, so the inbox can go first: its mail
+    // used to wait behind every folder Outlook happened to list before it. Each folder keeps
+    // the position the listing gave it, and a listing that fails partway still reads the
+    // folders found up to that point before the error is returned, as it did before.
+    let mut listed: Vec<ListedFolder> = Vec::new();
+    let listing = list_graph_folders(db, account_id, access_token, base, client, &roles, &mut listed).await;
+    listed.sort_by_key(|folder| match folder.role {
+        "inbox" => 0,
+        "sent" => 1,
+        "drafts" => 2,
+        "archive" => 3,
+        "trash" => 4,
+        "spam" => 5,
+        _ => 10,
+    });
+    let mut visible_labels = Vec::new();
+    let mut total = 0;
+    let mut first_sync_error = None;
+    for folder in &listed {
+        if folder.role == "label" {
+            visible_labels.push(folder.local.clone());
+        }
+        match sync_graph_folder(db, account_id, access_token, &folder.id, &folder.local, folder.role, base).await {
+            Ok(count) => total += count,
+            Err(error) if first_sync_error.is_none() => first_sync_error = Some(error),
+            Err(_) => {}
+        }
+    }
+    listing?;
+    db.reconcile_provider_folders(
+        account_id,
+        &visible_labels,
+        crate::models::ProviderKind::Outlook,
+    )?;
+    if let Some(error) = first_sync_error {
+        return Err(error);
+    }
+    db.mark_account_synced(account_id)?;
+    Ok(total)
+}
+
+struct ListedFolder {
+    id: String,
+    local: String,
+    role: &'static str,
+}
+
+/// Walks the folder tree page by page, in the order the reads used to happen in, and stores
+/// each label folder with its position. Folders found before an error stay in `listed`.
+async fn list_graph_folders(
+    db: &Database,
+    account_id: &str,
+    access_token: &str,
+    base: &str,
+    client: &Client,
+    roles: &std::collections::HashMap<String, &'static str>,
+    listed: &mut Vec<ListedFolder>,
+) -> Result<(), String> {
     let mut pages = vec![format!(
         "{base}/me/mailFolders?$select=id,displayName,childFolderCount&$top=100"
     )];
     let mut visited = std::collections::HashSet::new();
-    let mut visible_labels = Vec::new();
-    let mut total = 0;
-    let mut first_sync_error = None;
     let mut order = 10;
     while let Some(url) = pages.pop() {
         if !visited.insert(url.clone()) {
@@ -152,33 +208,20 @@ pub(crate) async fn sync_graph_folders_at(
             } else {
                 format!("{account_id}:{role}")
             };
-            if role == "label" {
-                visible_labels.push(local.clone());
-            }
             order += 1;
-            match sync_graph_folder(db, account_id, access_token, id, &local, role, base).await {
-                Ok(count) => total += count,
-                Err(error) if first_sync_error.is_none() => first_sync_error = Some(error),
-                Err(_) => {}
-            }
+            listed.push(ListedFolder { id: id.to_owned(), local, role });
             if folder["childFolderCount"].as_u64().unwrap_or(0) > 0 {
                 pages.push(format!("{base}/me/mailFolders/{id}/childFolders?$select=id,displayName,childFolderCount&$top=100"));
             }
         }
     }
-    db.reconcile_provider_folders(
-        account_id,
-        &visible_labels,
-        crate::models::ProviderKind::Outlook,
-    )?;
-    if let Some(error) = first_sync_error {
-        return Err(error);
-    }
-    db.mark_account_synced(account_id)?;
-    Ok(total)
+    Ok(())
 }
 
 const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
+/// Outlook allows four requests at a time per mailbox; three leaves room for an action the
+/// user takes while a page is being read.
+const GRAPH_PARALLEL_LOOKUPS: usize = 3;
 const MESSAGE_FIELDS:&str="id,conversationId,subject,bodyPreview,receivedDateTime,isRead,isDraft,from,replyTo,toRecipients,ccRecipients,body,internetMessageId,internetMessageHeaders,flag,hasAttachments";
 
 fn graph_link(base: &str, link: &str) -> Result<String, String> {
@@ -227,12 +270,7 @@ pub(crate) async fn sync_graph_folder(
         if !visited.insert(url.clone()) {
             return Err("Outlook 返回了重复的分页游标".into());
         }
-        let get = |url: &str| {
-            client.get(url).bearer_auth(access_token).header(
-                "Prefer",
-                r#"IdType="ImmutableId", outlook.body-content-type="html""#,
-            )
-        };
+        let get = |url: &str| graph_get(client, access_token, url);
         let resp = get(&url)
             .timeout(std::time::Duration::from_secs(90))
             .send()
@@ -266,81 +304,27 @@ pub(crate) async fn sync_graph_folder(
             .json()
             .await
             .map_err(|e| e.to_string())?;
-        for mut m in delta.value {
-            stale.remove(&m.id);
-            if m.removed.is_some() {
-                db.remove_remote_message(account_id, &m.id, Some(&local_folder_id))?;
-                continue;
-            }
-            let url = format!("{base}/me/messages/{}", m.id);
-            if m.subject.is_none() || m.body.is_none() {
-                let resp = get(&url)
-                    .query(&[("$select", MESSAGE_FIELDS)])
-                    .timeout(std::time::Duration::from_secs(90))
-                    .send()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if resp.status() == 404 {
-                    db.remove_remote_message(account_id, &m.id, Some(&local_folder_id))?;
+        // What a message needs from the network (the full message when the page left it
+        // incomplete, and its attachment list) is fetched for a few messages at a time.
+        // `buffered` hands the results back in page order, so messages are still stored one
+        // by one in the order Outlook listed them, and a failure stops at the same message.
+        let mut lookups = futures::stream::iter(
+            delta
+                .value
+                .into_iter()
+                .map(|m| complete_graph_message(client, access_token, base, account_id, m)),
+        )
+        .buffered(GRAPH_PARALLEL_LOOKUPS);
+        while let Some(looked_up) = lookups.next().await {
+            let (m, attachments) = match looked_up? {
+                Completed::Gone(id) => {
+                    stale.remove(&id);
+                    db.remove_remote_message(account_id, &id, Some(&local_folder_id))?;
                     continue;
                 }
-                m = resp
-                    .error_for_status()
-                    .map_err(|e| e.to_string())?
-                    .json()
-                    .await
-                    .map_err(|e| e.to_string())?;
-            }
-            let mut attachments = Vec::new();
-            if m.has_attachments == Some(true)
-                || m.body
-                    .as_ref()
-                    .and_then(|b| b.content.as_deref())
-                    .is_some_and(|b| b.contains("cid:"))
-            {
-                let mut next = Some(format!(
-                    "{url}/attachments?$select=id,name,contentType,size,isInline"
-                ));
-                let mut attachment_pages = std::collections::HashSet::new();
-                while let Some(url) = next {
-                    if !attachment_pages.insert(url.clone()) {
-                        return Err("Outlook 附件分页发生循环".into());
-                    }
-                    let page: serde_json::Value = get(&url)
-                        .timeout(std::time::Duration::from_secs(90))
-                        .send()
-                        .await
-                        .and_then(|r| r.error_for_status())
-                        .map_err(|e| e.to_string())?
-                        .json()
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    for a in page["value"].as_array().ok_or("Outlook 附件列表缺失")? {
-                        attachments.push(AttachmentInfo {
-                            id: format!(
-                                "{account_id}:graph:{}:att:{}",
-                                m.id,
-                                a["id"].as_str().ok_or("Outlook 附件缺少编号")?
-                            ),
-                            message_id: format!("{account_id}:graph:{}", m.id),
-                            filename: a["name"].as_str().unwrap_or("attachment").into(),
-                            mime_type: a["contentType"]
-                                .as_str()
-                                .unwrap_or("application/octet-stream")
-                                .into(),
-                            size: a["size"].as_i64().unwrap_or(0),
-                            is_inline: a["isInline"].as_bool().unwrap_or(false),
-                            content_id: a["contentId"].as_str().map(String::from),
-                            local_path: None,
-                            preview_data_url: None,
-                        });
-                    }
-                    next = page["@odata.nextLink"]
-                        .as_str()
-                        .map(|l| graph_link(base, l))
-                        .transpose()?;
-                }
-            }
+                Completed::Message(m, attachments) => (*m, attachments),
+            };
+            stale.remove(&m.id);
             let from = m
                 .from
                 .map(|r| Participant {
@@ -432,6 +416,7 @@ pub(crate) async fn sync_graph_folder(
             })?;
             count += 1;
         }
+        drop(lookups);
 
         if let Some(next) = delta.next_link {
             url = graph_link(base, &next)?;
@@ -444,6 +429,102 @@ pub(crate) async fn sync_graph_folder(
         db.set_sync_cursor(account_id, &cursor_key, &link)?;
         return Ok(count);
     }
+}
+
+fn graph_get(client: &Client, access_token: &str, url: &str) -> reqwest::RequestBuilder {
+    client.get(url).bearer_auth(access_token).header(
+        "Prefer",
+        r#"IdType="ImmutableId", outlook.body-content-type="html""#,
+    )
+}
+
+enum Completed {
+    /// Deleted on the server (a tombstone in the page, or no longer there when asked for).
+    Gone(String),
+    Message(Box<GraphMessage>, Vec<AttachmentInfo>),
+}
+
+/// Everything about one message of a page that takes further requests.
+async fn complete_graph_message(
+    client: &Client,
+    access_token: &str,
+    base: &str,
+    account_id: &str,
+    mut m: GraphMessage,
+) -> Result<Completed, String> {
+    let get = |url: &str| graph_get(client, access_token, url);
+    if m.removed.is_some() {
+        return Ok(Completed::Gone(m.id));
+    }
+    let url = format!("{base}/me/messages/{}", m.id);
+    if m.subject.is_none() || m.body.is_none() {
+        let resp = get(&url)
+            .query(&[("$select", MESSAGE_FIELDS)])
+            .timeout(std::time::Duration::from_secs(90))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if resp.status() == 404 {
+            return Ok(Completed::Gone(m.id));
+        }
+        m = resp
+            .error_for_status()
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let mut attachments = Vec::new();
+    if m.has_attachments == Some(true)
+        || m.body
+            .as_ref()
+            .and_then(|b| b.content.as_deref())
+            .is_some_and(|b| b.contains("cid:"))
+    {
+        let mut next = Some(format!(
+            "{url}/attachments?$select=id,name,contentType,size,isInline"
+        ));
+        let mut attachment_pages = std::collections::HashSet::new();
+        while let Some(url) = next {
+            if !attachment_pages.insert(url.clone()) {
+                return Err("Outlook 附件分页发生循环".into());
+            }
+            let page: serde_json::Value = get(&url)
+                .timeout(std::time::Duration::from_secs(90))
+                .send()
+                .await
+                .and_then(|r| r.error_for_status())
+                .map_err(|e| e.to_string())?
+                .json()
+                .await
+                .map_err(|e| e.to_string())?;
+            for a in page["value"].as_array().ok_or("Outlook 附件列表缺失")? {
+                attachments.push(AttachmentInfo {
+                    id: format!(
+                        "{account_id}:graph:{}:att:{}",
+                        m.id,
+                        a["id"].as_str().ok_or("Outlook 附件缺少编号")?
+                    ),
+                    message_id: format!("{account_id}:graph:{}", m.id),
+                    filename: a["name"].as_str().unwrap_or("attachment").into(),
+                    mime_type: a["contentType"]
+                        .as_str()
+                        .unwrap_or("application/octet-stream")
+                        .into(),
+                    size: a["size"].as_i64().unwrap_or(0),
+                    is_inline: a["isInline"].as_bool().unwrap_or(false),
+                    content_id: a["contentId"].as_str().map(String::from),
+                    local_path: None,
+                    preview_data_url: None,
+                });
+            }
+            next = page["@odata.nextLink"]
+                .as_str()
+                .map(|l| graph_link(base, l))
+                .transpose()?;
+        }
+    }
+    Ok(Completed::Message(Box::new(m), attachments))
 }
 
 pub async fn apply_graph_action(

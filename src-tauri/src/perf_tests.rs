@@ -578,6 +578,204 @@ fn the_risk_backfill_reaches_every_message_and_announces_sparingly() {
     assert_eq!(announced, 0);
 }
 
+/// What the stand-in Outlook server saw: every path in arrival order, and how many
+/// attachment-list requests were open at the same moment.
+#[derive(Default)]
+struct Seen {
+    paths: std::sync::Mutex<Vec<String>>,
+    open: std::sync::atomic::AtomicUsize,
+    most_open: std::sync::atomic::AtomicUsize,
+}
+
+/// A localhost stand-in for Outlook. Attachment lists take a moment to answer, so requests
+/// made side by side overlap. Everything it serves is synthetic.
+async fn outlook_server(
+    answer: impl Fn(&str, &str) -> (u16, serde_json::Value) + Send + Sync + 'static,
+) -> (String, std::sync::Arc<Seen>, tokio::task::JoinHandle<()>) {
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let seen = std::sync::Arc::new(Seen::default());
+    let (root, log, answer) = (base.clone(), seen.clone(), std::sync::Arc::new(answer));
+    let task = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (root, log, answer) = (root.clone(), log.clone(), answer.clone());
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut buf = [0; 2048];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let request = String::from_utf8_lossy(&head).into_owned();
+                let path = request.split_whitespace().nth(1).unwrap().to_owned();
+                assert!(request.to_lowercase().contains("authorization: bearer fixture-token"));
+                log.paths.lock().unwrap().push(path.clone());
+                if path.contains("/attachments") {
+                    let open = log.open.fetch_add(1, Ordering::SeqCst) + 1;
+                    log.most_open.fetch_max(open, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                    log.open.fetch_sub(1, Ordering::SeqCst);
+                }
+                let (status, data) = answer(&path, &root);
+                let body = data.to_string();
+                let _ = socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            });
+        }
+    });
+    (base, seen, task)
+}
+
+fn outlook_message(id: &str, attachments: bool) -> serde_json::Value {
+    serde_json::json!({
+        "id": id, "conversationId": id, "subject": format!("Subject {id}"),
+        "body": {"contentType": "html", "content": format!("<p>body of {id}</p>")},
+        "receivedDateTime": "2026-01-02T03:04:05Z", "hasAttachments": attachments
+    })
+}
+
+#[tokio::test]
+async fn outlook_reads_the_inbox_first_and_keeps_each_folder_where_it_was_listed() {
+    use serde_json::json;
+    // Outlook lists the inbox third here, after a user folder and the junk folder.
+    let (base, seen, server) = outlook_server(|path, base| {
+        if path.contains("/messages/delta") {
+            let id = path.split('/').nth(3).unwrap();
+            (200, json!({"value": [outlook_message(&format!("mail-in-{id}"), false)],
+                         "@odata.deltaLink": format!("{base}/done-{id}")}))
+        } else if path.starts_with("/me/mailFolders?") {
+            (200, json!({"value": [
+                {"id": "zeta", "displayName": "Zeta", "childFolderCount": 0},
+                {"id": "junk-id", "displayName": "Junk Email", "childFolderCount": 0},
+                {"id": "in", "displayName": "Inbox", "childFolderCount": 0},
+                {"id": "alpha", "displayName": "Alpha", "childFolderCount": 0},
+            ]}))
+        } else if path.starts_with("/me/mailFolders/inbox?") {
+            (200, json!({"id": "in"}))
+        } else if path.starts_with("/me/mailFolders/junkemail?") {
+            (200, json!({"id": "junk-id"}))
+        } else {
+            (404, json!({}))
+        }
+    })
+    .await;
+    let db = Database::open_in_memory().unwrap();
+    let account = add_account(&db, "outlook");
+    let stored = crate::mail::graph::sync_graph_folders_at(&db, &account, "fixture-token", &base)
+        .await
+        .unwrap();
+    assert_eq!(stored, 4);
+
+    let read_order: Vec<String> = seen
+        .paths
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| p.contains("/messages/delta"))
+        .map(|p| p.split('/').nth(3).unwrap().to_owned())
+        .collect();
+    // Inbox first, then the junk folder, then the user's folders in the listed order.
+    assert_eq!(read_order, ["in", "junk-id", "zeta", "alpha"]);
+    // The folder list was read in full before any mail.
+    let paths = seen.paths.lock().unwrap().clone();
+    let first_mail = paths.iter().position(|p| p.contains("/messages/delta")).unwrap();
+    assert!(paths[..first_mail].iter().any(|p| p.starts_with("/me/mailFolders?")));
+
+    // Each folder keeps the position its place in the listing gave it.
+    let labels: Vec<(String, i64)> = db
+        .list_folders(Some(&account))
+        .unwrap()
+        .into_iter()
+        .filter(|f| f.role == "label")
+        .map(|f| (f.name, f.sort_order))
+        .collect();
+    assert_eq!(labels, [("Zeta".to_owned(), 10), ("Alpha".to_owned(), 13)]);
+    for (role, id) in [("inbox", "in"), ("spam", "junk-id")] {
+        let listed = db.list_threads(Some(&account), role, None, false, false, 10, None).unwrap();
+        assert_eq!(listed.len(), 1, "{role}");
+        assert_eq!(listed[0].subject, format!("Subject mail-in-{id}"));
+    }
+    assert_eq!(db.list_folders(Some(&account)).unwrap().iter().map(|f| f.total_count).sum::<i64>(), 4);
+    server.abort();
+}
+
+#[tokio::test]
+async fn outlook_looks_up_a_page_side_by_side_and_stores_it_in_page_order() {
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let broken = std::sync::Arc::new(AtomicBool::new(true));
+    let flag = broken.clone();
+    let ids = ["m1", "m2", "m3", "m4", "m5", "m6", "m7"];
+    let (base, seen, server) = outlook_server(move |path, base| {
+        if path.contains("/attachments") {
+            let id = path.split('/').nth(3).unwrap();
+            if id == "m4" && flag.load(Ordering::SeqCst) {
+                return (500, json!({}));
+            }
+            (200, json!({"value": [{"id": format!("file-{id}"), "name": format!("{id}.pdf"), "size": 4}]}))
+        } else if path.contains("/messages/delta") {
+            (200, json!({"value": ids.iter().map(|id| outlook_message(id, true)).collect::<Vec<_>>(),
+                         "@odata.deltaLink": format!("{base}/latest")}))
+        } else {
+            (200, json!({"value": [], "@odata.deltaLink": format!("{base}/latest")}))
+        }
+    })
+    .await;
+    let dir = scratch();
+    let path = dir.join("outlook.sqlite");
+    let db = Database::open(&path).unwrap();
+    let account = add_account(&db, "outlook");
+    let folder = format!("{account}:inbox");
+    let stored_order = || -> Vec<String> {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .prepare("SELECT provider_msg_id FROM messages ORDER BY rowid")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    let sync = || crate::mail::graph::sync_graph_folder(&db, &account, "fixture-token", "inbox", &folder, "inbox", &base);
+
+    // The fourth message cannot be completed: the three before it are stored, in order,
+    // nothing after it is, and the folder keeps no cursor so the next round starts over.
+    assert!(sync().await.is_err());
+    assert_eq!(stored_order(), ["m1", "m2", "m3"]);
+    assert!(db.get_sync_cursor(&account, "graph_delta:inbox").unwrap().is_none());
+
+    broken.store(false, Ordering::SeqCst);
+    assert_eq!(sync().await.unwrap(), 7);
+    assert_eq!(stored_order(), ids);
+    for id in ids {
+        let attachment = db
+            .get_attachment_for_open(&format!("{account}:graph:{id}:att:file-{id}"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(attachment.0.filename, format!("{id}.pdf"));
+    }
+    assert_eq!(db.get_sync_cursor(&account, "graph_delta:inbox").unwrap(), Some(format!("{base}/latest")));
+    // Requests overlapped, but never more than three at a time.
+    let most = seen.most_open.load(Ordering::SeqCst);
+    assert!((2..=3).contains(&most), "{most} attachment lists were open at once");
+    assert_eq!(sync().await.unwrap(), 0);
+    server.abort();
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn best_ms(mut run: impl FnMut()) -> f64 {
     (0..3)
         .map(|_| {
