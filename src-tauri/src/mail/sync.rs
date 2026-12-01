@@ -442,6 +442,7 @@ async fn sync_locked(app: &AppHandle, db: &Database, account_id: &str) -> Result
 
     let changes = db.track_sync_changes(account_id);
     let db = &changes;
+    let round_started = std::time::Instant::now();
     let work = tokio::time::timeout(std::time::Duration::from_secs(3600), async {
         // 1. Drain pending_ops first (refresh OAuth token if needed)
         let mut secret = load_secret(account_id)?;
@@ -524,6 +525,15 @@ async fn sync_locked(app: &AppHandle, db: &Database, account_id: &str) -> Result
     if let Err(e) = &res {
         note_rejected_password(db, &account, e);
     }
+    // How long a round takes and how much it stored, for anyone measuring sync speed
+    // (shown with RUST_LOG=waftmail_lib=debug). The account id is an opaque local id.
+    tracing::debug!(
+        account = account_id,
+        stored = res.as_ref().ok().copied().unwrap_or(0),
+        ok = res.is_ok(),
+        elapsed_ms = round_started.elapsed().as_millis() as u64,
+        "sync round finished"
+    );
 
     let after_pending = db.count_pending_ops(Some(account_id)).unwrap_or(0);
     let result = match res {

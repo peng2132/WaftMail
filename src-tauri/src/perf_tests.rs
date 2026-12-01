@@ -776,6 +776,112 @@ async fn outlook_looks_up_a_page_side_by_side_and_stores_it_in_page_order() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A scripted IMAP server that accepts flag changes and moves, every folder at version 10
+/// except "Renewed", which reports a different one. Returns the commands it received.
+fn action_server() -> (crate::mail::imap::BoxedStream, tokio::task::JoinHandle<Vec<String>>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (client, wire) = tokio::io::duplex(64 * 1024);
+    let task = tokio::spawn(async move {
+        let (read, mut write) = tokio::io::split(wire);
+        let mut lines = BufReader::new(read).lines();
+        let mut commands = Vec::new();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let (tag, cmd) = line.split_once(' ').unwrap();
+            commands.push(cmd.to_owned());
+            let mut reply = String::new();
+            if cmd.starts_with("SELECT ") {
+                let version = if cmd.contains("Renewed") { 11 } else { 10 };
+                reply.push_str(&format!("* 9 EXISTS\r\n* OK [UIDVALIDITY {version}] epoch\r\n* OK [UIDNEXT 99] next\r\n"));
+            } else if cmd == "CAPABILITY" {
+                reply.push_str("* CAPABILITY IMAP4rev1 MOVE UIDPLUS\r\n");
+            } else if cmd == "LOGOUT" {
+                reply.push_str("* BYE bye\r\n");
+            }
+            reply += &format!("{tag} OK done\r\n");
+            write.write_all(reply.as_bytes()).await.unwrap();
+            if cmd == "LOGOUT" {
+                break;
+            }
+        }
+        commands
+    });
+    (Box::new(client), task)
+}
+
+#[tokio::test]
+async fn a_run_of_flag_changes_selects_each_folder_once_and_moves_always_select() {
+    use crate::db::MutationOpPayload;
+    use crate::mail::imap::{apply_imap_action, ImapMoveContext, CHANGED_FOLDER};
+    let (stream, served) = action_server();
+    let mut session = async_imap::Client::new(stream)
+        .login("reader", "fixture")
+        .await
+        .map_err(|(err, _)| err)
+        .unwrap();
+    let db = Database::open_in_memory().unwrap();
+    let account = add_account(&db, "actions");
+    let op = |action: &str, folder: &str, uids: &[i64]| MutationOpPayload {
+        thread_id: "thread".into(),
+        action: action.into(),
+        uid_validities: [(folder.to_owned(), 10)].into(),
+        remote_uids: uids.iter().map(|uid| (folder.to_owned(), *uid)).collect(),
+        ..Default::default()
+    };
+    let mut moves = ImapMoveContext::default();
+    let mut started = false;
+    let steps = [
+        op("read", "INBOX", &[5]),
+        op("read", "INBOX", &[6, 7]),
+        op("star", "INBOX", &[6]),
+        op("read", "Projects", &[2]),
+        op("unread", "Projects", &[3]),
+        op("unstar", "INBOX", &[6]),
+    ];
+    for payload in &steps {
+        apply_imap_action(&mut session, &db, &account, "op", payload, None, &mut moves, &mut started)
+            .await
+            .unwrap();
+    }
+    assert!(!started);
+    // A folder whose version changed is refused whether it was just selected or not.
+    let stale = op("read", "Renewed", &[1]);
+    for _ in 0..2 {
+        let refused = apply_imap_action(&mut session, &db, &account, "op", &stale, None, &mut moves, &mut started).await;
+        assert_eq!(refused.unwrap_err(), CHANGED_FOLDER);
+    }
+    // A move selects its folder even right after a flag change in that same folder.
+    apply_imap_action(&mut session, &db, &account, "op", &op("read", "INBOX", &[8]), None, &mut moves, &mut started)
+        .await
+        .unwrap();
+    // (This move is not in the queue, so it stops before anything is moved.)
+    apply_imap_action(&mut session, &db, &account, "op", &op("move", "INBOX", &[8]), Some("Projects"), &mut moves, &mut started)
+        .await
+        .unwrap();
+    assert!(!started);
+    crate::mail::imap::close(Some(session)).await;
+    let commands = served.await.unwrap();
+    assert_eq!(
+        commands[1..],
+        [
+            "SELECT \"INBOX\"",
+            "UID STORE 5 +FLAGS.SILENT (\\Seen)",
+            "UID STORE 6,7 +FLAGS.SILENT (\\Seen)",
+            "UID STORE 6 +FLAGS.SILENT (\\Flagged)",
+            "SELECT \"Projects\"",
+            "UID STORE 2 +FLAGS.SILENT (\\Seen)",
+            "UID STORE 3 -FLAGS.SILENT (\\Seen)",
+            "SELECT \"INBOX\"",
+            "UID STORE 6 -FLAGS.SILENT (\\Flagged)",
+            "SELECT \"Renewed\"",
+            "SELECT \"INBOX\"",
+            "UID STORE 8 +FLAGS.SILENT (\\Seen)",
+            "CAPABILITY",
+            "SELECT \"INBOX\"",
+            "LOGOUT",
+        ]
+    );
+}
+
 fn best_ms(mut run: impl FnMut()) -> f64 {
     (0..3)
         .map(|_| {

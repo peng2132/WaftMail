@@ -688,6 +688,8 @@ pub(crate) const MOVE_OUTCOME_UNKNOWN: &str = "移动结果未核实。请先检
 pub(crate) struct ImapMoveContext {
     folders: Option<Vec<RemoteFolder>>,
     mode: Option<MoveMode>,
+    /// The folder currently selected on the session and the UIDVALIDITY it reported.
+    selected: Option<(String, Option<i64>)>,
 }
 
 /// Applies one queued change on a logged-in session. Discard the session after an error.
@@ -749,9 +751,22 @@ pub(crate) async fn apply_imap_action(
         by_folder.entry(folder.as_str()).or_default().push(*uid);
     }
     for (folder, uids) in by_folder {
-        let selected = session.select(folder).await.map_err(|e| e.to_string())?;
+        // Marking a run of messages read (or starred) queues one operation per conversation,
+        // usually all in the same folder. The folder selected for the previous flag change
+        // is still selected, with the version it reported then, so it is not selected again.
+        // Anything that moves mail always selects its folder afresh.
+        let validity = match &moves.selected {
+            Some((name, validity)) if flags.is_some() && name == folder => *validity,
+            _ => {
+                moves.selected = None;
+                let selected = session.select(folder).await.map_err(|e| e.to_string())?;
+                let validity = selected.uid_validity.map(i64::from);
+                moves.selected = Some((folder.to_owned(), validity));
+                validity
+            }
+        };
         let expected = payload.uid_validities.get(folder).copied().ok_or(CHANGED_FOLDER)?;
-        if expected == 0 || selected.uid_validity.map(i64::from) != Some(expected) {
+        if expected == 0 || validity != Some(expected) {
             return Err(CHANGED_FOLDER.into());
         }
         let uid_set = uids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
