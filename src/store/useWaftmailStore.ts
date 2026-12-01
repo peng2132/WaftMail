@@ -4,6 +4,7 @@ import { confirmMailAction } from "@/lib/mailConfirmation";
 import { destinationName, rememberMoveTarget, type MoveDestination } from "@/lib/moveTargets";
 import { jsonEqual } from "@/lib/jsonEqual";
 import { perfMark } from "@/lib/perf";
+import { effectiveTriageFilter } from "@/lib/triage";
 import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
 import { toast } from "sonner";
@@ -13,6 +14,7 @@ import { uiDiagnostic, applyUiLanguage, getUiLanguage, uiText } from "@/i18n";
 import type {
   Account,
   AiConfig,
+  DecisionConfig,
   AppSettings,
   ComposeDraft,
   FocusArea,
@@ -89,6 +91,10 @@ interface WaftmailState {
   settings: AppSettings;
   resolvedTheme: "light" | "dark";
   aiConfig: AiConfig | null;
+  /** The optional decision model's settings; null until loaded. */
+  decisionConfig: DecisionConfig | null;
+  /** "reply" or a category id: narrows the inbox to what the decision model concluded. */
+  triageFilter: string | null;
   translationConfig: TranslationConfig | null;
   syncStatus: Record<string, SyncStatusPayload>;
   openReply: (source: MessageDetail | string, mode: ReplyMode) => Promise<void>;
@@ -103,6 +109,8 @@ interface WaftmailState {
   setViewMode: (mode: "inbox" | "flow") => void;
   toggleFilterUnread: () => Promise<void>;
   toggleFilterAttachment: () => Promise<void>;
+  setTriageFilter: (filter: string | null) => Promise<void>;
+  setDecisionConfig: (cfg: DecisionConfig) => void;
   toggleSidebar: () => void;
   setListWidth: (w: number) => void;
   setViewportWidth: (w: number) => void;
@@ -410,6 +418,7 @@ function threadListQuery(state: WaftmailState) {
     folderId: state.activeFolderId,
     onlyUnread: state.onlyUnread,
     hasAttachment: state.hasAttachment,
+    triage: effectiveTriageFilter(state.decisionConfig, state.activeFolderRole, state.triageFilter),
   };
 }
 
@@ -654,6 +663,8 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
   settings: DEFAULT_SETTINGS,
   resolvedTheme: resolveThemeMode(DEFAULT_SETTINGS.theme),
   aiConfig: null,
+  decisionConfig: null,
+  triageFilter: null,
   translationConfig: null,
   syncStatus: {},
 
@@ -662,15 +673,16 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
     const threadsDone = get().refreshThreads().catch(() => {
       toast.error(uiText("暂时无法加载邮件正文，请稍后重试"));
     });
-    const [presets, aiConfig, translationConfig] = await Promise.all([
+    const [presets, aiConfig, translationConfig, decisionConfig] = await Promise.all([
       api.listProviderPresets(),
       api.getAiConfig().catch(() => null),
       api.getTranslationConfig().catch(() => null),
+      api.getDecisionConfig().catch(() => null),
       loadSettings().catch(() => { toast.error(uiText("无法读取设置，请稍后重试")); }),
       refreshAccounts(),
       refreshFolders(null),
     ]);
-    set({ presets, aiConfig, translationConfig });
+    set({ presets, aiConfig, translationConfig, decisionConfig });
     await threadsDone;
   },
 
@@ -880,6 +892,23 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
     ++listScopeVersion;
     set((s) => ({ hasAttachment: !s.hasAttachment }));
     await get().refreshThreads();
+  },
+
+  setTriageFilter: async (filter) => {
+    if (filter === get().triageFilter) return;
+    ++listScopeVersion;
+    set({ triageFilter: filter, listLimit: THREAD_PAGE_SIZE, selectedIds: [], selectionCursor: null });
+    await get().refreshThreads();
+  },
+
+  setDecisionConfig: (cfg) => {
+    const before = threadListQuery(get()).triage;
+    set({ decisionConfig: cfg });
+    // Turning the decision model off (or a filter's feature) lifts that filter at once.
+    if (threadListQuery(get()).triage !== before) {
+      ++listScopeVersion;
+      void get().refreshThreads().catch(() => {});
+    }
   },
 
   toggleSidebar: () => {

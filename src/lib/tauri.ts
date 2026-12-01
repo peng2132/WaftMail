@@ -4,6 +4,10 @@ import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import type {
   Account,
   AiConfig,
+  DecisionConfig,
+  MessageTriage,
+  SaveDecisionConfigRequest,
+  TriageCounts,
   AiPolishRequest,
   AiPolishResponse,
   AiReplyRequest,
@@ -128,6 +132,8 @@ export const api = {
     hasAttachment: boolean;
     limit?: number;
     before?: ThreadCursor;
+    /** "reply" or a category id: what the decision model concluded. */
+    triage?: string | null;
   }) =>
     invoke<ThreadSummary[]>("list_threads", {
       accountId: params.accountId ?? null,
@@ -137,6 +143,7 @@ export const api = {
       hasAttachment: params.hasAttachment,
       limit: params.limit ?? 150,
       before: params.before ?? null,
+      triage: params.triage ?? null,
     }),
   getThreadDetail: (threadId: string, spam = false) =>
     invoke<ThreadDetail | null>("get_thread_detail", { threadId, spam }),
@@ -205,6 +212,18 @@ export const api = {
       forceRefresh,
       useAi: useAi ?? null,
     }),
+  getDecisionConfig: () => invoke<DecisionConfig>("get_decision_config"),
+  saveDecisionConfig: (req: SaveDecisionConfigRequest) =>
+    invoke<DecisionConfig>("save_decision_config", { req }),
+  testDecisionConnection: (req: SaveDecisionConfigRequest) =>
+    invoke<AiTestResult>("test_decision_connection", { req }),
+  /** How likely the draft mentions an attachment; null when the decision model has no opinion. */
+  decisionCheckDraft: (subject: string, text: string) =>
+    invoke<number | null>("decision_check_draft", { subject, text }),
+  getMessageTriage: (messageId: string) =>
+    invoke<MessageTriage | null>("get_message_triage", { messageId }),
+  getTriageCounts: (accountId: string | null) =>
+    invoke<TriageCounts>("get_triage_counts", { accountId }),
   getAiConfig: () => invoke<AiConfig>("get_ai_config"),
   saveAiConfig: (req: SaveAiConfigRequest) =>
     invoke<AiConfig>("save_ai_config", { req }),

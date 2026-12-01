@@ -36,6 +36,7 @@ import { EASE_APPLE, TRANSITION_FAST } from "@/lib/motion";
 import { confirmMailAction } from "@/lib/mailConfirmation";
 import { composeWindowTitle, reportComposeFinished, requestSettings } from "@/lib/composeWindow";
 import { concernsRecipients, sendWarnings } from "@/lib/sendChecks";
+import { modelFlagsMissingAttachment } from "@/lib/triage";
 import { api } from "@/lib/tauri";
 import type {
   AiPolishResponse,
@@ -165,6 +166,8 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
   const [revision, setRevision] = useState(0);
   const [readingFiles, setReadingFiles] = useState(0);
   const attachmentInput = useRef<HTMLInputElement>(null);
+  // A second click on Send while the decision model is being asked does nothing.
+  const checkingDraft = useRef(false);
 
   const editor = useEditor({
     extensions: [
@@ -473,6 +476,22 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
       },
       accountEmail,
     });
+
+    // The keyword check only knows a few words for "attached". With a decision model
+    // turned on, it is asked whether the draft speaks of an attachment at all. It answers
+    // within moments or not at all, and no answer never holds the message back.
+    const alreadyWarned = warnings.some((w) => w.kind === "missingAttachment");
+    if (attachments.length === 0 && !alreadyWarned && textBody.trim()) {
+      if (checkingDraft.current) return;
+      checkingDraft.current = true;
+      const probability = await api.decisionCheckDraft(subject, textBody).catch(() => null);
+      checkingDraft.current = false;
+      if (submitting.current) return;
+      if (modelFlagsMissingAttachment(probability, attachments.length, alreadyWarned)) {
+        warnings.push({ kind: "missingAttachment" });
+      }
+    }
+
     if (warnings.length) {
       const recipients = concernsRecipients(warnings);
       const rows = recipients

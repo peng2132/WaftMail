@@ -599,7 +599,6 @@ fn a_known_service_keeps_its_own_address_and_a_custom_one_must_be_safe() {
         assert_eq!(decision_config_from(&request("aliyun", copied, "")).unwrap().base_url, workspace, "{copied}");
     }
     for refused in [
-        "",
         "https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone",
         "https://llm-x.cn-beijing.maas.aliyuncs.com.example.invalid/compatible-mode/v1/systemone",
         "https://example.invalid/compatible-mode/v1/systemone",
@@ -613,20 +612,26 @@ fn a_known_service_keeps_its_own_address_and_a_custom_one_must_be_safe() {
     ] {
         assert!(decision_config_from(&request("aliyun", refused, "")).is_err(), "{refused}");
     }
-    // Switched off, an unfinished Alibaba Cloud entry can be kept.
-    let mut unfinished = request("aliyun", "", "");
-    unfinished.enabled = false;
-    assert_eq!(decision_config_from(&unfinished).unwrap().base_url, "");
+    // An Alibaba Cloud entry without its address yet is kept, on or off, and asks nothing.
+    for enabled in [true, false] {
+        let mut unfinished = request("aliyun", " ", "");
+        unfinished.enabled = enabled;
+        let kept = decision_config_from(&unfinished).unwrap();
+        assert_eq!(kept.base_url, "");
+        assert!(!DecisionConfig { has_api_key: true, ..kept }.usable());
+    }
     let custom = decision_config_from(&request("custom", " https://llm.example.invalid/v1 ", "systemone")).unwrap();
     assert_eq!((custom.base_url.as_str(), custom.protocol.as_str()), ("https://llm.example.invalid/v1", "systemone"));
     assert_eq!(decision_config_from(&request("custom", "http://127.0.0.1:11434/v1", "anything")).unwrap().protocol, "chat");
     assert!(decision_config_from(&request("custom", "http://llm.example.invalid/v1", "chat")).is_err());
-    assert!(decision_config_from(&request("custom", "", "chat")).is_err());
     assert!(decision_config_from(&request("somewhere", "https://llm.example.invalid/v1", "chat")).is_err());
-    // Switched off, an unfinished custom entry can still be saved.
-    let mut off = request("custom", "", "chat");
-    off.enabled = false;
-    assert!(decision_config_from(&off).is_ok());
+    // The same for a custom service: no address yet, nothing asked.
+    for enabled in [true, false] {
+        let mut unfinished = request("custom", "", "chat");
+        unfinished.enabled = enabled;
+        let kept = decision_config_from(&unfinished).unwrap();
+        assert!(kept.base_url.is_empty() && !DecisionConfig { has_api_key: true, ..kept }.usable());
+    }
 }
 
 #[test]

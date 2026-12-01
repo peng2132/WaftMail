@@ -15,6 +15,7 @@ import {
 import { toast } from "sonner";
 import { api } from "@/lib/tauri";
 import { confirmMailAction } from "@/lib/mailConfirmation";
+import { DecisionPhishingHint } from "@/components/DecisionPhishingHint";
 import { useWaftmailSelect, useWaftmailStore } from "@/store/useWaftmailStore";
 import { useJsonStable } from "@/hooks/useJsonStable";
 import { PressButton } from "@/components/motion/PressButton";
@@ -457,6 +458,7 @@ export function SecurityCard({
         </div>
       )}
       {aiStatus && <span className="ml-2 text-xs text-[var(--waftmail-ink-3)]" role="status">{aiStatus}</span>}
+      <DecisionPhishingHint messageId={messageId} hidden={!expanded || message.isDraft} />
       {message.isSpam && (
         <button type="button" disabled={moving} onClick={() => void handleSpam(false)}
           className="ml-2 text-xs underline text-[var(--waftmail-accent-text)]">

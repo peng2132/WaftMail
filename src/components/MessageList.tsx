@@ -32,6 +32,8 @@ import { useWaftmailSelect, useWaftmailStore } from "@/store/useWaftmailStore";
 import { PressButton } from "@/components/motion/PressButton";
 import { AnimatedNumber } from "@/components/motion/AnimatedNumber";
 import { MailListError } from "@/components/MailListError";
+import { TriageChips } from "@/components/TriageChips";
+import { effectiveTriageFilter } from "@/lib/triage";
 import { AccountPasswordForm } from "@/components/AccountPasswordForm";
 import { SNOOZE_ICONS, SnoozePopover } from "@/components/SnoozePopover";
 import { rememberSnoozeChoice, snoozeChoices } from "@/lib/snooze";
@@ -568,6 +570,9 @@ export const MessageList = memo(function MessageList() {
     selectionCursor,
     onlyUnread,
     hasAttachment,
+    decisionConfig,
+    triageFilter,
+    setTriageFilter,
     settings,
     resolvedTheme,
     syncStatus,
@@ -599,6 +604,9 @@ export const MessageList = memo(function MessageList() {
     "selectionCursor",
     "onlyUnread",
     "hasAttachment",
+    "decisionConfig",
+    "triageFilter",
+    "setTriageFilter",
     "settings",
     "resolvedTheme",
     "syncStatus",
@@ -678,7 +686,9 @@ export const MessageList = memo(function MessageList() {
     signInAccount?.authMethod === "password" && passwordFormFor === signInAccount.id;
   const isSyncing = Boolean(syncingEntry);
   const isDark = resolvedTheme === "dark";
-  const filtersActive = onlyUnread || hasAttachment;
+  // What the decision model concluded can narrow the inbox as well (see TriageChips).
+  const triageActive = effectiveTriageFilter(decisionConfig, activeFolderRole, triageFilter) !== null;
+  const filtersActive = onlyUnread || hasAttachment || triageActive;
 
   // The virtualizer lays every row out again whenever this function is a new one, so it
   // is replaced only when a row's key or estimated height can differ: with the rows, and
@@ -786,8 +796,10 @@ export const MessageList = memo(function MessageList() {
       )
       .reduce((sum, f) => sum + f.unreadCount, 0);
   }, [folders, activeFolderId, activeFolderRole, activeAccountId]);
+  // "Mark all read" covers the whole folder; while a decision-model filter narrows the
+  // list it would mark mail that is not shown, so it is not offered then.
   const canMarkAllRead =
-    threads.some((t) => t.isUnread) || (!hasAttachment && folderUnread > 0);
+    !triageActive && (threads.some((t) => t.isUnread) || (!hasAttachment && folderUnread > 0));
 
   // On a narrow list, keep the icons and drop the words that would not fit.
   const chipRow = useRef<HTMLDivElement>(null);
@@ -802,6 +814,7 @@ export const MessageList = memo(function MessageList() {
   const clearFilters = () => {
     if (onlyUnread) void toggleFilterUnread();
     if (hasAttachment) void toggleFilterAttachment();
+    if (triageActive) void setTriageFilter(null);
   };
 
   const firstLoad = threads.length === 0 && listStatus === "loading";
@@ -879,10 +892,10 @@ export const MessageList = memo(function MessageList() {
             <button
               type="button"
               onClick={clearFilters}
-              aria-pressed={!onlyUnread && !hasAttachment}
+              aria-pressed={!filtersActive}
               className={cn(
                 "min-h-6 px-2.5 rounded-full text-[11px] font-medium transition-colors press-scale cursor-default",
-                !onlyUnread && !hasAttachment
+                !filtersActive
                   ? "bg-[var(--waftmail-wash-strong)] text-[var(--waftmail-ink)]"
                   : "text-[var(--waftmail-ink-3)] hover:bg-[var(--waftmail-wash)] hover:text-[var(--waftmail-ink-2)]"
               )}
@@ -915,6 +928,7 @@ export const MessageList = memo(function MessageList() {
             >
               {uiText("有附件")}
             </button>
+            <TriageChips />
           </div>
           {canMarkAllRead && (
             <>

@@ -412,6 +412,46 @@ export interface AiConfig {
   hasApiKey: boolean;
 }
 
+/** The optional decision model: a separate service from the AI model, with its own switch. */
+export interface DecisionConfig {
+  enabled: boolean;
+  /** "jev" | "aliyun" | "tencent" | "custom" */
+  provider: string;
+  baseUrl: string;
+  model: string;
+  /** "systemone" (a decision model's own interface) or "chat" (a chat model standing in). */
+  protocol: string;
+  reply: boolean;
+  categories: boolean;
+  sendCheck: boolean;
+  phishing: boolean;
+  hasApiKey: boolean;
+}
+
+export interface SaveDecisionConfigRequest extends Omit<DecisionConfig, "hasApiKey"> {
+  /** Omitted or null keeps the stored key; an empty string removes it. */
+  apiKey?: string | null;
+}
+
+export interface PhishingSignals {
+  urgent: number;
+  credentials: number;
+  impersonation: number;
+}
+
+export interface MessageTriage {
+  source: string;
+  category?: string | null;
+  categoryP?: number | null;
+  replyP?: number | null;
+  phishing?: PhishingSignals | null;
+}
+
+export interface TriageCounts {
+  reply: number;
+  categories: Record<string, number>;
+}
+
 export interface SaveAiConfigRequest {
   enabled: boolean;
   providerPreset: string;

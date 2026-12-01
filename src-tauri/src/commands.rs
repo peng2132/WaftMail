@@ -435,12 +435,13 @@ pub(crate) fn decision_config_from(
     let known = crate::decision::PROVIDERS.iter().find(|p| p.id == req.provider);
     let (base_url, protocol) = match known {
         // Alibaba Cloud's address contains the user's workspace id. Anything that is not
-        // one of its own hosts is refused; an unfinished entry can be kept while off.
+        // one of its own hosts is refused. An entry not filled in yet is kept as it is:
+        // without an address the service is simply not asked anything.
         Some(provider) if provider.id == "aliyun" => (
             match crate::decision::aliyun_endpoint(&req.base_url) {
                 Some(address) => address,
-                None if !req.enabled => String::new(),
-                None => return Err("请填写阿里云百炼的业务空间 ID".into()),
+                None if req.base_url.trim().is_empty() => String::new(),
+                None => return Err("请填写阿里云百炼的 API Host 或业务空间 ID".into()),
             },
             provider.protocol.to_owned(),
         ),
@@ -451,7 +452,7 @@ pub(crate) fn decision_config_from(
         ),
         None => return Err("未知的决策模型服务".into()),
     };
-    if req.enabled || !base_url.is_empty() {
+    if !base_url.is_empty() {
         ai_endpoint(&base_url).map_err(|_| "决策模型的服务地址无效，需使用 HTTPS（本机服务可用 HTTP）".to_string())?;
     }
     let model = match (req.model.trim(), known) {
