@@ -98,24 +98,44 @@ pub const PROVIDERS: [Provider; 3] = [
         model: "decision-model",
         protocol: "systemone",
     },
-    // Tencent Cloud offers no decision model of its own (as of December 2026), so a Hunyuan
-    // chat model stands in through the OpenAI-compatible interface.
-    Provider { id: "tencent", base_url: "https://api.hunyuan.cloud.tencent.com/v1", model: "hunyuan-lite", protocol: "chat" },
+    // Tencent Cloud offers no decision model of its own (as of December 2026), so its
+    // lightweight chat model stands in through TokenHub's OpenAI-compatible interface.
+    // https://cloud.tencent.com/document/product/1823/132252
+    Provider { id: "tencent", base_url: "https://tokenhub.tencentmaas.com/v1", model: "hy4-flash", protocol: "chat" },
 ];
 
-/// Alibaba Cloud's address for one workspace, or `None` when `address` is not one: the key
-/// must only ever be sent to Alibaba Cloud's own hosts.
-pub fn aliyun_endpoint(address: &str) -> Option<String> {
-    let url = url::Url::parse(address.trim()).ok()?;
+/// Alibaba Cloud's System One address for one workspace, from what the user copied out of
+/// the console: the workspace's "API Host" (with or without `https://` and a path), or the
+/// bare workspace id, which is taken to be in the Beijing region. `None` for anything that
+/// is not one of Alibaba Cloud's own workspace hosts: the key must never go elsewhere.
+pub fn aliyun_endpoint(entered: &str) -> Option<String> {
+    let entered = entered.trim();
+    if entered.is_empty() {
+        return None;
+    }
+    let address = if entered.contains("://") {
+        entered.to_owned()
+    } else if entered.contains('.') {
+        format!("https://{entered}")
+    } else {
+        format!("https://{entered}.cn-beijing.maas.aliyuncs.com")
+    };
+    let url = url::Url::parse(&address).ok()?;
     let host = url.host_str()?;
     let workspace = host.strip_suffix(".maas.aliyuncs.com")?.split('.').next()?;
     let valid_workspace = !workspace.is_empty()
         && workspace.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    let known_path = matches!(
+        url.path().trim_end_matches('/'),
+        "" | "/compatible-mode" | "/compatible-mode/v1" | "/compatible-mode/v1/systemone"
+    );
     (url.scheme() == "https"
         && valid_workspace
-        && url.path() == "/compatible-mode/v1/systemone"
+        && known_path
         && url.query().is_none()
+        && url.fragment().is_none()
         && url.username().is_empty()
+        && url.password().is_none()
         && url.port().is_none())
     .then(|| format!("https://{host}/compatible-mode/v1/systemone"))
 }

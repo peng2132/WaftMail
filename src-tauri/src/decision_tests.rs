@@ -589,6 +589,15 @@ fn a_known_service_keeps_its_own_address_and_a_custom_one_must_be_safe() {
     let aliyun = decision_config_from(&request("aliyun", workspace, "chat")).unwrap();
     assert_eq!((aliyun.base_url.as_str(), aliyun.protocol.as_str(), aliyun.model.as_str()), (workspace, "systemone", "decision-model"));
     assert!(decision_config_from(&request("aliyun", "https://llm-x.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1/systemone", "")).is_ok());
+    // What the console offers to copy (the workspace's API Host), or just the workspace id.
+    for copied in [
+        "https://llm-synthetic123.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+        "llm-synthetic123.cn-beijing.maas.aliyuncs.com",
+        " https://llm-synthetic123.cn-beijing.maas.aliyuncs.com/ ",
+        "llm-synthetic123",
+    ] {
+        assert_eq!(decision_config_from(&request("aliyun", copied, "")).unwrap().base_url, workspace, "{copied}");
+    }
     for refused in [
         "",
         "https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone",
@@ -597,6 +606,10 @@ fn a_known_service_keeps_its_own_address_and_a_custom_one_must_be_safe() {
         "http://llm-x.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone",
         "https://llm-x.cn-beijing.maas.aliyuncs.com/other/path",
         "https://user:pw@llm-x.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone",
+        "https://llm-x.cn-beijing.maas.aliyuncs.com:8443/compatible-mode/v1",
+        "https://llm-x.cn-beijing.maas.aliyuncs.com/compatible-mode/v1?next=https://example.invalid",
+        "llm x",
+        "example.invalid",
     ] {
         assert!(decision_config_from(&request("aliyun", refused, "")).is_err(), "{refused}");
     }

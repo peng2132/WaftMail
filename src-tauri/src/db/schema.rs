@@ -326,8 +326,10 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             // phishing. The two thread columns repeat the conclusion for the conversation's
             // latest incoming message so the list can filter on it. Nothing is stored here
             // while the decision model is off.
+            // Each part is added only where it is missing, so the step can run again over a
+            // database that already has some of it.
             tx.execute_batch(
-                "CREATE TABLE message_triage (
+                "CREATE TABLE IF NOT EXISTS message_triage (
                      message_id TEXT PRIMARY KEY NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
                      body_version INTEGER NOT NULL,
                      source TEXT NOT NULL,
@@ -336,10 +338,18 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
                      reply_p REAL,
                      phishing_json TEXT,
                      decided_at INTEGER NOT NULL
-                 ) WITHOUT ROWID;
-                 ALTER TABLE threads ADD COLUMN triage_category TEXT;
-                 ALTER TABLE threads ADD COLUMN triage_reply REAL;",
+                 ) WITHOUT ROWID;",
             )?;
+            for (column, kind) in [("triage_category", "TEXT"), ("triage_reply", "REAL")] {
+                let present: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('threads') WHERE name=?1)",
+                    [column],
+                    |r| r.get(0),
+                )?;
+                if !present {
+                    tx.execute_batch(&format!("ALTER TABLE threads ADD COLUMN {column} {kind};"))?;
+                }
+            }
             tx.pragma_update(None, "user_version", 7)?;
         }
         tx.commit()?;
