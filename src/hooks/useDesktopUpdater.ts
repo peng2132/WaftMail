@@ -1,14 +1,16 @@
 import { getVersion } from "@tauri-apps/api/app";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { uiText } from "@/i18n";
 
 const RELEASES_URL = "https://github.com/peng2132/WaftMail/releases";
-const AUTOMATIC_CHECK_INTERVAL = 24 * 60 * 60 * 1000;
+// Looked for shortly after launch and then every hour. Most people leave their mail open
+// for days; with one check a day a new version could go unnoticed until the next day
+// unless they went to Settings and asked.
+const AUTOMATIC_CHECK_INTERVAL = 60 * 60 * 1000;
 const CHECK_TIMEOUT = 20_000;
 const DOWNLOAD_TIMEOUT = 5 * 60 * 1000;
 
@@ -153,7 +155,10 @@ export function useDesktopUpdater(saveOpenDraft: () => Promise<boolean>) {
         await closeUpdate(candidate);
         setNotice({ ...notice, phase: "restartRequired" });
       }
-      if (target === "darwin-aarch64") await relaunch();
+      // Windows is restarted by its installer. On macOS Waft restarts itself, in front:
+      // Tauri's own restart reopens the app in the background, where it looks as if it
+      // had not come back.
+      if (target === "darwin-aarch64") await invoke("restart_after_update");
     } catch {
       toast.error(uiText("更新未完成，请重试或从发布页下载"));
     } finally {

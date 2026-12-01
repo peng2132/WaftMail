@@ -248,6 +248,7 @@ pub fn run() {
             desktop_update::desktop_update_target,
             desktop_update::reserve_desktop_update,
             desktop_update::release_desktop_update,
+            desktop_update::restart_after_update,
             commands::list_provider_presets,
             commands::discover_email_autoconfig,
             commands::get_domain_icon,
