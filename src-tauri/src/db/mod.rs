@@ -1655,7 +1655,6 @@ pub(crate) fn thread_list_query(
     limit: i64,
     before: Option<&ThreadCursor>,
 ) -> (String, Vec<rusqlite::types::Value>) {
-    {
         let (mut conditions, mut bind_values) =
             thread_scope_filter(account_id, folder_role, folder_id, only_unread, has_attachment);
 
@@ -1710,7 +1709,6 @@ pub(crate) fn thread_list_query(
         );
         bind_values.push(limit.into());
         (sql, bind_values)
-    }
 }
 
 impl Database {
