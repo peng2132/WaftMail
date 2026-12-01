@@ -328,7 +328,10 @@ fn the_spam_folder_shows_the_same_rows_as_the_per_conversation_check() {
         for unread in [false, true] {
             let (sql, values) = crate::db::thread_list_query(account, "spam", None, unread, false, 1000, None);
             assert_eq!(sql.matches(SPAM_FROM_INDEX).count(), 1);
-            let before = sql.replace(SPAM_FROM_INDEX, SPAM_PER_THREAD);
+            let before = sql
+                .replace(SPAM_FROM_INDEX, SPAM_PER_THREAD)
+                .replace("+t.account_id = ?", "t.account_id = ?");
+            assert_eq!(sql.contains("+t.account_id = ?"), account.is_some());
             let expected = all_rows(&raw, &before, &values);
             // Every column of every row, in the same order.
             assert_eq!(all_rows(&raw, &sql, &values), expected, "{account:?} unread={unread}");
@@ -472,6 +475,14 @@ fn lists_and_counts_keep_the_plans_they_were_measured_with() {
         let spam = db.thread_list_plan(scope, "spam", None, false);
         assert!(uses(&spam, "idx_messages_spam"), "{spam:?}");
         assert!(!spam.iter().any(|step| step.starts_with("SCAN t")), "{spam:?}");
+        // Each spam conversation is then fetched by its id, not through the account's index.
+        assert!(uses(&spam, "sqlite_autoindex_threads_1"), "{spam:?}");
+        assert!(!uses(&spam, "idx_threads_inbox") && !uses(&spam, "idx_threads_counts"), "{spam:?}");
+    }
+    // Every other folder of one account still starts from that account's index.
+    for role in ["starred", "sent", "drafts", "archive"] {
+        let plan = db.thread_list_plan(scoped, role, None, false);
+        assert!(uses(&plan, "idx_threads_inbox"), "{role}: {plan:?}");
     }
 
     // The sidebar counts and the unread badge are answered from the counts index alone.

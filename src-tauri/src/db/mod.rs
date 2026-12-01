@@ -3205,7 +3205,10 @@ fn thread_scope_filter(
     let mut bind_values: Vec<rusqlite::types::Value> = Vec::new();
 
     if let Some(acc) = account_id {
-        conditions.push("t.account_id = ?".to_string());
+        // In the spam folder the conversations come from the short list of spam messages.
+        // The leading `+` only keeps SQLite from starting at the account's index instead,
+        // which would visit every conversation of the account; the comparison is the same.
+        conditions.push(if folder_role == "spam" { "+t.account_id = ?" } else { "t.account_id = ?" }.to_string());
         bind_values.push(acc.to_string().into());
     }
 
