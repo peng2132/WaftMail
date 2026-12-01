@@ -9,7 +9,7 @@ import {
 } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { uiText, useUiLanguage } from "@/i18n";
-import { useFirstRun } from "@/lib/firstRun";
+import { shouldStartTour, useFirstRun } from "@/lib/firstRun";
 import { useWaftmailStore } from "@/store/useWaftmailStore";
 import { EASE_APPLE, SPRING_GENTLE } from "@/lib/motion";
 import { PressButton } from "@/components/motion/PressButton";
@@ -484,8 +484,9 @@ function Tour() {
 }
 
 /**
- * A newcomer goes from the welcome scene straight to adding their mailbox; the guided tour
- * follows once their first own mailbox is in, when it can show their own mail.
+ * A newcomer goes from the welcome scene straight to adding their mailbox. The guided tour
+ * follows as soon as the mailbox is in front of them: over their own mail once it is in,
+ * or over the samples if they closed the dialog without adding one.
  */
 export function FirstRunTour() {
   const phase = useFirstRun((s) => s.phase);
@@ -494,6 +495,7 @@ export function FirstRunTour() {
   const hasOwnAccount = useWaftmailStore((s) =>
     s.accounts.some((a) => a.provider !== "demo")
   );
+  const accountCount = useWaftmailStore((s) => s.accounts.length);
   // The tour starts only once nothing else is open on top of the mailbox.
   const busy = useWaftmailStore(
     (s) => s.addAccountOpen || s.settingsOpen
@@ -501,15 +503,17 @@ export function FirstRunTour() {
 
   useEffect(() => {
     if (!askForAccount || !accountsReady) return;
-    useFirstRun.getState().accountAsked();
+    // Open the dialog before clearing the request, so the tour below never sees a moment
+    // with neither of them and starts underneath the dialog.
     if (!hasOwnAccount) useWaftmailStore.getState().setAddAccountOpen(true);
+    useFirstRun.getState().accountAsked();
   }, [askForAccount, accountsReady, hasOwnAccount]);
 
   useEffect(() => {
-    if (phase === "waiting" && accountsReady && hasOwnAccount && !busy) {
+    if (shouldStartTour({ phase, askForAccount, accountsReady, accountCount, busy })) {
       useFirstRun.getState().startTour();
     }
-  }, [phase, accountsReady, hasOwnAccount, busy]);
+  }, [phase, askForAccount, accountsReady, accountCount, busy]);
 
   return <AnimatePresence>{phase === "tour" && <Tour key="tour" />}</AnimatePresence>;
 }

@@ -1,9 +1,38 @@
 import { create } from "zustand";
 
-// What a newcomer still has ahead of them: the welcome scene, then the guided tour. The tour
-// waits until their first own mailbox is in, so it shows their mail rather than samples.
-// Both are remembered on this computer, so each is shown once.
+// What a newcomer still has ahead of them: the welcome scene, then the guided tour. After
+// the welcome the window offers to add a mailbox; the tour starts as soon as the mailbox is
+// in front of them again, over their own mail if they added one and over the samples if
+// they did not. Both are remembered on this computer, so each is shown once.
 export type FirstRunPhase = "intro" | "waiting" | "tour" | "done";
+
+/**
+ * Whether the guided tour should start now.
+ *
+ * It used to wait for the newcomer's own mailbox. Whoever closed the "add a mailbox" dialog
+ * was then left with the samples and no guidance at all, on that launch and on every later
+ * one, and the tour only appeared once they had removed the samples and signed in. The tour
+ * explains the window over sample mail just as well (its last step is signing in), so any
+ * mailbox on screen is enough.
+ */
+export function shouldStartTour(state: {
+  phase: FirstRunPhase;
+  /** The welcome just ended and the window has not yet offered to add a mailbox. */
+  askForAccount: boolean;
+  accountsReady: boolean;
+  /** Mailboxes on screen, samples included. */
+  accountCount: number;
+  /** A dialog (adding a mailbox, settings) is open on top of the mailbox. */
+  busy: boolean;
+}): boolean {
+  return (
+    state.phase === "waiting" &&
+    !state.askForAccount &&
+    state.accountsReady &&
+    state.accountCount > 0 &&
+    !state.busy
+  );
+}
 
 const INTRO_KEY = "waftmail.firstRun.intro";
 const TOUR_KEY = "waftmail.firstRun.tour";

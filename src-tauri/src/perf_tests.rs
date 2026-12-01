@@ -882,6 +882,76 @@ async fn a_run_of_flag_changes_selects_each_folder_once_and_moves_always_select(
     );
 }
 
+/// Signing in removes the sample mailbox. The window reads through three connections now;
+/// none of them may go on showing a sample afterwards, and the counts must be those of the
+/// user's own mail alone.
+#[test]
+fn once_a_real_mailbox_is_added_no_connection_shows_a_sample_any_more() {
+    let dir = scratch();
+    let db = Database::open(dir.join("samples.sqlite")).unwrap();
+    assert!(db.seed_demo_if_empty().unwrap());
+    let demo = "demo-waftmail";
+    let attachments = dir.join("attachments");
+
+    // A newcomer looks around the samples first: lists, counts, an open letter and its body.
+    let samples = db.list_threads(None, "inbox", None, false, false, 50, None).unwrap();
+    assert!(!samples.is_empty() && samples.iter().all(|t| t.account_id == demo));
+    let opened = db.get_thread_view(&samples[0].id, false).unwrap().unwrap();
+    let message = &opened.messages[0];
+    assert!(db.get_message_body(&message.id, message.body_version.unwrap()).unwrap().is_some());
+    assert!(db.list_folders(None).unwrap().iter().any(|f| f.account_id == demo && f.total_count > 0));
+    assert_eq!(db.list_accounts().unwrap().len(), 1);
+
+    // With only the samples there is nothing to remove yet.
+    assert!(!crate::commands::retire_demo_mailbox(&db, &attachments).unwrap());
+    assert_eq!(db.list_accounts().unwrap()[0].id, demo);
+
+    // They sign in to a mailbox of their own, which already holds two messages.
+    let own = add_account(&db, "own");
+    let folder = format!("{own}:inbox");
+    for uid in 1..=2 {
+        db.upsert_message(mail(&own, &folder, uid, newsletter_html(uid as usize, 1))).unwrap();
+    }
+    assert!(crate::commands::retire_demo_mailbox(&db, &attachments).unwrap());
+
+    // Lists and counts (the list connection).
+    assert_eq!(db.list_accounts().unwrap().iter().map(|a| a.id.clone()).collect::<Vec<_>>(), [own.clone()]);
+    assert!(db.get_account(demo).unwrap().is_none());
+    for role in ["inbox", "starred", "sent", "drafts", "archive", "spam", "trash"] {
+        let listed = db.list_threads(None, role, None, false, false, 500, None).unwrap();
+        assert!(listed.iter().all(|t| t.account_id == own), "{role}");
+    }
+    assert_eq!(db.list_threads(None, "inbox", None, false, false, 500, None).unwrap().len(), 2);
+    let folders = db.list_folders(None).unwrap();
+    assert!(folders.iter().all(|f| f.account_id == own));
+    assert_eq!(folders.iter().find(|f| f.role == "inbox").unwrap().total_count, 2);
+    assert!(db
+        .search_messages(&SearchRequest {
+            query: "Stripe".into(),
+            account_id: None,
+            only_unread: false,
+            has_attachment: false,
+            limit: Some(20),
+        })
+        .unwrap()
+        .is_empty());
+
+    // The letter that was open, its body and its verdict (the connection for opening mail).
+    assert!(db.get_thread_view(&samples[0].id, false).unwrap().is_none());
+    assert!(db.get_message_body(&message.id, message.body_version.unwrap()).unwrap().is_none());
+    assert!(db.get_security_analysis(&message.id).unwrap().is_none());
+    assert!(db.message_sender(&message.id).is_err());
+
+    // Nothing brings the samples back: not a second removal, not the next launch.
+    assert!(!crate::commands::retire_demo_mailbox(&db, &attachments).unwrap());
+    assert!(!db.seed_demo_if_empty().unwrap());
+    db.ensure_demo_phishing_sample().unwrap();
+    assert_eq!(db.list_accounts().unwrap().len(), 1);
+    assert_eq!(db.sync_account_ids().unwrap(), [own]);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn best_ms(mut run: impl FnMut()) -> f64 {
     (0..3)
         .map(|_| {

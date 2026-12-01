@@ -679,7 +679,7 @@ export function AddAccountModal() {
                           <div className="relative">
                             <input
                               id="waft-account-password"
-                              type={isGmail && showPassword ? "text" : "password"}
+                              type={showPassword ? "text" : "password"}
                               value={password}
                               onChange={(e) => setPassword(e.target.value)}
                               onKeyDown={(e) => {
@@ -688,21 +688,21 @@ export function AddAccountModal() {
                                 }
                               }}
                               placeholder="•••• •••• •••• ••••"
-                              className={cn(
-                                "w-full h-9 rounded-lg border border-[var(--waftmail-border)] bg-[var(--waftmail-surface)] px-3 outline-none focus:border-[var(--waftmail-accent)]",
-                                isGmail && "pr-10",
-                              )}
+                              autoComplete="off"
+                              spellCheck={false}
+                              className="w-full h-9 rounded-lg border border-[var(--waftmail-border)] bg-[var(--waftmail-surface)] pl-3 pr-10 outline-none focus:border-[var(--waftmail-accent)]"
                             />
-                            {isGmail && (
-                              <button
-                                type="button"
-                                aria-label={showPassword ? uiText("隐藏密码") : uiText("显示密码")}
-                                onClick={() => setShowPassword((visible) => !visible)}
-                                className="absolute inset-y-0 right-0 grid w-9 place-items-center rounded-r-lg text-[var(--waftmail-ink-3)] hover:text-[var(--waftmail-ink)]"
-                              >
-                                {showPassword ? <EyeOff aria-hidden="true" className="size-4" /> : <Eye aria-hidden="true" className="size-4" />}
-                              </button>
-                            )}
+                            {/* Every mailbox gets the eye: a mistyped password or authorization
+                                code is easier to spot than to guess at from a failed login. */}
+                            <button
+                              type="button"
+                              aria-label={showPassword ? uiText("隐藏密码") : uiText("显示密码")}
+                              aria-pressed={showPassword}
+                              onClick={() => setShowPassword((visible) => !visible)}
+                              className="absolute inset-y-0 right-0 grid w-9 place-items-center rounded-r-lg text-[var(--waftmail-ink-3)] hover:text-[var(--waftmail-ink)] cursor-default"
+                            >
+                              {showPassword ? <EyeOff aria-hidden="true" className="size-4" /> : <Eye aria-hidden="true" className="size-4" />}
+                            </button>
                           </div>
                           <p className="mt-1.5 text-[11px] text-[var(--waftmail-ink-3)]">
                             {uiText("连接并同步后会自动从邮箱读取您的发件人显示名称，也可随时在设置中修改")}
