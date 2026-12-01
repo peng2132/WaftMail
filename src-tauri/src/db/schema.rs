@@ -253,6 +253,12 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         -- Checked every minute to release due snoozes.
         CREATE INDEX IF NOT EXISTS idx_threads_snoozed
             ON threads(snooze_until) WHERE snooze_until IS NOT NULL;
+        -- The sidebar's unread and total counts are recomputed after every change. With every
+        -- column they look at in one index, they are answered from the index alone instead
+        -- of visiting each conversation.
+        CREATE INDEX IF NOT EXISTS idx_threads_counts
+            ON threads(account_id, folder_id, is_trash, is_unread, in_inbox, is_spam,
+                       is_starred, is_sent, is_draft, is_archived, snooze_until);
         "#,
     )?;
     if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 1 {

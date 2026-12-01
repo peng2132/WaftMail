@@ -80,7 +80,7 @@ pub(crate) async fn sync_graph_folders_at(
     access_token: &str,
     base: &str,
 ) -> Result<usize, String> {
-    let client = Client::new();
+    let client = crate::http::mail_api()?;
     let mut roles = std::collections::HashMap::new();
     for (remote, role) in [
         ("inbox", "inbox"),
@@ -203,7 +203,7 @@ pub(crate) async fn sync_graph_folder(
     role: &str,
     base: &str,
 ) -> Result<usize, String> {
-    let client = Client::new();
+    let client = crate::http::mail_api()?;
     let cursor_key = format!("graph_delta:{graph_folder}");
     let cursor = db.get_sync_cursor(account_id, &cursor_key)?;
 
@@ -452,7 +452,7 @@ pub async fn apply_graph_action(
     msg_ids: &[String],
     target: Option<&str>,
 ) -> Result<(), String> {
-    let client = Client::new();
+    let client = crate::http::mail_api()?;
     for id in msg_ids {
         let url = format!("https://graph.microsoft.com/v1.0/me/messages/{id}");
         match action {
@@ -701,7 +701,7 @@ pub async fn download_graph_attachment(
     let url = format!(
         "https://graph.microsoft.com/v1.0/me/messages/{provider_msg_id}/attachments/{attachment_id}"
     );
-    let resp = Client::new()
+    let resp = crate::http::mail_api()?
         .get(&url)
         .bearer_auth(access_token)
         .timeout(std::time::Duration::from_secs(90))

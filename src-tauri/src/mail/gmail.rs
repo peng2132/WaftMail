@@ -99,7 +99,7 @@ pub(crate) async fn sync_gmail_at(
     token: &str,
     base: &str,
 ) -> Result<usize, String> {
-    let client = Client::new();
+    let client = crate::http::mail_api()?;
     let label_data: serde_json::Value = client
         .get(format!("{base}/labels"))
         .bearer_auth(token)
@@ -461,7 +461,7 @@ pub async fn apply_gmail_action(
     if msg_ids.is_empty() {
         return Ok(());
     }
-    let client = Client::new();
+    let client = crate::http::mail_api()?;
     let (add_labels, remove_labels): (Vec<&str>, Vec<&str>) = match action {
         "move" => (vec![target.ok_or("缺少目标标签")?], vec!["INBOX"]),
         "read" => (vec![], vec!["UNREAD"]),
@@ -583,7 +583,7 @@ pub async fn download_gmail_attachment(
     let url = format!(
         "https://gmail.googleapis.com/gmail/v1/users/me/messages/{provider_msg_id}/attachments/{attachment_id}"
     );
-    let resp = Client::new()
+    let resp = crate::http::mail_api()?
         .get(&url)
         .bearer_auth(access_token)
         .timeout(std::time::Duration::from_secs(90))

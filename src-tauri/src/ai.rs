@@ -54,11 +54,9 @@ pub async fn chat_completion(
         format!("{clean_base}/chat/completions")
     };
 
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(35))
-        .build()
-        .map_err(|e| e.to_string())?;
+    // Shared so a run of replies or translation batches reuses one connection. It follows
+    // no redirects, and each request keeps the 35 second limit.
+    let client = crate::http::direct()?;
 
     let mut body = json!({
         "model": clean_model,
@@ -73,7 +71,10 @@ pub async fn chat_completion(
         body["response_format"] = json!({ "type": "json_object" });
     }
 
-    let mut req = client.post(&endpoint).json(&body);
+    let mut req = client
+        .post(&endpoint)
+        .timeout(Duration::from_secs(35))
+        .json(&body);
     if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
         req = req.bearer_auth(key);
     }

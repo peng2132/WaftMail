@@ -158,10 +158,10 @@ async fn translate_google(
     segments: &[String],
     target_lang: &str,
 ) -> Result<(Vec<Option<String>>, Option<String>), String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| e.to_string())?;
+    // The shared client keeps its connection between batches; each request keeps the
+    // 20 second limit the per-call client used to carry.
+    let client = crate::http::following()?;
+    let limit = Duration::from_secs(20);
     let tl = google_target_code(target_lang);
 
     let url = format!(
@@ -176,6 +176,7 @@ async fn translate_google(
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         )
         .form(&form)
+        .timeout(limit)
         .send()
         .await;
 
@@ -206,6 +207,7 @@ async fn translate_google(
                 reqwest::header::USER_AGENT,
                 "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             )
+            .timeout(limit)
             .send()
             .await;
         match single_res {
@@ -254,10 +256,7 @@ async fn translate_deepl(
         "https://api.deepl.com/v2/translate".to_string()
     };
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(25))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = crate::http::following()?;
 
     let body = json!({
         "text": segments,
@@ -269,6 +268,7 @@ async fn translate_deepl(
         .post(&endpoint)
         .header(reqwest::header::AUTHORIZATION, format!("DeepL-Auth-Key {api_key}"))
         .json(&body)
+        .timeout(Duration::from_secs(25))
         .send()
         .await
         .map_err(|e| format!("无法连接 DeepL: {e}"))?;
@@ -318,13 +318,11 @@ async fn translate_microsoft(
         .or_else(|| load_translation_api_key("microsoft"))
         .ok_or_else(|| "请先在「设置 → 翻译」中填写微软翻译 Subscription Key".to_string())?;
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(25))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = crate::http::following()?;
 
     let mut req = client
         .post("https://api.cognitive.microsofttranslator.com/translate")
+        .timeout(Duration::from_secs(25))
         .query(&[
             ("api-version", "3.0"),
             ("to", microsoft_target_code(target_lang)),

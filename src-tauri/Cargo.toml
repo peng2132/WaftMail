@@ -33,7 +33,7 @@ psl = "2"
 mail-auth = { version = "0.13.3", default-features = false, features = ["aws-lc-rs", "arc"] }
 lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder", "hostname"] }
 rusqlite = { version = "0.41", features = ["bundled", "functions"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
@@ -55,6 +55,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 tauri-plugin-process = "=2.4.0"
 tauri-plugin-updater = "=2.14.1"
+
+[dev-dependencies]
+flate2 = "1"
 
 [target.'cfg(windows)'.dependencies]
 dirs = "7"

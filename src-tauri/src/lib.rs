@@ -4,8 +4,11 @@ mod compose_window;
 pub mod credentials;
 pub mod db;
 mod desktop_update;
+mod http;
 pub mod mail;
 pub mod models;
+#[cfg(test)]
+mod perf_tests;
 pub mod privacy;
 pub mod providers;
 #[cfg(test)]
@@ -19,6 +22,40 @@ use std::path::Path;
 use tauri::{Emitter, Manager};
 
 pub(crate) static DELIVERY_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Gives every stored message that has no risk verdict yet its verdict (after an update
+/// changed the rules, that is the whole mailbox), 32 messages at a time.
+///
+/// `announce` makes the window read everything again. It used to run after every batch,
+/// which on a large mailbox meant hundreds of full refreshes in a row. It now runs after
+/// the first batch, then at most once per `pause`, and once more when the work is done, so
+/// the window ends up showing exactly the same verdicts.
+pub(crate) fn backfill_security(db: &Database, pause: std::time::Duration, mut announce: impl FnMut()) {
+    let mut cursor = String::new();
+    let mut announced_at: Option<std::time::Instant> = None;
+    let mut unannounced = false;
+    loop {
+        match db.backfill_security_batch(&cursor) {
+            Ok(Some(last)) => cursor = last,
+            Ok(None) => break,
+            Err(e) => {
+                tracing::error!("本地邮件风险检查失败: {e}");
+                break;
+            }
+        }
+        if announced_at.is_none_or(|at| at.elapsed() >= pause) {
+            announce();
+            announced_at = Some(std::time::Instant::now());
+            unannounced = false;
+        } else {
+            unannounced = true;
+        }
+        std::thread::yield_now();
+    }
+    if unannounced {
+        announce();
+    }
+}
 
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -184,16 +221,9 @@ pub fn run() {
             let security_db = db.clone();
             let security_app = app.handle().clone();
             tauri::async_runtime::spawn_blocking(move || {
-                let mut cursor = String::new();
-                loop {
-                    match security_db.backfill_security_batch(&cursor) {
-                        Ok(Some(last)) => cursor = last,
-                        Ok(None) => break,
-                        Err(e) => { tracing::error!("本地邮件风险检查失败: {e}"); break; }
-                    }
+                backfill_security(&security_db, std::time::Duration::from_millis(1500), || {
                     let _ = security_app.emit("waftmail://data-changed", ());
-                    std::thread::yield_now();
-                }
+                });
             });
 
             if let Ok(settings) = db.get_settings() {
