@@ -966,5 +966,7 @@
   "决策模型没有返回答案": "The decision model returned no answer",
   "连接成功（模型：{0}）": "Connected (model: {0})",
   "请填写阿里云百炼的 API Host 或业务空间 ID": "Enter the API Host or workspace ID from Alibaba Cloud Bailian",
-  "未知的决策模型服务": "Unknown decision model service"
+  "未知的决策模型服务": "Unknown decision model service",
+  "前往 {0} 获取密钥": "Get a key from {0}",
+  "前往{0}获取密钥": "Get a key from {0}"
 }

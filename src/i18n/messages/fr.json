@@ -966,5 +966,7 @@
   "决策模型没有返回答案": "Le modèle de décision n’a renvoyé aucune réponse",
   "连接成功（模型：{0}）": "Connecté (modèle : {0})",
   "请填写阿里云百炼的 API Host 或业务空间 ID": "Saisissez l’API Host ou l’ID de l’espace de travail d’Alibaba Cloud Bailian",
-  "未知的决策模型服务": "Service de modèle de décision inconnu"
+  "未知的决策模型服务": "Service de modèle de décision inconnu",
+  "前往 {0} 获取密钥": "Obtenir une clé sur {0}",
+  "前往{0}获取密钥": "Obtenir une clé sur {0}"
 }

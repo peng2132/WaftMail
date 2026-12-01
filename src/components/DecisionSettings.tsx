@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { AlertCircle, Check, CheckCircle2 } from "lucide-react";
 import { toast } from "sonner";
 import { uiDiagnostic, uiText, useUiLanguage } from "@/i18n";
+import { KeyPageLink } from "@/components/KeyPageLink";
 import { PressButton } from "@/components/motion/PressButton";
 import { SettingsCard, SettingsSelectRow, SettingsToggleRow } from "@/components/SettingsRows";
 import { api } from "@/lib/tauri";
@@ -377,6 +378,7 @@ export function DecisionSettings() {
                 }
                 className={FIELD}
               />
+              <KeyPageLink service={draft.provider} />
             </div>
           </div>
 

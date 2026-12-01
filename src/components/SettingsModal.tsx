@@ -36,6 +36,7 @@ import { DELETE_KEY } from "@/components/KeyCap";
 import { AccountIcon } from "@/components/ProviderIcon";
 import { AiReplySettings } from "@/components/AiReplySettings";
 import { DecisionSettings } from "@/components/DecisionSettings";
+import { KeyPageLink } from "@/components/KeyPageLink";
 import { SlidingTabs } from "@/components/motion/SlidingTabs";
 import {
   SETTINGS_CARD_CLASS,
@@ -1431,6 +1432,7 @@ export function SettingsModal({ updater }: { updater: DesktopUpdater }) {
                                   }
                                   className="w-full h-8 rounded-[8px] border border-[var(--waftmail-border)] bg-[var(--waftmail-settings-bg)] px-2.5 text-[12.5px] text-[var(--waftmail-ink)] outline-none focus:border-[var(--waftmail-accent)]"
                                 />
+                                <KeyPageLink service={aiPreset} />
                               </div>
                             </div>
 
