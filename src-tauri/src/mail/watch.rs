@@ -59,13 +59,18 @@ pub(crate) async fn watch_inbox(
         Err(_) => return lost("open inbox", "timed out".into()),
     };
 
+    let mut waited_before = false;
     loop {
         let mut idle = session.idle();
         match tokio::time::timeout(STEP, idle.init()).await {
             Ok(Ok(())) => {}
+            // A server that lists IDLE but turns the very first one down will turn down the
+            // next one too. Stop here instead of logging in again and again to ask.
+            Ok(Err(_)) if !waited_before => return WatchEnd::Unsupported,
             Ok(Err(e)) => return lost("start waiting", e.to_string()),
             Err(_) => return lost("start waiting", "timed out".into()),
         }
+        waited_before = true;
         let started = Instant::now();
         while let Some(remaining) = renew.checked_sub(started.elapsed()).filter(|d| !d.is_zero()) {
             let heard = {
@@ -175,6 +180,8 @@ mod tests {
         Announce(&'static [&'static str]),
         /// Say nothing; the client has to renew on its own.
         Silence,
+        /// Refuse to wait at all, although IDLE was listed.
+        Refuse,
     }
 
     /// A scripted IMAP server on an in-memory connection. `inbox` gives the message count
@@ -212,6 +219,9 @@ mod tests {
                     let count = inbox[opened.min(inbox.len() - 1)];
                     opened += 1;
                     reply.push_str(&format!("* {count} EXISTS\r\n* OK [UIDVALIDITY 10] epoch\r\n* OK [UIDNEXT 99] next\r\n"));
+                } else if cmd == "IDLE" && matches!(during, During::Refuse) {
+                    write.write_all(format!("{tag} BAD IDLE is not available\r\n").as_bytes()).await.unwrap();
+                    continue;
                 } else if cmd == "IDLE" {
                     waiting_tag = Some(tag.to_owned());
                     write.write_all(b"+ idling\r\n").await.unwrap();
@@ -289,6 +299,20 @@ mod tests {
         assert_eq!(woken.load(Ordering::SeqCst), 0);
         let commands = served.await.unwrap();
         assert_eq!(commands[1..], ["CAPABILITY", "LOGOUT"]);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_lists_idle_but_refuses_it_is_not_asked_again() {
+        let (stream, served) = server(true, &[3], During::Refuse);
+        let woken = AtomicUsize::new(0);
+        let end = watch_inbox(login(stream).await, Duration::from_secs(30), || {
+            woken.fetch_add(1, Ordering::SeqCst);
+        })
+        .await;
+        assert_eq!(end, WatchEnd::Unsupported);
+        assert_eq!(woken.load(Ordering::SeqCst), 0);
+        let commands = served.await.unwrap();
+        assert_eq!(commands.iter().filter(|c| *c == "IDLE").count(), 1);
     }
 
     #[tokio::test]
