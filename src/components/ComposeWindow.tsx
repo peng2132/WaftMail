@@ -4,7 +4,7 @@ import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import * as Popover from "@radix-ui/react-popover";
 import * as Tooltip from "@radix-ui/react-tooltip";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { useEditor, EditorContent } from "@tiptap/react";
+import { useEditor, useEditorState, EditorContent } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import Underline from "@tiptap/extension-underline";
 import Link from "@tiptap/extension-link";
@@ -165,7 +165,6 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
   const [revision, setRevision] = useState(0);
   const [readingFiles, setReadingFiles] = useState(0);
   const attachmentInput = useRef<HTMLInputElement>(null);
-  const [, setEditorTick] = useState(0);
 
   const editor = useEditor({
     extensions: [
@@ -179,7 +178,18 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
     ],
     content: compose.htmlBody || "",
     onUpdate: () => setRevision((n) => n + 1),
-    onTransaction: () => setEditorTick((n) => n + 1),
+  });
+  // The toolbar lights up the formats that apply at the caret. They are read after every
+  // editor transaction, and the window is drawn again only when one of them changes.
+  const activeFormats = useEditorState({
+    editor,
+    selector: ({ editor: current }) => ({
+      bold: current?.isActive("bold") ?? false,
+      italic: current?.isActive("italic") ?? false,
+      underline: current?.isActive("underline") ?? false,
+      bulletList: current?.isActive("bulletList") ?? false,
+      orderedList: current?.isActive("orderedList") ?? false,
+    }),
   });
 
   // With recipients already filled in (a reply), the caret starts at the top of the body;
@@ -193,6 +203,19 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
     return () => window.cancelAnimationFrame(frame);
   }, [editor, compose.to.length]);
 
+  // Writing the document out as HTML and text is the costly part of the request. A
+  // ProseMirror document is never changed in place: the same document object is the same
+  // text, so it is written out again only when the editor holds a different one, not on
+  // every keystroke in the address and subject fields. The request below is rebuilt exactly
+  // when it was before (its dependency list is unchanged) and then takes the body from here.
+  const editorDocument = editor?.state.doc;
+  const body = useMemo(
+    () => ({
+      htmlBody: editor?.getHTML() ?? compose.htmlBody,
+      textBody: editor?.getText() ?? "",
+    }),
+    [editor, editorDocument, compose.htmlBody]
+  );
   const request = useMemo<ComposeRequest>(
     () => ({
       accountId,
@@ -200,8 +223,8 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
       cc: withPendingAddresses(ccList, ccInput),
       bcc: withPendingAddresses(bccList, bccInput),
       subject,
-      htmlBody: editor?.getHTML() ?? compose.htmlBody,
-      textBody: editor?.getText() ?? "",
+      htmlBody: body.htmlBody,
+      textBody: body.textBody,
       inReplyTo: compose.inReplyTo,
       references: compose.references,
       threadId: compose.threadId,
@@ -1019,7 +1042,7 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
           <PressButton
             size="icon"
             tooltip={uiText("粗体")}
-            aria-pressed={editor?.isActive("bold") ?? false}
+            aria-pressed={activeFormats?.bold ?? false}
             onClick={() => editor?.chain().focus().toggleBold().run()}
             className="aria-pressed:bg-[var(--waftmail-wash-strong)]"
           >
@@ -1028,7 +1051,7 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
           <PressButton
             size="icon"
             tooltip={uiText("斜体")}
-            aria-pressed={editor?.isActive("italic") ?? false}
+            aria-pressed={activeFormats?.italic ?? false}
             onClick={() => editor?.chain().focus().toggleItalic().run()}
             className="aria-pressed:bg-[var(--waftmail-wash-strong)]"
           >
@@ -1037,7 +1060,7 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
           <PressButton
             size="icon"
             tooltip={uiText("下划线")}
-            aria-pressed={editor?.isActive("underline") ?? false}
+            aria-pressed={activeFormats?.underline ?? false}
             onClick={() => editor?.chain().focus().toggleUnderline().run()}
             className="aria-pressed:bg-[var(--waftmail-wash-strong)]"
           >
@@ -1046,7 +1069,7 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
           <PressButton
             size="icon"
             tooltip={uiText("项目符号列表")}
-            aria-pressed={editor?.isActive("bulletList") ?? false}
+            aria-pressed={activeFormats?.bulletList ?? false}
             onClick={() => editor?.chain().focus().toggleBulletList().run()}
             className="aria-pressed:bg-[var(--waftmail-wash-strong)]"
           >
@@ -1055,7 +1078,7 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
           <PressButton
             size="icon"
             tooltip={uiText("编号列表")}
-            aria-pressed={editor?.isActive("orderedList") ?? false}
+            aria-pressed={activeFormats?.orderedList ?? false}
             onClick={() =>
               editor?.chain().focus().toggleOrderedList().run()
             }

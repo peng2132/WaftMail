@@ -1,9 +1,12 @@
 import { uiDiagnostic, uiText, useUiLanguage } from "@/i18n";
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   applyDarkLuminanceInversion,
-  transformHtmlForDarkMode,
+  transformHtmlForDarkModeCached,
 } from "@/lib/darkFormatter";
+import { createFrameCoalescer, frameOrTimeout, type FrameCoalescer } from "@/lib/frameCoalescer";
+import { jsonEqual } from "@/lib/jsonEqual";
+import { perfMeasureFromMark, perfMeasureSince, perfNow, perfTime } from "@/lib/perf";
 import {
   applyTranslatedRecord,
   collectAndWrapParagraphs,
@@ -47,7 +50,7 @@ export interface EmailTranslationState {
   translatedCount?: number;
 }
 
-export function SandboxedEmailFrame({
+export const SandboxedEmailFrame = memo(function SandboxedEmailFrame({
   html,
   allowRemoteImages,
   darken,
@@ -130,13 +133,15 @@ export function SandboxedEmailFrame({
 
   const preparedHtml = useMemo(() => {
     if (isDarkActive) {
-      return transformHtmlForDarkMode(html, declaresDarkScheme);
+      return transformHtmlForDarkModeCached(html, declaresDarkScheme);
     }
     return html;
   }, [html, isDarkActive, declaresDarkScheme]);
 
+  const srcDocBuiltAt = useRef(0);
   // Never rebuild srcDoc when toggling quotes — keeps iframe zero-flash!
   const srcDoc = useMemo(() => {
+    srcDocBuiltAt.current = perfNow();
     const bodyBg = isLightPaperInDark ? "#ffffff" : "transparent";
     const bodyPadding = isLightPaperInDark ? "18px 20px" : "2px 0";
     const textColor = isDarkActive ? "#eceef2" : "#18181c";
@@ -186,16 +191,35 @@ export function SandboxedEmailFrame({
     textZoom,
   ]);
 
+  const measureNow = useCallback((doc: Document) => {
+    if (!doc.body || doc !== iframeRef.current?.contentDocument) return;
+    perfTime("waft:mail-measure", () => {
+      const nextLinks = renderedLinks(doc);
+      setLinks((old) => jsonEqual(old, nextLinks) ? old : nextLinks);
+      // Measure body rather than documentElement so shrinking translated text contracts iframe cleanly
+      const rectHeight = doc.body.getBoundingClientRect().height;
+      const scaledScroll = doc.body.scrollHeight * scaleRef.current;
+      const next = Math.max(40, Math.ceil(Math.max(rectHeight, scaledScroll)) + 16);
+      setHeight((prev) => (Math.abs(prev - next) >= 2 ? next : prev));
+    });
+  }, []);
+
+  // Loading, timers, every image and the resize observer all ask for a measurement, often
+  // several within one frame, and each one lays the mail out and visits every link. The
+  // first request of a frame is measured at once, as before; the rest of that frame is
+  // answered by one measurement at the start of the next.
+  const measureQueue = useRef<FrameCoalescer<Document> | null>(null);
+  if (!measureQueue.current) {
+    measureQueue.current = createFrameCoalescer<Document>(
+      (doc) => measureNow(doc),
+      frameOrTimeout(window, 100)
+    );
+  }
   const measureHeight = useCallback((doc: Document) => {
     if (!doc.body || doc !== iframeRef.current?.contentDocument) return;
-    const nextLinks = renderedLinks(doc);
-    setLinks((old) => JSON.stringify(old) === JSON.stringify(nextLinks) ? old : nextLinks);
-    // Measure body rather than documentElement so shrinking translated text contracts iframe cleanly
-    const rectHeight = doc.body.getBoundingClientRect().height;
-    const scaledScroll = doc.body.scrollHeight * scaleRef.current;
-    const next = Math.max(40, Math.ceil(Math.max(rectHeight, scaledScroll)) + 16);
-    setHeight((prev) => (Math.abs(prev - next) >= 2 ? next : prev));
+    measureQueue.current?.request(doc);
   }, []);
+  useEffect(() => () => measureQueue.current?.cancel(), []);
 
   const recomputeScale = useCallback(
     (doc: Document) => {
@@ -331,7 +355,7 @@ export function SandboxedEmailFrame({
       doc.documentElement.dataset.waftmailBound = "1";
 
       if (isDarkActive) {
-        applyDarkLuminanceInversion(doc, declaresDarkScheme);
+        perfTime("waft:dark-layer2", () => applyDarkLuminanceInversion(doc, declaresDarkScheme));
       }
 
       doc.documentElement.classList.toggle(
@@ -387,6 +411,8 @@ export function SandboxedEmailFrame({
   ]);
 
   useEffect(() => {
+    // A measurement still waiting for its frame belongs to the mail shown until now.
+    measureQueue.current?.flush();
     quotesExpandedRef.current = false;
     setLinks([]);
     menuLink.current = null;
@@ -457,6 +483,8 @@ export function SandboxedEmailFrame({
         onLoad={() => {
           const doc = iframeRef.current?.contentDocument;
           if (!doc) return;
+          perfMeasureSince("waft:mail-frame-load", srcDocBuiltAt.current);
+          perfMeasureFromMark("waft:thread-open-to-body", "waft:thread-open");
           if (!attachDocument()) return;
           recomputeScale(doc);
         }}
@@ -531,4 +559,4 @@ export function SandboxedEmailFrame({
       )}
     </div>
   );
-}
+});

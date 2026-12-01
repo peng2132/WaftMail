@@ -15,7 +15,8 @@ import {
 import { toast } from "sonner";
 import { api } from "@/lib/tauri";
 import { confirmMailAction } from "@/lib/mailConfirmation";
-import { useWaftmailSelect } from "@/store/useWaftmailStore";
+import { useWaftmailSelect, useWaftmailStore } from "@/store/useWaftmailStore";
+import { useJsonStable } from "@/hooks/useJsonStable";
 import { PressButton } from "@/components/motion/PressButton";
 import { SPRING_GENTLE, TRANSITION_FAST } from "@/lib/motion";
 import { cn } from "@/lib/cn";
@@ -103,18 +104,26 @@ export function SecurityCard({
   onLocalAnalysis?: (analysis: SecurityAnalysis) => void;
 }) {
   useUiLanguage();
-  const { id: messageId, securityAnalysis: initialAnalysis } = message;
+  const { id: messageId } = message;
   const {
-    accounts,
-    aiConfig,
+    aiConfig: latestAiConfig,
     setSettingsOpen,
     refreshAll,
   } = useWaftmailSelect(
-    "accounts",
     "aiConfig",
     "setSettingsOpen",
     "refreshAll"
   );
+  // A refresh replaces the message and the settings with freshly decoded copies. The check
+  // below starts over when the assessment or the AI settings change, not when an equal
+  // copy arrives (marking the mail read, a star, a new unread count).
+  const initialAnalysis = useJsonStable(message.securityAnalysis);
+  const aiConfig = useJsonStable(latestAiConfig);
+  const accountId = message.accountId;
+  const accountCanVerify = useWaftmailStore((state) => {
+    const account = state.accounts.find((item) => item.id === accountId);
+    return account?.authMethod === "oauth" && ["gmail", "outlook"].includes(account.provider);
+  });
   const [analysis, setAnalysis] = useState<SecurityAnalysis | null>(initialAnalysis ?? null);
   const [loading, setLoading] = useState(false);
   const [aiLoading, setAiLoading] = useState(false);
@@ -125,8 +134,7 @@ export function SecurityCard({
   const [authCheck, setAuthCheck] = useState<{ key: string; result: SenderDomainAuth | "pending" } | null>(null);
   const request = useRef(0);
   const auth = authCheck?.key === authKey ? authCheck.result : senderAuthResults.get(authKey) ?? null;
-  const account = accounts.find((item) => item.id === message.accountId);
-  const canVerify = !message.isDraft && account?.authMethod === "oauth" && ["gmail", "outlook"].includes(account.provider);
+  const canVerify = !message.isDraft && accountCanVerify;
   const authLabel = auth === "providerDmarcFail" ? uiText("发件域验证失败")
     : auth === "providerDmarcPass" || auth === "alignedDkimPass" ? uiText("发件域已验证") : uiText("发件身份未验证");
   const verifySender = async (quiet = false) => {

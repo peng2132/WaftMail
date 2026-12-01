@@ -1,5 +1,6 @@
 import { uiDiagnostic, getUiLanguage, uiText, useUiLanguage } from "@/i18n";
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { formatListTime } from "@/lib/listTime";
 import { AnimatePresence, motion } from "motion/react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import * as ContextMenu from "@radix-ui/react-context-menu";
@@ -63,22 +64,7 @@ const FOLDER_TITLES: Record<string, string> = {
 };
 
 function formatRelativeTime(ms: number, nowMs: number): string {
-  const now = new Date(nowMs);
-  const d = new Date(ms);
-  const diff = nowMs - ms;
-  if (diff < 60_000) return uiText("刚刚");
-  if (diff < 3_600_000) return new Intl.RelativeTimeFormat(getUiLanguage(), { style: "short" }).format(-Math.floor(diff / 60_000), "minute");
-  if (d.toDateString() === now.toDateString()) {
-    return d.toLocaleTimeString(getUiLanguage(), {
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    });
-  }
-  const yesterday = new Date(now);
-  yesterday.setDate(now.getDate() - 1);
-  if (d.toDateString() === yesterday.toDateString()) return uiText("昨天");
-  return d.toLocaleDateString(getUiLanguage(), { month: "numeric", day: "numeric" });
+  return formatListTime(ms, nowMs, getUiLanguage(), uiText);
 }
 
 function sectionBucket(ms: number, nowMs: number): string {
@@ -694,10 +680,17 @@ export const MessageList = memo(function MessageList() {
   const isDark = resolvedTheme === "dark";
   const filtersActive = onlyUnread || hasAttachment;
 
+  // The virtualizer lays every row out again whenever this function is a new one, so it
+  // is replaced only when a row's key or estimated height can differ: with the rows, and
+  // with the density that `estimateSize` reads.
+  const getItemKey = useCallback(
+    (idx: number) => rows[idx]?.key ?? idx,
+    [rows, isCompact]
+  );
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => parentRef.current,
-    getItemKey: (idx) => rows[idx]?.key ?? idx,
+    getItemKey,
     estimateSize: (idx) => {
       const r = rows[idx];
       if (!r || r.kind === "section") return 26;

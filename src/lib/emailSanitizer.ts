@@ -1,5 +1,7 @@
 import DOMPurify from "dompurify";
 import trackerRules from "./trackerRules.json";
+import { perfTime } from "./perf.ts";
+import { createSanitizeCache, sanitizeInputs } from "./sanitizeCache.ts";
 import type { AttachmentInfo } from "@/types/mail";
 
 export interface SanitizedEmailResult {
@@ -204,6 +206,15 @@ const sanitizedByMessage = new WeakMap<
   Map<string, SanitizedEmailResult>
 >();
 
+// A body loaded on demand is merged into a new message object every time its block mounts
+// or the thread refreshes, so the object above is never the same one twice. Those mails are
+// also remembered by what they contain.
+const sanitizedByContent = createSanitizeCache<SanitizedEmailResult>({
+  maxEntries: 32,
+  maxChars: 6_000_000,
+  resultChars: (result) => result.html.length,
+});
+
 /**
  * Sanitizing is the most expensive step of showing a mail. The result only depends on the
  * message and two switches, so remember it per message object: refreshes that bring back
@@ -211,6 +222,8 @@ const sanitizedByMessage = new WeakMap<
  */
 export function sanitizeMessageHtml(
   message: {
+    id: string;
+    bodyVersion?: number;
     htmlBody: string;
     textBody: string;
     attachments: AttachmentInfo[];
@@ -225,10 +238,23 @@ export function sanitizeMessageHtml(
   }
   let result = perMessage.get(key);
   if (!result) {
-    result = sanitizeEmailHtml(message.htmlBody || message.textBody, {
-      ...options,
-      attachments: message.attachments,
-    });
+    const sanitize = () =>
+      perfTime("waft:sanitize", () =>
+        sanitizeEmailHtml(message.htmlBody || message.textBody, {
+          ...options,
+          attachments: message.attachments,
+        })
+      );
+    if (message.bodyVersion === undefined) {
+      result = sanitize();
+    } else {
+      const inputs = sanitizeInputs(message, options);
+      result = sanitizedByContent.lookup(inputs);
+      if (!result) {
+        result = sanitize();
+        sanitizedByContent.store(inputs, result);
+      }
+    }
     perMessage.set(key, result);
   }
   return result;

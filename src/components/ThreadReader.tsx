@@ -3,7 +3,17 @@ import { escapeText, latestReplyMessage } from "@/lib/reply";
 import { openMailLink } from "@/lib/mailConfirmation";
 import { canPreviewImage, openAttachment, saveAttachments } from "@/lib/attachmentActions";
 import { readMessageBody, useDefaultRemoteImages, useMessageBody } from "@/lib/messageBody";
-import { memo, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  createContext,
+  memo,
+  useCallback,
+  useContext,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { AnimatePresence, motion } from "motion/react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import {
@@ -44,6 +54,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { useWaftmailSelect, useWaftmailStore } from "@/store/useWaftmailStore";
+import { useJsonStable } from "@/hooks/useJsonStable";
 import { PressButton } from "@/components/motion/PressButton";
 import { TranslateToggleIcon } from "@/components/motion/TranslateToggleIcon";
 import { SnoozePopover } from "@/components/SnoozePopover";
@@ -188,7 +199,20 @@ function AttachmentList({
   );
 }
 
-function MessageBodyBlock({
+/**
+ * What the reader puts above the body of a single mail. The mail block is memoized and the
+ * reader builds this anew on every render, so the block is handed one fixed placeholder
+ * and the content travels past it.
+ */
+const FlatExtraContentContext = createContext<React.ReactNode>(null);
+
+function FlatExtraContent() {
+  return useContext(FlatExtraContentContext);
+}
+
+const FLAT_EXTRA_CONTENT = <FlatExtraContent />;
+
+const MessageBodyBlock = memo(function MessageBodyBlock({
   msg,
   isFlat,
   isDark,
@@ -222,7 +246,7 @@ function MessageBodyBlock({
   darkenMessages: boolean;
   textZoom: number;
   flatSubject?: string;
-  flatAccount?: Account;
+  flatAccount?: Pick<Account, "provider" | "email" | "color">;
   flatAccountEmail?: string;
   flatLabels?: string[];
   flatExtraContent?: React.ReactNode;
@@ -251,6 +275,11 @@ function MessageBodyBlock({
     allowRemoteImages,
     blockTrackers,
   }) : null, [rendered, allowRemoteImages, blockTrackers]);
+  const messageId = msg.id;
+  const reportTranslation = useCallback(
+    (state: EmailTranslationState) => onTranslationUpdate?.(messageId, state),
+    [onTranslationUpdate, messageId]
+  );
 
   const formattedDate = new Date(msg.date).toLocaleString(locale, {
     month: "short",
@@ -538,9 +567,7 @@ function MessageBodyBlock({
                 translationNonce={translationNonce}
                 translationForceRefresh={translationForceRefresh}
                 translationProvider={translationProvider}
-                onTranslationUpdate={(state) =>
-                  onTranslationUpdate?.(msg.id, state)
-                }
+                onTranslationUpdate={reportTranslation}
               /> : <p className="text-xs text-[var(--waftmail-ink-3)]" role="status">
                 {error ?? uiText("正在加载邮件正文…")}
               </p>}
@@ -554,7 +581,7 @@ function MessageBodyBlock({
       </AnimatePresence>
     </article>
   );
-}
+});
 
 /** Quiet placeholder while a thread that is not in memory yet loads from disk. */
 function ReaderSkeleton() {
@@ -766,6 +793,41 @@ export const ThreadReader = memo(function ThreadReader({
     activeDetail?.messages[activeDetail.messages.length - 1];
 
   const replyMessage = activeDetail && latestReplyMessage(activeDetail.messages);
+
+  // The mail blocks are memoized. What they are given keeps its identity while it holds the
+  // same data, and they reach the handlers of the latest render through `blockHandlers`.
+  const flatAccount = useJsonStable(
+    account
+      ? { provider: account.provider, email: account.email, color: account.color }
+      : undefined
+  );
+  const flatLabels = useJsonStable(activeDetail?.summary.labels);
+  const blockHandlers = useRef<{
+    reply: (mode: "reply" | "replyAll" | "forward", msg: MessageDetail) => void;
+    editDraft: (msg: MessageDetail) => void;
+    unsubscribe: (msg: MessageDetail) => void;
+  } | null>(null);
+  const replyFromBlock = useCallback(
+    (mode: "reply" | "replyAll" | "forward", msg: MessageDetail) =>
+      blockHandlers.current?.reply(mode, msg),
+    []
+  );
+  const editDraftFromBlock = useCallback(
+    (msg: MessageDetail) => blockHandlers.current?.editDraft(msg),
+    []
+  );
+  const unsubscribeFromBlock = useCallback(
+    (msg: MessageDetail) => blockHandlers.current?.unsubscribe(msg),
+    []
+  );
+  const recordTranslationState = useCallback(
+    (msgId: string, state: EmailTranslationState) =>
+      setTranslationStates((prev) => ({
+        ...prev,
+        [msgId]: state,
+      })),
+    []
+  );
 
   const translationSummary = useMemo(() => {
     const vals = Object.values(translationStates);
@@ -982,6 +1044,12 @@ export const ThreadReader = memo(function ThreadReader({
     } finally {
       setUnsubscribingId(null);
     }
+  };
+
+  blockHandlers.current = {
+    reply: handleReply,
+    editDraft: (msg) => void handleEditDraft(msg),
+    unsubscribe: (msg) => void handleUnsubscribe(msg),
   };
 
   const openUnsubscribePage = async () => {
@@ -1563,6 +1631,7 @@ export const ThreadReader = memo(function ThreadReader({
 
             {/* Flat 3-Line Apple Mail Layout for 1-message threads; Collapsible Cards for multi-message */}
             <div className={cn(!isSingleMessage ? "space-y-3" : "")}>
+              <FlatExtraContentContext.Provider value={translationNotice}>
               {messages.map((msg, idx) => (
                 <MessageBodyBlock
                   key={msg.id}
@@ -1575,29 +1644,25 @@ export const ThreadReader = memo(function ThreadReader({
                   darkenMessages={settings.darkenMessages}
                   textZoom={settings.textZoom}
                   flatSubject={displaySubject}
-                  flatAccount={account}
+                  flatAccount={flatAccount}
                   flatAccountEmail={summary.accountEmail}
-                  flatLabels={summary.labels}
+                  flatLabels={flatLabels}
                   flatExtraContent={
-                    isSingleMessage ? translationNotice : undefined
+                    isSingleMessage ? FLAT_EXTRA_CONTENT : undefined
                   }
                   translationTarget={translationTarget}
                   translationNonce={translationNonce}
                   translationForceRefresh={translationForceRefresh}
                   translationProvider={translationConfig?.provider || "google"}
-                  onTranslationUpdate={(msgId, state) =>
-                    setTranslationStates((prev) => ({
-                      ...prev,
-                      [msgId]: state,
-                    }))
-                  }
-                  onReply={handleReply}
-                  onEditDraft={handleEditDraft}
+                  onTranslationUpdate={recordTranslationState}
+                  onReply={replyFromBlock}
+                  onEditDraft={editDraftFromBlock}
                   onPreviewAttachment={setPreviewAttachment}
-                  onUnsubscribe={summary.isSpam || msg.isSpam ? undefined : (m) => void handleUnsubscribe(m)}
+                  onUnsubscribe={summary.isSpam || msg.isSpam ? undefined : unsubscribeFromBlock}
                   unsubscribing={unsubscribingId === msg.id}
                 />
               ))}
+              </FlatExtraContentContext.Provider>
             </div>
         </motion.div>
       </div>

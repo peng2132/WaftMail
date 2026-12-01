@@ -2,6 +2,8 @@ import { escapeText, latestReplyMessage, replyFields, type ReplyMode } from "@/l
 import { readMessageBody } from "@/lib/messageBody";
 import { confirmMailAction } from "@/lib/mailConfirmation";
 import { destinationName, rememberMoveTarget, type MoveDestination } from "@/lib/moveTargets";
+import { jsonEqual } from "@/lib/jsonEqual";
+import { perfMark } from "@/lib/perf";
 import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
 import { toast } from "sonner";
@@ -326,8 +328,9 @@ const savedLayout = typeof window !== "undefined" ? readLayout() : {};
 // ---- Structural sharing ----
 // Every refresh returns freshly deserialized objects. Reusing the previous object when
 // nothing changed keeps memoized rows and the sanitized mail body from re-rendering.
+// `jsonEqual` gives the answer of comparing the two JSON texts without writing them out.
 function sameJson(a: unknown, b: unknown): boolean {
-  return a === b || JSON.stringify(a) === JSON.stringify(b);
+  return a === b || jsonEqual(a, b);
 }
 
 function shareList<T extends { id: string }>(prev: T[], next: T[]): T[] {
@@ -767,6 +770,7 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
   },
 
   selectThread: async (threadId) => {
+    if (threadId) perfMark("waft:thread-open");
     const request = ++detailVersion;
     const spam = get().activeFolderRole === "spam";
     const current = get().activeDetail;

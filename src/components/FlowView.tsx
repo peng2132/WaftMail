@@ -36,7 +36,7 @@ import {
   TRANSITION_BASE,
   TRANSITION_FAST,
 } from "@/lib/motion";
-import { sanitizeEmailHtml } from "@/lib/emailSanitizer";
+import { sanitizeMessageHtml } from "@/lib/emailSanitizer";
 import { useDefaultRemoteImages, useMessageBody } from "@/lib/messageBody";
 import {
   detectNeedsTranslation,
@@ -298,10 +298,9 @@ export function FlowView() {
   const allowRemoteImages = allowByDefault || (imageKey !== null && imageKey === imagesAllowedFor);
   const sanitized = useMemo(() => {
     if (!rendered) return null;
-    return sanitizeEmailHtml(rendered.htmlBody || rendered.textBody, {
+    return sanitizeMessageHtml(rendered, {
       allowRemoteImages,
       blockTrackers: settings.blockTrackers,
-      attachments: rendered.attachments,
     });
   }, [
     rendered,
