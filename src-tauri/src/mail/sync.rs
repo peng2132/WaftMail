@@ -141,16 +141,43 @@ pub async fn sync_account_now(
     sync_locked(app, db, account_id).await
 }
 
-async fn poll_account<F, Fut>(interval: Duration, mut sync: F)
-where
+/// A burst of arriving mail is announced message by message; give it a moment so one sync
+/// collects all of it.
+const NEW_MAIL_SETTLE: Duration = Duration::from_secs(1);
+
+/// Syncs, waits `interval`, and repeats until `sync` returns `None`.
+///
+/// `wake` cuts the wait short: the new-mail watcher signals it when the inbox grew, so the
+/// next sync runs now (after `settle`) instead of at the next interval. A signal that
+/// arrives while a sync is running is kept and starts another one right after it, because
+/// the running sync may already have read the inbox. After a failed sync the wait grows as
+/// before and is not cut short, so a server in trouble is not contacted any sooner.
+async fn poll_account<F, Fut>(
+    interval: Duration,
+    wake: &tokio::sync::Notify,
+    settle: Duration,
+    mut sync: F,
+) where
     F: FnMut() -> Fut,
     Fut: Future<Output = Option<bool>>,
 {
+    use futures::FutureExt;
     let mut failures = 0;
-    while let Some(ok) = sync().await {
+    loop {
+        // Whatever was announced up to this point is covered by the sync that starts here,
+        // so a burst of new mail leads to one sync, not one per message.
+        let _ = wake.notified().now_or_never();
+        let Some(ok) = sync().await else { break };
         failures = if ok { 0 } else { (failures + 1).min(3) };
         let delay = (interval * (1 << failures)).min(Duration::from_secs(300));
-        tokio::time::sleep(delay).await;
+        if failures == 0 {
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = wake.notified() => tokio::time::sleep(settle).await,
+            }
+        } else {
+            tokio::time::sleep(delay).await;
+        }
     }
 }
 
@@ -167,7 +194,8 @@ pub async fn background_sync(app: AppHandle, db: Database) {
                 workers.entry(id.clone()).or_insert_with(|| {
                     let (app, db) = (app.clone(), db.clone());
                     tauri::async_runtime::spawn(async move {
-                        poll_account(Duration::from_secs(60), || {
+                        let wake = tokio::sync::Notify::new();
+                        let polling = poll_account(Duration::from_secs(60), &wake, NEW_MAIL_SETTLE, || {
                             let (app, db, id) = (&app, &db, &id);
                             async move {
                                 match db.can_sync_in_background(id) {
@@ -176,7 +204,19 @@ pub async fn background_sync(app: AppHandle, db: Database) {
                                     Err(_) => Some(false),
                                 }
                             }
-                        }).await;
+                        });
+                        // The watcher lives exactly as long as this worker: when polling ends
+                        // (account removed, or waiting for a new password) it is dropped and
+                        // its connection closes. If watching is not possible it simply
+                        // finishes and polling carries on alone.
+                        let watching = async {
+                            super::watch::watch_account(&db, &id, &wake).await;
+                            std::future::pending::<()>().await
+                        };
+                        tokio::select! {
+                            _ = polling => {}
+                            _ = watching => {}
+                        }
                     })
                 });
             }
@@ -190,13 +230,18 @@ async fn slow_account_does_not_block_repeated_polls_for_another_account() {
     let gate = std::sync::Arc::new(tokio::sync::Notify::new());
     let slow = {
         let gate = gate.clone();
-        tokio::spawn(poll_account(Duration::from_millis(5), move || {
-            let gate = gate.clone();
-            async move { gate.notified().await; None }
-        }))
+        tokio::spawn(async move {
+            let wake = tokio::sync::Notify::new();
+            poll_account(Duration::from_millis(5), &wake, Duration::ZERO, move || {
+                let gate = gate.clone();
+                async move { gate.notified().await; None }
+            })
+            .await
+        })
     };
     let mut rounds = 0;
-    tokio::time::timeout(Duration::from_secs(1), poll_account(Duration::from_millis(5), || {
+    let wake = tokio::sync::Notify::new();
+    tokio::time::timeout(Duration::from_secs(1), poll_account(Duration::from_millis(5), &wake, Duration::ZERO, || {
         rounds += 1;
         std::future::ready((rounds < 4).then_some(true))
     })).await.unwrap();
@@ -204,6 +249,93 @@ async fn slow_account_does_not_block_repeated_polls_for_another_account() {
     assert!(!slow.is_finished());
     gate.notify_one();
     slow.await.unwrap();
+}
+
+/// Waits (on a slow machine, for seconds) until `rounds` syncs have run, then checks that
+/// no further one follows.
+#[cfg(test)]
+async fn settles_at(rounds: &std::sync::atomic::AtomicUsize, expected: usize) {
+    use std::sync::atomic::Ordering;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while rounds.load(Ordering::SeqCst) < expected {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("sync {expected} never ran"));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(rounds.load(Ordering::SeqCst), expected);
+}
+
+#[tokio::test]
+async fn new_mail_starts_the_next_sync_at_once_but_never_shortens_a_backoff() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // Healthy account, one sync per 30 s. Without a signal nothing happens for a while.
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let rounds = Arc::new(AtomicUsize::new(0));
+    let worker = {
+        let (wake, rounds) = (wake.clone(), rounds.clone());
+        tokio::spawn(async move {
+            poll_account(Duration::from_secs(30), &wake, Duration::from_millis(20), || {
+                rounds.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Some(true))
+            })
+            .await
+        })
+    };
+    settles_at(&rounds, 1).await;
+    // New mail: the next sync runs right away instead of 30 s later.
+    wake.notify_one();
+    settles_at(&rounds, 2).await;
+    // Several announcements in one burst are one sync.
+    wake.notify_one();
+    wake.notify_one();
+    wake.notify_one();
+    settles_at(&rounds, 3).await;
+    worker.abort();
+
+    // An account whose sync fails keeps its growing wait, signal or not.
+    let rounds = Arc::new(AtomicUsize::new(0));
+    let failing = {
+        let (wake, rounds) = (wake.clone(), rounds.clone());
+        tokio::spawn(async move {
+            poll_account(Duration::from_secs(30), &wake, Duration::from_millis(20), || {
+                rounds.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Some(false))
+            })
+            .await
+        })
+    };
+    settles_at(&rounds, 1).await;
+    wake.notify_one();
+    settles_at(&rounds, 1).await;
+    failing.abort();
+}
+
+#[tokio::test]
+async fn mail_announced_during_a_sync_is_fetched_by_one_more_sync_right_after() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let rounds = Arc::new(AtomicUsize::new(0));
+    let worker = {
+        let (wake, rounds) = (wake.clone(), rounds.clone());
+        tokio::spawn(async move {
+            poll_account(Duration::from_secs(30), &wake, Duration::from_millis(10), || {
+                let (wake, rounds) = (wake.clone(), rounds.clone());
+                async move {
+                    // The first sync is still running when the announcement comes in.
+                    if rounds.fetch_add(1, Ordering::SeqCst) == 0 {
+                        wake.notify_one();
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    Some(true)
+                }
+            })
+            .await
+        })
+    };
+    settles_at(&rounds, 2).await;
+    worker.abort();
 }
 
 /// Follow-up work requested by local actions, per account. `true` means the action moved

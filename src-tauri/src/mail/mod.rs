@@ -7,3 +7,4 @@ pub mod oauth;
 pub mod smtp;
 pub mod sync;
 pub mod unsubscribe;
+pub(crate) mod watch;
