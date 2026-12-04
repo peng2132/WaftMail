@@ -1026,6 +1026,71 @@ pub fn decode_mutf7(input: &str) -> String {
     out
 }
 
+/// Reverses RFC 3501 quoted-string escaping (`\\` -> `\`, `\"` -> `"`).
+///
+/// `imap-proto`'s `quoted()` parser returns the raw slice between the double quotes without
+/// unescaping `quoted-specials`, whereas `async-imap` re-escapes every `\` and `"` when
+/// issuing `EXAMINE`, `SELECT`, `RENAME`, `DELETE`, `UID MOVE`, `UID COPY`, or `SUBSCRIBE`.
+/// Returns `None` when `raw` has no escape sequences or is not a valid quoted-string body.
+fn unescape_imap_quoted(raw: &str) -> Option<String> {
+    if !raw.contains('\\') {
+        return None;
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => match chars.next() {
+                Some(escaped @ ('\\' | '"')) => out.push(escaped),
+                _ => return None,
+            },
+            '"' => return None,
+            other => out.push(other),
+        }
+    }
+    Some(out)
+}
+
+/// Returns true when the mailbox name token in a raw `* LIST` response line was encoded as an
+/// RFC 3501 quoted string (`"..."`) rather than a literal (`{N}\r\n...`) or atom.
+fn list_mailbox_is_quoted(raw: &[u8]) -> bool {
+    let Some(open) = raw.iter().position(|&b| b == b'(') else {
+        return false;
+    };
+    let Some(close_rel) = raw[open + 1..].iter().position(|&b| b == b')') else {
+        return false;
+    };
+    let Some(rest) = raw[open + 1 + close_rel + 1..].strip_prefix(b" ") else {
+        return false;
+    };
+    let after_delim = if rest.starts_with(b"\"") {
+        let mut i = 1;
+        let mut closed = false;
+        while i < rest.len() {
+            match rest[i] {
+                b'\\' => i += 2,
+                b'"' => {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                _ => i += 1,
+            }
+        }
+        if !closed {
+            return false;
+        }
+        &rest[i..]
+    } else if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case(b"NIL") {
+        &rest[3..]
+    } else {
+        return false;
+    };
+    after_delim
+        .strip_prefix(b" ")
+        .is_some_and(|name| name.starts_with(b"\""))
+}
+
 struct RemoteFolder {
     remote_name: String,
     decoded_name: String,
@@ -1062,7 +1127,7 @@ async fn list_remote_folders(session: &mut ImapSession) -> Result<Vec<RemoteFold
             .map_err(|_| "读取 IMAP 文件夹列表超时")?
             .map_err(|e| format!("读取目录失败: {e}"))?
             .ok_or("读取 IMAP 目录时连接已关闭")?;
-        let (name, delimiter, attrs) = match response.parsed() {
+        let (raw_name, raw_delimiter, attrs) = match response.parsed() {
             Response::Done { tag: done, status, outcome } if *done == tag => {
                 if *status != Status::Ok {
                     return Err(format!("LIST 文件夹失败: {}", outcome.information.as_deref().unwrap_or("服务器拒绝")));
@@ -1073,7 +1138,7 @@ async fn list_remote_folders(session: &mut ImapSession) -> Result<Vec<RemoteFold
                 return Err("读取 IMAP 目录时连接已关闭".into());
             }
             Response::MailboxData(MailboxDatum::List(entry)) => {
-                (&entry.name, &entry.delimiter, &entry.name_attributes)
+                (entry.name.as_ref(), entry.delimiter.as_deref(), &entry.name_attributes)
             }
             _ => continue,
         };
@@ -1083,14 +1148,23 @@ async fn list_remote_folders(session: &mut ImapSession) -> Result<Vec<RemoteFold
         }) {
             continue;
         }
-        let decoded_name = decode_mutf7(name);
+        let unescaped_name = if raw_name.contains('\\') && list_mailbox_is_quoted(response.borrow_owner()) {
+            unescape_imap_quoted(raw_name)
+        } else {
+            None
+        };
+        let remote_name = unescaped_name.unwrap_or_else(|| raw_name.to_owned());
+        let delimiter = raw_delimiter.map(|sep| {
+            unescape_imap_quoted(sep).unwrap_or_else(|| sep.to_owned())
+        });
+        let decoded_name = decode_mutf7(&remote_name);
         let explicit = server_folder_role(&decoded_name, attrs);
         let role = explicit.unwrap_or_else(|| infer_folder_role(&decoded_name, attrs));
         folders.push(RemoteFolder {
-            remote_name: name.to_string(),
+            remote_name,
             special_use: is_imap_special_use(&decoded_name, attrs),
             decoded_name,
-            delimiter: delimiter.as_deref().map(str::to_owned),
+            delimiter,
             role,
             server_role: explicit.is_some(),
         });
@@ -1487,6 +1561,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quoted_imap_labels_sync_incrementally_without_rebinding_old_folders() {
+        let db = Database::open_in_memory().unwrap();
+        let account = crate::perf_tests::add_account(&db, "imap-quoted-labels");
+        let old_name = r#"Team\\A\"B"#;
+        let old_id = db.upsert_folder(&account, old_name, old_name, "label", Some("#E11D48"), 10).unwrap();
+        db.finish_imap_folder(&old_id, 9, 2, &[], &[], &[]).unwrap();
+        let other = crate::perf_tests::add_account(&db, "imap-other-labels");
+        let other_id = db.upsert_folder(&other, old_name, old_name, "label", None, 10).unwrap();
+
+        for expected_stored in [1, 0] {
+            let (session, server) = folder_session(|command| match command {
+                "LIST \"\" *" => (concat!(
+                    "* LIST () NIL INBOX\r\n",
+                    "* LIST () \"\\\\\" \"Team\\\\A\\\"B\"\r\n",
+                    "* LIST () \"/\" \"A\\\\\"\r\n",
+                    "* LIST () \"/\" {3}\r\nA\\\\\r\n",
+                    "* LIST () \"/\" \"&mHl27g-\\\\\"\r\n",
+                    "* LIST () \"\\\"\" \"Team\\\"Leaf\"\r\n",
+                ).into(), "OK"),
+                r#"EXAMINE "Team\\A\"B""# => (
+                    "* 1 EXISTS\r\n* OK [UIDVALIDITY 21] epoch\r\n* OK [UIDNEXT 2] next\r\n* OK [HIGHESTMODSEQ 5] modseq\r\n".into(),
+                    "OK",
+                ),
+                r#"EXAMINE "INBOX""# | r#"EXAMINE "A\\""# | r#"EXAMINE "A\\\\""# |
+                r#"EXAMINE "&mHl27g-\\""# | r#"EXAMINE "Team\"Leaf""# => (
+                    "* 0 EXISTS\r\n* OK [UIDVALIDITY 7] epoch\r\n".into(), "OK",
+                ),
+                "UID FETCH 1:* (UID FLAGS)" => ("* 1 FETCH (UID 1 FLAGS ())\r\n".into(), "OK"),
+                cmd if cmd.starts_with("UID FETCH 1 ") && cmd.contains("BODY.PEEK") => {
+                    let body = "From: Sender <sender@example.invalid>\r\nTo: self@example.invalid\r\n\
+                        Subject: Quoted folder fixture\r\nMessage-ID: <quoted@example.invalid>\r\n\r\nBody\r\n";
+                    (format!("* 1 FETCH (UID 1 FLAGS () BODY[] {{{}}}\r\n{body})\r\n", body.len()), "OK")
+                }
+                "LOGOUT" => ("* BYE finished\r\n".into(), "OK"),
+                cmd if cmd.starts_with("EXAMINE ") => (String::new(), "NO"),
+                _ => panic!("unexpected command {command}"),
+            }).await;
+
+            let stored = sync_session(
+                session, &db, &account, "self@example.invalid", Path::new(""), false,
+                || async { Err("unexpected reconnect".into()) }, |_| {},
+            ).await.expect("the server accepts each exact mailbox name");
+            assert_eq!(stored, expected_stored);
+            let commands = server.await.unwrap();
+            assert_eq!(commands.iter().filter(|cmd| cmd.contains("BODY.PEEK")).count(), expected_stored);
+        }
+
+        let folders = db.list_folders(Some(&account)).unwrap();
+        for (remote, display) in [
+            (r#"Team\A"B"#, r#"A"B"#),
+            (r"A\", r"A\"),
+            (r"A\\", r"A\\"),
+            (r"&mHl27g-\", r"项目\"),
+            (r#"Team"Leaf"#, "Leaf"),
+        ] {
+            assert!(folders.iter().any(|f| f.remote_name == remote && f.name == display), "missing {remote:?}");
+        }
+        let corrected = folders.iter().find(|f| f.remote_name == r#"Team\A"B"#).unwrap();
+        assert_ne!(corrected.id, old_id);
+        assert_eq!(db.imap_flags(&corrected.id, 21).unwrap().len(), 1);
+        assert_eq!(db.get_folder_sync_info(&account, old_name).unwrap(), (9, 2));
+        assert!(db.remote_folder(&account, &old_id).unwrap().is_none());
+        assert_eq!(db.remote_folder(&other, &other_id).unwrap().as_deref(), Some(old_name));
+    }
+
+    #[tokio::test]
     async fn imap_folder_edit_preserves_hierarchy_and_refuses_system_folders() {
         let db = Database::open_in_memory().unwrap();
         db.seed_demo_if_empty().unwrap();
@@ -1526,6 +1666,38 @@ mod tests {
         assert!(db.remote_folder(&a.id, &child).unwrap().is_some());
         drop(session);
         assert_eq!(server.await.unwrap().iter().filter(|c| c.starts_with("DELETE ")).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn imap_folder_edits_quote_each_name_once() {
+        let db = Database::open_in_memory().unwrap();
+        let account = crate::perf_tests::add_account(&db, "imap-quoted-edits");
+        let old = r#"Team\A"B"#;
+        let new = r#"Team\C"D"#;
+        let id = db.upsert_folder(&account, r#"A"B"#, old, "label", None, 10).unwrap();
+        let mut renamed = false;
+        let (mut session, server) = folder_session(move |command| match command {
+            "LIST \"\" *" => {
+                let wire = if renamed { r#"Team\\C\"D"# } else { r#"Team\\A\"B"# };
+                (format!("* LIST () \"\\\\\" \"{wire}\"\r\n"), "OK")
+            }
+            "CAPABILITY" => ("* CAPABILITY IMAP4rev1\r\n".into(), "OK"),
+            r#"RENAME "Team\\A\"B" "Team\\C\"D""# => {
+                renamed = true;
+                (String::new(), "OK")
+            }
+            r#"DELETE "Team\\C\"D""# if renamed => (String::new(), "OK"),
+            _ => panic!("unexpected command {command}"),
+        }).await;
+
+        edit_folder(&mut session, &db, &account, old, Some(r#"C"D"#), false).await.unwrap();
+        assert_eq!(db.remote_folder(&account, &id).unwrap().as_deref(), Some(new));
+        edit_folder(&mut session, &db, &account, new, None, false).await.unwrap();
+        assert!(db.remote_folder(&account, &id).unwrap().is_none());
+        drop(session);
+        let commands = server.await.unwrap();
+        assert_eq!(commands.iter().filter(|cmd| cmd.starts_with("RENAME ")).count(), 1);
+        assert_eq!(commands.iter().filter(|cmd| cmd.starts_with("DELETE ")).count(), 1);
     }
 
     #[tokio::test]
@@ -1926,5 +2098,32 @@ mod tests {
         assert_eq!((stored, bodies.len()), (0, 0));
         let inbox = db.list_folders(Some(&a.id)).unwrap().into_iter().find(|f| f.remote_name == "INBOX").unwrap();
         assert_eq!(db.imap_flags(&inbox.id, 7).unwrap().len(), 6);
+    }
+
+    #[test]
+    fn unescapes_only_valid_imap_quoted_sequences_and_detects_quoted_list_entries() {
+        assert_eq!(unescape_imap_quoted("INBOX"), None);
+        assert_eq!(unescape_imap_quoted(r"A\\ "), Some(r"A\ ".into()));
+        assert_eq!(unescape_imap_quoted(r"A\\"), Some(r"A\".into()));
+        assert_eq!(unescape_imap_quoted(r#"A\"B"#), Some(r#"A"B"#.into()));
+        assert_eq!(unescape_imap_quoted(r#"A\\\"B"#), Some(r#"A\"B"#.into()));
+        assert_eq!(unescape_imap_quoted(r"A\\\\"), Some(r"A\\".into()));
+        assert_eq!(unescape_imap_quoted(r"\\"), Some(r"\".into()));
+        assert_eq!(unescape_imap_quoted(r"A\"), None);
+        assert_eq!(unescape_imap_quoted(r"A\B"), None);
+        assert_eq!(unescape_imap_quoted(r#"A"B"#), None);
+        assert_eq!(unescape_imap_quoted(r#"A\\"B"#), None);
+
+        assert!(list_mailbox_is_quoted(b"* LIST () \"/\" \"A\\\\ \"\r\n"));
+        assert!(list_mailbox_is_quoted(b"* LIST (\\HasNoChildren) \"\\\\\" \"Team\\\\Sub\"\r\n"));
+        assert!(list_mailbox_is_quoted(b"* LIST () NIL \"A\\\"B\"\r\n"));
+        assert!(list_mailbox_is_quoted(b"* LIST () \"\\\"\" \"A\\\\\"\r\n"));
+        assert!(!list_mailbox_is_quoted(b"* LIST () \"/\" {3}\r\nA\\\\\r\n"));
+        assert!(!list_mailbox_is_quoted(b"* LIST () \"/\" {4}\r\n\"A\\\"\"\r\n"));
+        assert!(!list_mailbox_is_quoted(b"* LIST () \"/\" INBOX\r\n"));
+        // Trailing bytes from a following buffered response must not affect the current line.
+        assert!(!list_mailbox_is_quoted(
+            b"* LIST () \"/\" {3}\r\nA\\\\\r\n* LIST () \"/\" \"Next\"\r\n"
+        ));
     }
 }
