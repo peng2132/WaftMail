@@ -16,6 +16,14 @@
 | 邮箱登录、模型和翻译密钥 | `src-tauri/src/credentials.rs`、`src-tauri/src/credentials/windows_store.rs`、`src-tauri/src/mail/oauth.rs` |
 | 数据库、索引和升级 | `src-tauri/src/db/`、`src-tauri/src/reliability_tests.rs` |
 | CI、签名和安装包 | `.github/workflows/`、`src-tauri/tauri.conf.json`、[发版流程](docs/releasing.md) |
+| 应用内更新 | `src/hooks/useDesktopUpdater.ts`、`src-tauri/src/desktop_update.rs`、[自动更新与验收](docs/automatic-updates.md) |
+
+## 发版与更新
+
+- 发版前读[发版手册](docs/releasing.md)和[发布候选验收](docs/testing.md#发布候选验收)。只有本次任务明确授权正式发版时，才推正式标签或运行 `Desktop release`。发布触发后会自动公开完整 Release。
+- 将四处项目版本与 `v主版本.次版本.修订号` 对齐，候选必须高于所有已公开的正式版本，并且对应 `main` 上由推送触发的成功 CI。每个版本按[模板](docs/releases/README.md)写中英文用户更新说明，逐条写实际新增、改进和修复。GitHub Release 和侧栏使用该文件，PR 摘要、贡献者名单和提交对比留在开发记录。
+- 正式发布由同一任务核对四个安装包、两平台更新签名和 `latest.json` 后推进 `Latest`。保持既有发布密钥的信任连续性。已公开版本的修订使用更高版本号。
+- 分别记录 macOS、Windows 实际安装并从旧版进入应用内更新的结果。使用测试公钥、隔离邮箱数据和测试入口验收。预发布测试及失败恢复按[自动更新文档](docs/automatic-updates.md#实施与验收)执行。
 
 ## 邮件与本地数据
 
@@ -23,6 +31,10 @@
 - 使用合成邮箱、虚构附件和隔离的应用数据测试。提交、日志、截图和公开报告里只使用脱敏材料。
 - 同步和迁移改动保留旧版邮件、草稿和索引，验证中断、失败和重试。发送相关改动核对最终账号、收件人与附件，并测试失败或结果未知时的重试行为。
 - UI 更改沿用现有组件和命令边界，跨平台交互分别核对窗口、键盘和路径行为。
+
+## Release 说明
+
+- 每个版本按[模板](docs/releases/README.md)提供中英文用户说明，逐条写实际新增、改进和修复。使用工作流读入该文件生成正文。PR 摘要、贡献者名单和提交对比留在开发记录。
 
 ## 完成前
 

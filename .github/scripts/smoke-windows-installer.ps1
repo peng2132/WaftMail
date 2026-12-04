@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory)]
-    [string] $BundleDirectory
+    [string] $BundleDirectory,
+    [string] $VisualDirectory
 )
 
 Set-StrictMode -Version Latest
@@ -24,6 +25,8 @@ $installDir = Join-Path ([IO.Path]::GetTempPath()) "WaftMail-smoke-$([guid]::New
 $binary = Join-Path $installDir 'Waft.exe'
 $uninstaller = Join-Path $installDir 'uninstall.exe'
 $app = $null
+$browserPolicy = $null
+$addedBrowserPolicy = $false
 
 try {
     # NSIS requires /D= to appear last without quoting its value.
@@ -35,7 +38,25 @@ try {
         throw 'Installation did not create Waft.exe and uninstall.exe.'
     }
 
-    $app = Start-Process -FilePath $binary -PassThru
+    $launch = @{ FilePath = $binary; PassThru = $true }
+    if ($VisualDirectory) {
+        $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+        $listener.Start()
+        try { $port = $listener.LocalEndpoint.Port } finally { $listener.Stop() }
+        $arguments = "--remote-debugging-port=$port --remote-debugging-address=127.0.0.1"
+        if ($env:GITHUB_ACTIONS -eq 'true') {
+            # Elevated runners ignore WebView2 environment overrides. Scope the temporary policy to Waft.
+            $browserPolicy = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey('Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments')
+            if ($browserPolicy.GetValueNames() -contains 'Waft.exe') {
+                throw 'Use a clean Windows runner with no existing Waft WebView2 policy.'
+            }
+            $browserPolicy.SetValue('Waft.exe', $arguments, [Microsoft.Win32.RegistryValueKind]::String)
+            $addedBrowserPolicy = $true
+        } else {
+            $launch.Environment = @{ WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $arguments }
+        }
+    }
+    $app = Start-Process @launch
     $timer = [Diagnostics.Stopwatch]::StartNew()
     do {
         Start-Sleep -Milliseconds 250
@@ -50,8 +71,137 @@ try {
         throw 'Waft did not open its main window and initialize its database within 45 seconds.'
     }
     Write-Host 'Waft installed, opened its main window and created its database.'
+
+    if ($VisualDirectory) {
+        [void](New-Item -ItemType Directory -Path $VisualDirectory -Force)
+        Add-Type -AssemblyName System.Drawing
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class WaftWindowFrame {
+    [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] public struct Point { public int X, Y; }
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out Rect bounds);
+    [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr hwnd, ref Point point);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr dc, uint flags);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")]
+    public static extern int GetWindowLongW(IntPtr hwnd, int index);
+}
+'@
+        function Test-WaftCaption($hwnd, $expected, $outputPath) {
+            $bounds = [WaftWindowFrame+Rect]::new()
+            $origin = [WaftWindowFrame+Point]::new()
+            if (![WaftWindowFrame]::GetWindowRect($hwnd, [ref]$bounds) -or ![WaftWindowFrame]::ClientToScreen($hwnd, [ref]$origin)) {
+                throw 'Could not locate the installed window and its native title bar.'
+            }
+            $width = $bounds.Right - $bounds.Left
+            $height = $origin.Y - $bounds.Top
+            if ($height -lt 8) { throw "Expected a native caption above the client area, found ${height}px." }
+            $bitmap = [Drawing.Bitmap]::new($width, $height, [Drawing.Imaging.PixelFormat]::Format24bppRgb)
+            $graphics = [Drawing.Graphics]::FromImage($bitmap)
+            try {
+                # The DWM caption color is a set-only attribute. Sample the actual non-client pixels.
+                foreach ($method in @('PrintWindow', 'Screen')) {
+                    if ($method -eq 'PrintWindow') {
+                        $dc = $graphics.GetHdc()
+                        try { $captured = [WaftWindowFrame]::PrintWindow($hwnd, $dc, 2) }
+                        finally { $graphics.ReleaseHdc($dc) }
+                        if (!$captured) { continue }
+                    } else {
+                        [void][WaftWindowFrame]::SetForegroundWindow($hwnd)
+                        if ([WaftWindowFrame]::GetForegroundWindow() -ne $hwnd) { break }
+                        $graphics.CopyFromScreen($bounds.Left, $bounds.Top, 0, 0, $bitmap.Size)
+                    }
+                    $bitmap.Save($outputPath, [Drawing.Imaging.ImageFormat]::Png)
+                    $samples = @(foreach ($fraction in @(0.3, 0.5, 0.7)) {
+                        $bitmap.GetPixel([int]($width * $fraction), [int]($height / 2)).ToArgb()
+                    })
+                    if (@($samples | Where-Object { $_ -ne $expected.ToArgb() }).Count -eq 0) {
+                        Write-Host "Native caption matches $($expected.Name) at all three sample points ($method)."
+                        return
+                    }
+                    Write-Host "Native caption samples from $method were $($samples -join ', '), expected $($expected.ToArgb())."
+                }
+                throw 'The rendered native caption does not match the WebView toolbar.'
+            } finally {
+                $graphics.Dispose()
+                $bitmap.Dispose()
+            }
+        }
+        $palette = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '../../src/lib/windowsPalette.json') | ConvertFrom-Json
+        $cases = @(
+            @{ Theme = 'light'; Width = 1280; Language = 'zh-CN' },
+            @{ Theme = 'light'; Width = 1280; Language = 'en' },
+            @{ Theme = 'dark'; Width = 1280; Language = 'en' },
+            @{ Theme = 'light'; Width = 964; Language = 'es' },
+            @{ Theme = 'light'; Width = 740; Language = 'zh-CN' },
+            @{ Theme = 'dark'; Width = 740; Language = 'fr' }
+        )
+        foreach ($case in $cases) {
+            $image = Join-Path $VisualDirectory "$($case.Theme)-$($case.Width)-$($case.Language).png"
+            if ($case.Theme -eq 'dark' -and $case.Width -eq 740) {
+                python (Join-Path $PSScriptRoot 'seed-wide-reader.py') $database
+                if ($LASTEXITCODE -ne 0) { throw 'Could not prepare the wide demo message.' }
+            }
+            node (Join-Path $PSScriptRoot 'check-windows-window.mjs') $port $case.Theme $case.Width $case.Language $image $database
+            if ($LASTEXITCODE -ne 0) {
+                throw "Windows WebView appearance failed for $($case.Theme) at $($case.Width)px."
+            }
+            $app.Refresh()
+            $hwnd = $app.MainWindowHandle
+            # The extended style must describe a regular, opaque window.
+            if (([WaftWindowFrame]::GetWindowLongW($hwnd, -20) -band 0x80000) -ne 0) {
+                throw 'The installed window is still layered.'
+            }
+            $rgb = $palette.($case.Theme).surface
+            $expected = [Drawing.Color]::FromArgb($rgb[0], $rgb[1], $rgb[2])
+            Test-WaftCaption $hwnd $expected ($image -replace '\.png$', '-caption.png')
+        }
+    }
+
+    # Closing the window keeps Waft running in the notification area, and launching it again
+    # brings the same window back instead of starting a second copy.
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class WaftTray {
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+}
+'@
+    $app.Refresh()
+    $mainWindow = $app.MainWindowHandle
+    if ($mainWindow -eq [IntPtr]::Zero) { throw 'Could not find the Waft main window.' }
+    [void][WaftTray]::PostMessageW($mainWindow, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) # WM_CLOSE
+    Start-Sleep -Seconds 3
+    $app.Refresh()
+    if ($app.HasExited) { throw 'Closing the window quit Waft instead of keeping it in the tray.' }
+    if ([WaftTray]::IsWindowVisible($mainWindow)) { throw 'The main window is still visible after it was closed.' }
+    Write-Host 'Closing the window hid it and kept Waft running in the tray.'
+    $second = Start-Process -FilePath $binary -PassThru
+    if (!$second.WaitForExit(30000)) {
+        $second.Kill()
+        throw 'A second launch kept running instead of handing over to the running Waft.'
+    }
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while (![WaftTray]::IsWindowVisible($mainWindow) -and $timer.Elapsed.TotalSeconds -lt 15) {
+        Start-Sleep -Milliseconds 250
+    }
+    if (![WaftTray]::IsWindowVisible($mainWindow)) { throw 'A second launch did not bring the hidden window back.' }
+    $app.Refresh()
+    if ($app.HasExited) { throw 'The running Waft exited when it was launched again.' }
+    Write-Host 'Launching Waft again showed the running window; no second copy stayed open.'
 }
 finally {
+    if ($null -ne $browserPolicy) {
+        try {
+            if ($addedBrowserPolicy) { $browserPolicy.DeleteValue('Waft.exe', $false) }
+        } finally {
+            $browserPolicy.Dispose()
+        }
+    }
     if ($null -ne $app -and !$app.HasExited) {
         if (!$app.CloseMainWindow() -or !$app.WaitForExit(5000)) {
             $app.Kill()

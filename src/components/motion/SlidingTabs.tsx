@@ -5,6 +5,8 @@ export interface TabOption<T extends string> {
   id: T;
   label: string;
   badge?: number;
+  /** For a tab that stands for something switched on or off: a small dot shows which. */
+  on?: boolean;
 }
 
 interface SlidingTabsProps<T extends string> {
@@ -27,6 +29,7 @@ export function SlidingTabs<T extends string>({
 }: SlidingTabsProps<T>) {
   return (
     <div
+      role="tablist"
       className={cn(
         "inline-flex items-center gap-0.5 rounded-full border border-[var(--waftmail-border)] bg-[var(--waftmail-wash)] p-0.5",
         className
@@ -38,6 +41,8 @@ export function SlidingTabs<T extends string>({
           <button
             key={opt.id}
             type="button"
+            role="tab"
+            aria-selected={active}
             onClick={() => onChange(opt.id)}
             className={cn(
               "relative z-10 flex items-center gap-1.5 rounded-full px-3 py-1 text-[12px] font-medium transition-colors duration-150 press-scale",
@@ -54,6 +59,16 @@ export function SlidingTabs<T extends string>({
               />
             )}
             <span>{opt.label}</span>
+            {opt.on !== undefined && (
+              <span
+                aria-hidden
+                data-on={opt.on}
+                className={cn(
+                  "size-[6px] rounded-full",
+                  opt.on ? "bg-[var(--waftmail-green)]" : "bg-[var(--waftmail-ink-3)] opacity-40"
+                )}
+              />
+            )}
             {opt.badge !== undefined && opt.badge > 0 && (
               <span
                 className={cn(

@@ -1,3 +1,4 @@
+import { uiDiagnostic, uiText, useUiLanguage } from "@/i18n";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import * as Tooltip from "@radix-ui/react-tooltip";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
@@ -8,10 +9,9 @@ import { MessageList } from "@/components/MessageList";
 import { ThreadReader } from "@/components/ThreadReader";
 import { FlowView } from "@/components/FlowView";
 import { CommandPalette } from "@/components/CommandPalette";
-const ComposeModal = lazy(() =>
-  import("@/components/ComposeModal").then((m) => ({ default: m.ComposeModal }))
-);
+import { MovePicker } from "@/components/MovePicker";
 import { AddAccountModal } from "@/components/AddAccountModal";
+import { FirstRunTour } from "@/components/FirstRunTour";
 const SettingsModal = lazy(() =>
   import("@/components/SettingsModal").then((m) => ({
     default: m.SettingsModal,
@@ -19,22 +19,23 @@ const SettingsModal = lazy(() =>
 );
 import {
   DEFAULT_LIST_WIDTH,
+  MIN_DETAIL_WIDTH,
+  MIN_LIST_WIDTH,
   NARROW_BREAKPOINT,
   getLastRefreshStartedAt,
   useWaftmailStore,
+  type SettingsTab,
 } from "@/store/useWaftmailStore";
 import { useHotkeys } from "@/hooks/useHotkeys";
+import { useDesktopUpdater } from "@/hooks/useDesktopUpdater";
 import { api } from "@/lib/tauri";
+import { closeComposeWindows, onComposeFinished, onSettingsRequested } from "@/lib/composeWindow";
 import { EASE_APPLE } from "@/lib/motion";
 import { cn } from "@/lib/cn";
 import type { SyncDataChange } from "@/types/mail";
 
-const MIN_LIST_WIDTH = 304;
-const MIN_DETAIL_WIDTH = 440;
-
 export function App() {
-  const composeOpen = useWaftmailStore((s) => s.compose.open);
-  const composeSession = useWaftmailStore((s) => s.compose.session);
+  useUiLanguage();
   const settingsOpen = useWaftmailStore((s) => s.settingsOpen);
   const viewMode = useWaftmailStore((s) => s.viewMode);
   const listWidth = useWaftmailStore((s) => s.listWidth);
@@ -47,26 +48,39 @@ export function App() {
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const listPaneRef = useRef<HTMLDivElement>(null);
+  // Before an update restarts the app, every compose window saves its draft and closes.
+  const updater = useDesktopUpdater(closeComposeWindows);
 
-  useHotkeys();
+  useHotkeys(updater.installing);
 
   useEffect(() => {
     if (settingsOpen) setSettingsLoaded(true);
   }, [settingsOpen]);
 
   useEffect(() => {
-    const { bootstrap, refreshAll, setSyncStatus, setViewportWidth } =
+    const { bootstrap, refreshAll, setSyncStatus, setViewportWidth, finishCompose, setSettingsOpen } =
       useWaftmailStore.getState();
 
-    void bootstrap().catch((e) => toast.error(String(e)));
+    void bootstrap().catch((e) => toast.error(uiDiagnostic(e)));
     const delivery = api.onDelivery((result) => {
-      if (result.outcome === "sent") toast.success(result.detail);
-      else if (result.outcome === "uncertain") toast.warning(result.detail);
-      else toast.error(result.detail);
+      if (result.outcome === "sent") toast.success(uiDiagnostic(result.detail));
+      else if (result.outcome === "uncertain") toast.warning(uiDiagnostic(result.detail));
+      else toast.error(uiDiagnostic(result.detail));
     });
     let unlistenSync: (() => void) | undefined;
     let unlistenData: (() => void) | undefined;
     let stopped = false;
+    const composeFinished = onComposeFinished((result) => {
+      void finishCompose(result).catch((e) => toast.error(uiDiagnostic(e)));
+    });
+    const settingsRequested = onSettingsRequested((tab) => {
+      setSettingsOpen(true, tab as SettingsTab);
+      void import("@tauri-apps/api/window").then(async ({ getCurrentWindow }) => {
+        const win = getCurrentWindow();
+        await win.unminimize();
+        await win.setFocus();
+      }).catch(() => {});
+    });
 
     void api.onSyncStatus((payload) => setSyncStatus(payload)).then((fn) => {
       if (stopped) fn();
@@ -119,6 +133,8 @@ export function App() {
     return () => {
       stopped = true;
       void delivery.then((off) => off());
+      void composeFinished.then((off) => off());
+      void settingsRequested.then((off) => off());
       window.removeEventListener("resize", onResize);
       window.cancelAnimationFrame(resizeFrame);
       window.clearTimeout(refreshTimer);
@@ -181,8 +197,11 @@ export function App() {
   return (
     <MotionConfig reducedMotion="user">
       <Tooltip.Provider>
-        <div className="h-screen w-screen flex overflow-hidden bg-transparent text-[var(--waftmail-ink)]">
-          <Sidebar />
+        <div
+          inert={updater.installing}
+          className="h-screen w-screen flex overflow-hidden bg-transparent text-[var(--waftmail-ink)]"
+        >
+          <Sidebar updater={updater} />
 
           <div className="flex-1 flex min-w-0 min-h-0 relative overflow-hidden">
             <AnimatePresence mode="wait" initial={false}>
@@ -256,13 +275,13 @@ export function App() {
                       <div
                         role="separator"
                         aria-orientation="vertical"
-                        aria-label="调整邮件列表宽度"
+                        aria-label={uiText("调整邮件列表宽度")}
                         onMouseDown={(e) => {
                           e.preventDefault();
                           setDraggingDivider(true);
                         }}
                         onDoubleClick={handleResetListWidth}
-                        title="拖拽调整列宽，双击恢复默认宽度"
+                        title={uiText("拖拽调整列宽，双击恢复默认宽度")}
                         className="group/div relative w-2 -mx-1 z-20 cursor-ew-resize flex items-center justify-center shrink-0"
                       >
                         <span
@@ -284,17 +303,14 @@ export function App() {
           </div>
 
           <CommandPalette />
-          <Suspense fallback={null}>
-            <AnimatePresence>
-              {composeOpen && <ComposeModal key={composeSession} />}
-            </AnimatePresence>
-          </Suspense>
+          <MovePicker />
           <AddAccountModal />
           <Suspense fallback={null}>
-            {(settingsOpen || settingsLoaded) && <SettingsModal />}
+            {(settingsOpen || settingsLoaded) && <SettingsModal updater={updater} />}
           </Suspense>
 
           <MailConfirmation />
+          <FirstRunTour />
           <Toaster
             position="bottom-right"
             richColors

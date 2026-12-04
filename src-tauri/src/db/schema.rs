@@ -1,4 +1,10 @@
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use crate::privacy::extract_otp_code;
+use rusqlite::{params, Connection, Transaction, TransactionBehavior};
+
+const OTP_RULESET_VERSION: i64 = 2;
+pub(super) const LATEST_THREAD_OTP: &str = "(SELECT m.otp_code FROM messages m
+    WHERE m.thread_id = t.id AND m.otp_code IS NOT NULL AND (m.is_spam = 0 OR t.is_spam = 1)
+    ORDER BY m.date DESC, m.rowid DESC LIMIT 1)";
 
 pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
@@ -26,6 +32,12 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             last_synced_at INTEGER,
             created_at INTEGER NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS pop3_downloads (
+            account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            uidl TEXT NOT NULL,
+            PRIMARY KEY (account_id, uidl)
+        ) WITHOUT ROWID;
 
         CREATE TABLE IF NOT EXISTS folders (
             id TEXT PRIMARY KEY NOT NULL,
@@ -253,6 +265,12 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         -- Checked every minute to release due snoozes.
         CREATE INDEX IF NOT EXISTS idx_threads_snoozed
             ON threads(snooze_until) WHERE snooze_until IS NOT NULL;
+        -- The sidebar's unread and total counts are recomputed after every change. With every
+        -- column they look at in one index, they are answered from the index alone instead
+        -- of visiting each conversation.
+        CREATE INDEX IF NOT EXISTS idx_threads_counts
+            ON threads(account_id, folder_id, is_trash, is_unread, in_inbox, is_spam,
+                       is_starred, is_sent, is_draft, is_archived, snooze_until);
         "#,
     )?;
     if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 1 {
@@ -296,6 +314,191 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         )?;
         tx.commit()?;
     }
+    upgrade_to_v5(conn)?;
+    if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 6 {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        if tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? < 6 {
+            // Archiving on a server without an archive folder used to stop before any mail
+            // moved. Waftmail now creates the folder, so those paused archives run once more.
+            tx.execute(
+                "UPDATE pending_ops SET state='pending', next_attempt_at=0
+                 WHERE state='review' AND last_error=?1
+                   AND json_extract(payload_json, '$.action')='archive'",
+                ["无法确认唯一的系统文件夹，移动已暂停。"],
+            )?;
+            tx.pragma_update(None, "user_version", 6)?;
+        }
+        tx.commit()?;
+    }
+    if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 7 {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        if tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? < 7 {
+            // What the optional decision model (or a local rule) concluded about a message:
+            // its category, how likely it needs a reply, and anything that looks like
+            // phishing. The two thread columns repeat the conclusion for the conversation's
+            // latest incoming message so the list can filter on it. Nothing is stored here
+            // while the decision model is off.
+            // Each part is added only where it is missing, so the step can run again over a
+            // database that already has some of it.
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS message_triage (
+                     message_id TEXT PRIMARY KEY NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                     body_version INTEGER NOT NULL,
+                     source TEXT NOT NULL,
+                     category TEXT,
+                     category_p REAL,
+                     reply_p REAL,
+                     phishing_json TEXT,
+                     decided_at INTEGER NOT NULL
+                 ) WITHOUT ROWID;",
+            )?;
+            for (column, kind) in [("triage_category", "TEXT"), ("triage_reply", "REAL")] {
+                let present: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('threads') WHERE name=?1)",
+                    [column],
+                    |r| r.get(0),
+                )?;
+                if !present {
+                    tx.execute_batch(&format!("ALTER TABLE threads ADD COLUMN {column} {kind};"))?;
+                }
+            }
+            tx.pragma_update(None, "user_version", 7)?;
+        }
+        tx.commit()?;
+    }
+    upgrade_to_v8(conn)?;
+    upgrade_to_v9(conn)?;
+    upgrade_to_v10(conn)?;
+    upgrade_to_v11(conn)?;
+    revalidate_cached_otp(conn)
+}
+
+fn upgrade_to_v11(conn: &Connection) -> rusqlite::Result<()> {
+    if conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? >= 11 {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS address_book (
+             email TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL
+         ) WITHOUT ROWID;
+         PRAGMA user_version=11;",
+    )?;
+    tx.commit()
+}
+
+fn upgrade_to_v10(conn: &Connection) -> rusqlite::Result<()> {
+    if conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? >= 10 {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS gmail_message_bodies (
+             id BLOB PRIMARY KEY, html TEXT NOT NULL, text TEXT NOT NULL
+         ) WITHOUT ROWID;",
+    )?;
+    for (column, definition) in [("shared_body_id", "BLOB"), ("evicted", "INTEGER NOT NULL DEFAULT 0")] {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('message_bodies') WHERE name=?1)", [column], |r| r.get(0),
+        )?;
+        if !exists {
+            tx.execute_batch(&format!("ALTER TABLE message_bodies ADD COLUMN {column} {definition}"))?;
+        }
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_message_bodies_shared ON message_bodies(shared_body_id) WHERE shared_body_id IS NOT NULL;
+         CREATE TRIGGER IF NOT EXISTS release_deleted_gmail_body AFTER DELETE ON message_bodies
+            WHEN OLD.shared_body_id IS NOT NULL BEGIN
+            DELETE FROM gmail_message_bodies WHERE id=OLD.shared_body_id
+               AND NOT EXISTS(SELECT 1 FROM message_bodies WHERE shared_body_id=OLD.shared_body_id);
+         END;
+         CREATE TRIGGER IF NOT EXISTS release_updated_gmail_body AFTER UPDATE OF shared_body_id ON message_bodies
+            WHEN OLD.shared_body_id IS NOT NULL AND NEW.shared_body_id IS NOT OLD.shared_body_id BEGIN
+            DELETE FROM gmail_message_bodies WHERE id=OLD.shared_body_id
+               AND NOT EXISTS(SELECT 1 FROM message_bodies WHERE shared_body_id=OLD.shared_body_id);
+         END;
+         PRAGMA user_version=10;",
+    )?;
+    tx.commit()
+}
+
+fn upgrade_to_v9(conn: &Connection) -> rusqlite::Result<()> {
+    if conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? >= 9 {
+        return Ok(());
+    }
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? < 9 {
+        for (column, default) in [("is_system", 0), ("is_hidden", 0), ("is_present", 1)] {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('folders') WHERE name=?1)",
+                [column], |row| row.get(0),
+            )?;
+            if !exists {
+                tx.execute_batch(&format!("ALTER TABLE folders ADD COLUMN {column} INTEGER NOT NULL DEFAULT {default};"))?;
+            }
+        }
+        tx.execute_batch(
+            "UPDATE folders SET is_system=1 WHERE role!='label'
+               OR (account_id IN (SELECT id FROM accounts WHERE provider='gmail')
+                 AND (lower(remote_name) GLOB '[[]gmail]/*'
+                   OR lower(remote_name) GLOB '[[]googlemail]/*'
+                   OR lower(remote_name) GLOB '[[]google mail]/*'));
+             PRAGMA user_version=9;",
+        )?;
+    }
+    tx.commit()
+}
+
+fn upgrade_to_v8(conn: &Connection) -> rusqlite::Result<()> {
+    if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? >= 8 {
+        return Ok(());
+    }
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? < 8 {
+        for (column, kind) in [("last_sent_message_id", "TEXT"), ("last_sent_date", "INTEGER")] {
+            let present: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('threads') WHERE name=?1)",
+                [column],
+                |row| row.get(0),
+            )?;
+            if !present {
+                tx.execute_batch(&format!("ALTER TABLE threads ADD COLUMN {column} {kind};"))?;
+            }
+        }
+        let has_baseline: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('accounts') WHERE name='decision_baseline_at')",
+            [], |row| row.get(0),
+        )?;
+        if !has_baseline {
+            tx.execute_batch(
+                "ALTER TABLE accounts ADD COLUMN decision_baseline_at INTEGER;
+                 UPDATE accounts SET decision_baseline_at=last_synced_at;",
+            )?;
+        }
+        tx.execute_batch(
+            "UPDATE threads SET last_sent_message_id=(
+                 SELECT id FROM messages m WHERE m.thread_id=threads.id AND m.is_sent=1
+                   AND m.is_draft=0 AND m.is_trash=0 AND m.is_spam=0
+                 ORDER BY m.date DESC, m.rowid DESC LIMIT 1
+             ) WHERE is_sent=1;
+             UPDATE threads SET last_sent_date=(SELECT date FROM messages m WHERE m.id=last_sent_message_id),
+                 is_sent=last_sent_message_id IS NOT NULL WHERE is_sent=1;
+             CREATE INDEX IF NOT EXISTS idx_threads_sent_date ON threads(last_sent_date DESC,id DESC)
+                 WHERE is_sent=1 AND is_trash=0;
+             CREATE INDEX IF NOT EXISTS idx_threads_sent_account ON threads(account_id,last_sent_date DESC,id DESC)
+                 WHERE is_sent=1 AND is_trash=0;
+             UPDATE attachments SET filename=CASE WHEN filename IN ('','attachment','attachment.bin')
+                 THEN 'message.eml' ELSE filename || '.eml' END
+                 WHERE lower(mime_type)='message/rfc822' AND lower(filename) NOT LIKE '%.eml';
+             INSERT OR IGNORE INTO kv_settings(key,value_json)
+                 VALUES('decision_auto_since',CAST(unixepoch('subsec')*1000 AS INTEGER));
+             PRAGMA user_version=8;",
+        )?;
+    }
+    tx.commit()
+}
+
+fn upgrade_to_v5(conn: &Connection) -> rusqlite::Result<()> {
     if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? >= 5 {
         return Ok(());
     }
@@ -334,5 +537,49 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         )?;
     }
     tx.pragma_update(None, "user_version", 5)?;
+    tx.commit()
+}
+
+fn revalidate_cached_otp(conn: &Connection) -> rusqlite::Result<()> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let needs_refresh = tx.execute(
+        "INSERT INTO kv_settings (key, value_json) VALUES ('otp_ruleset_version', ?1)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json
+         WHERE CAST(kv_settings.value_json AS INTEGER) < ?1",
+        [OTP_RULESET_VERSION],
+    )?;
+    if needs_refresh == 0 {
+        return tx.commit();
+    }
+
+    let mut changed = Vec::new();
+    {
+        let mut select = tx.prepare(
+            "SELECT m.id, m.otp_code, m.subject, COALESCE(b.text, '')
+             FROM messages m LEFT JOIN message_bodies b ON b.message_id = m.id
+             WHERE m.otp_code IS NOT NULL",
+        )?;
+        let mut rows = select.query([])?;
+        while let Some(row) = rows.next()? {
+            let old_code: String = row.get(1)?;
+            let subject: String = row.get(2)?;
+            let body: String = row.get(3)?;
+            let code = extract_otp_code(&subject, &body);
+            if code.as_deref() != Some(old_code.as_str()) {
+                changed.push((row.get::<_, String>(0)?, code));
+            }
+        }
+    }
+    {
+        let mut update = tx.prepare("UPDATE messages SET otp_code = ?2 WHERE id = ?1")?;
+        for (id, code) in changed {
+            update.execute(params![id, code])?;
+        }
+    }
+    // Match the thread summary's latest-code and spam rules.
+    tx.execute(
+        &format!("UPDATE threads AS t SET otp_code = {LATEST_THREAD_OTP} WHERE t.otp_code IS NOT NULL"),
+        [],
+    )?;
     tx.commit()
 }

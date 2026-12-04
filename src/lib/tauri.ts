@@ -1,23 +1,32 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { openUrl } from "@tauri-apps/plugin-opener";
+import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
+import type { UiLanguage } from "@/i18n/languages";
 import type {
   Account,
   AiConfig,
+  DecisionConfig,
+  MessageTriage,
+  SaveDecisionConfigRequest,
+  TriageCounts,
   AiPolishRequest,
   AiPolishResponse,
   AiReplyRequest,
   AiReplyResponse,
   AiTestResult,
   AppSettings,
+  AttachmentInfo,
   AutoconfigResult,
+  ComposeDraft,
   ComposeRequest,
   ContactSuggestion,
+  ContactImportSummary,
   Folder,
   MessageBody,
   ProviderKind,
   ProviderPreset,
   SaveAiConfigRequest,
+  SavedFile,
   SaveTranslationConfigRequest,
   SearchResultItem,
   SecurityAnalysis,
@@ -36,6 +45,7 @@ import type {
   TranslateSegmentsResponse,
   TranslationConfig,
   TranslationTestResult,
+  UnsubscribeOutcome,
 } from "@/types/mail";
 
 export interface StartupIssue {
@@ -44,11 +54,26 @@ export interface StartupIssue {
   databasePath?: string | null;
 }
 
+export interface AgentAccess {
+  enabled: boolean;
+  accountId: string | null;
+  allowDrafts: boolean;
+}
+
+export interface AgentAccessStatus extends AgentAccess {
+  listening: boolean;
+  command: string;
+}
+
 export const api = {
   getStartupIssue: () => invoke<StartupIssue | null>("get_startup_issue"),
+  getAgentAccess: () => invoke<AgentAccessStatus>("get_agent_access"),
+  saveAgentAccess: (access: AgentAccess) =>
+    invoke<AgentAccessStatus>("save_agent_access", { access }),
   listProviderPresets: () => invoke<ProviderPreset[]>("list_provider_presets"),
   discoverAutoconfig: (email: string) =>
     invoke<AutoconfigResult>("discover_email_autoconfig", { email }),
+  getDomainIcon: (domain: string) => invoke<string | null>("get_domain_icon", { domain }),
   testImapConnection: (
     serverConfig: ServerConfig,
     email: string,
@@ -69,11 +94,10 @@ export const api = {
   }) => invoke<Account>("add_password_account", { req }),
   startOAuthAccount: (
     provider: ProviderKind,
-    clientId: string,
     color?: string,
     reauthorizeId?: string
   ) =>
-    invoke<Account>("start_oauth_account", { provider, clientId, color, reauthorizeId }),
+    invoke<Account>("start_oauth_account", { provider, color, reauthorizeId }),
   listAccounts: () => invoke<Account[]>("list_accounts"),
   updateAccountProfile: (
     accountId: string,
@@ -87,6 +111,8 @@ export const api = {
       color,
       signature,
     }),
+  updateAccountPassword: (accountId: string, password: string) =>
+    invoke<Account>("update_account_password", { accountId, password }),
   reviewSyncOps: () =>
     invoke<
       Array<{
@@ -95,12 +121,23 @@ export const api = {
         subject: string;
         action: string;
         reason: string;
+        retryable: boolean;
       }>
     >("review_sync_ops"),
   dismissReviewOp: (opId: string) =>
     invoke<void>("dismiss_review_op", { opId }),
+  retryReviewFlag: (opId: string) =>
+    invoke<void>("retry_review_flag", { opId }),
   accountRemovalCounts: (accountId: string) =>
     invoke<[number, number, number]>("account_removal_counts", { accountId }),
+  localStorageInfo: (accountId: string) =>
+    invoke<{ canClear: boolean; attachmentBytes: number; olderBodies: number; olderBodyBytes: number }>(
+      "local_storage_info", { accountId },
+    ),
+  clearLocalStorage: (accountId: string, olderBodies: boolean) =>
+    invoke<{ attachments: number; bodies: number; reclaimedBytes: number }>(
+      "clear_local_storage", { accountId, olderBodies },
+    ),
   removeAccount: (accountId: string) =>
     invoke<void>("remove_account", { accountId }),
   listFolders: (accountId?: string | null) =>
@@ -115,6 +152,12 @@ export const api = {
       color: color ?? null,
       isPinned: isPinned ?? null,
     }),
+  renameFolder: (folderId: string, name: string) =>
+    invoke<void>("rename_folder", { folderId, name }),
+  deleteFolder: (folderId: string) =>
+    invoke<void>("delete_folder", { folderId }),
+  setFolderHidden: (folderId: string, hidden: boolean) =>
+    invoke<void>("set_folder_hidden", { folderId, hidden }),
   listThreads: (params: {
     accountId?: string | null;
     folderRole: string;
@@ -123,6 +166,8 @@ export const api = {
     hasAttachment: boolean;
     limit?: number;
     before?: ThreadCursor;
+    /** "reply" or a category id: what the decision model concluded. */
+    triage?: string | null;
   }) =>
     invoke<ThreadSummary[]>("list_threads", {
       accountId: params.accountId ?? null,
@@ -132,11 +177,14 @@ export const api = {
       hasAttachment: params.hasAttachment,
       limit: params.limit ?? 150,
       before: params.before ?? null,
+      triage: params.triage ?? null,
     }),
   getThreadDetail: (threadId: string, spam = false) =>
     invoke<ThreadDetail | null>("get_thread_detail", { threadId, spam }),
   getMessageBody: (messageId: string, bodyVersion: number) =>
     invoke<MessageBody | null>("get_message_body", { messageId, bodyVersion }),
+  loadInlineImages: (messageId: string, bodyVersion: number, attachmentIds: string[]) =>
+    invoke<AttachmentInfo[]>("load_inline_images", { messageId, bodyVersion, attachmentIds }),
   setMessageSpam: (messageId: string, spam: boolean) =>
     invoke<void>("set_message_spam", { messageId, spam }),
   undoMessageSpam: (messageId: string) =>
@@ -147,6 +195,20 @@ export const api = {
     targetFolderId?: string | null;
     snoozeUntil?: number | null;
   }, spamScope = false) => invoke<void>("mutate_threads", { req, spamScope }),
+  markFolderRead: (params: {
+    accountId?: string | null;
+    folderRole: string;
+    folderId?: string | null;
+    hasAttachment: boolean;
+  }) =>
+    invoke<{ threadCount: number; messageIds: string[] }>("mark_folder_read", {
+      accountId: params.accountId ?? null,
+      folderRole: params.folderRole,
+      folderId: params.folderId ?? null,
+      hasAttachment: params.hasAttachment,
+    }),
+  restoreUnread: (messageIds: string[]) =>
+    invoke<void>("restore_unread", { messageIds }),
   syncAccount: (accountId?: string | null) =>
     invoke<number>("sync_account", { accountId: accountId ?? null }),
   searchMessages: (req: {
@@ -158,6 +220,11 @@ export const api = {
   }) => invoke<SearchResultItem[]>("search_messages", { req }),
   suggestContacts: (query: string) =>
     invoke<ContactSuggestion[]>("suggest_contacts", { query }),
+  previewContactImport: (content: string) =>
+    invoke<ContactImportSummary>("preview_contact_import", { content }),
+  importContactsCsv: (content: string) =>
+    invoke<ContactImportSummary>("import_contacts_csv", { content }),
+  exportContactsCsv: () => invoke<SavedFile>("export_contacts_csv"),
   sendMessage: (req: ComposeRequest) =>
     invoke<SendResponse>("send_message", { req }),
   allowImageSender: (senderEmail: string) =>
@@ -179,13 +246,31 @@ export const api = {
   analyzeEmailSecurity: (
     messageId: string,
     forceRefresh = false,
-    useAi?: boolean
+    useAi?: boolean,
+    language?: UiLanguage
   ) =>
     invoke<SecurityAnalysis>("analyze_email_security", {
       messageId,
       forceRefresh,
       useAi: useAi ?? null,
+      language: language ?? null,
     }),
+  getDecisionConfig: () => invoke<DecisionConfig>("get_decision_config"),
+  saveDecisionConfig: (req: SaveDecisionConfigRequest) =>
+    invoke<DecisionConfig>("save_decision_config", { req }),
+  decisionBackfill: (start?: boolean) =>
+    invoke<boolean>("decision_backfill", { start: start ?? null }),
+  onDecisionBackfill: (cb: (active: boolean) => void) =>
+    listen<boolean>("waftmail://decision-backfill", (event) => cb(event.payload)),
+  testDecisionConnection: (req: SaveDecisionConfigRequest) =>
+    invoke<AiTestResult>("test_decision_connection", { req }),
+  /** How likely the draft mentions an attachment; null when the decision model has no opinion. */
+  decisionCheckDraft: (subject: string, text: string) =>
+    invoke<number | null>("decision_check_draft", { subject, text }),
+  getMessageTriage: (messageId: string) =>
+    invoke<MessageTriage | null>("get_message_triage", { messageId }),
+  getTriageCounts: (accountId: string | null) =>
+    invoke<TriageCounts>("get_triage_counts", { accountId }),
   getAiConfig: () => invoke<AiConfig>("get_ai_config"),
   saveAiConfig: (req: SaveAiConfigRequest) =>
     invoke<AiConfig>("save_ai_config", { req }),
@@ -210,6 +295,9 @@ export const api = {
     invoke<string>("save_draft", { req, notify }),
   queueDelivery: (req: ComposeRequest, delaySeconds: number) =>
     invoke<string>("queue_delivery", { req, delaySeconds }),
+  openComposeWindow: (draft: ComposeDraft, title: string) =>
+    invoke<void>("open_compose_window", { draft, title }),
+  composeWindowDraft: () => invoke<ComposeDraft | null>("compose_window_draft"),
   editLocalDraft: (id: string, confirmUncertain = false) =>
     invoke<ComposeRequest | null>("edit_local_draft", { id, confirmUncertain }),
   onDelivery: (cb: (result: SendResponse) => void) =>
@@ -223,7 +311,11 @@ export const api = {
   prepareForwardAttachments: (messageId: string) =>
     invoke<ComposeRequest["attachments"]>("prepare_forward_attachments", { messageId }),
   saveAttachmentToDownloads: (attachmentId: string) =>
-    invoke<string>("save_attachment_to_downloads", { attachmentId }),
+    invoke<SavedFile>("save_attachment_to_downloads", { attachmentId }),
+  /** Shows saved files selected in Finder, Explorer or the desktop's file manager. */
+  revealFiles: (paths: string[]) => revealItemInDir(paths),
+  unsubscribeMessage: (messageId: string) =>
+    invoke<UnsubscribeOutcome>("unsubscribe_message", { messageId }),
   exportMessageEml: (messageId: string) =>
     invoke<string>("export_message_eml", { messageId }),
   getMessageRawSource: (messageId: string) =>

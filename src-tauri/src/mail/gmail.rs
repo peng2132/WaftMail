@@ -85,13 +85,47 @@ pub async fn sync_gmail_account(
         db,
         account_id,
         access_token,
-        "https://gmail.googleapis.com/gmail/v1/users/me",
+        GMAIL_BASE,
     )
     .await
 }
 
+const GMAIL_BASE: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
 const BASELINE_SCOPE: &str = "gmail_baseline";
+/// The download range the last complete listing covered (see `super::RangeFloor`).
+const FLOOR_SCOPE: &str = "gmail_range_floor";
 const GMAIL_PARALLEL_DOWNLOADS: usize = 6;
+
+pub(crate) async fn edit_label(token: &str, id: &str, name: Option<&str>) -> Result<Option<String>, String> {
+    edit_label_at(token, id, name, GMAIL_BASE).await
+}
+
+pub(crate) async fn edit_label_at(
+    token: &str, id: &str, name: Option<&str>, base: &str,
+) -> Result<Option<String>, String> {
+    let client = crate::http::mail_api()?;
+    let url = super::folders::resource_url(base, &["labels", id])?;
+    let current: serde_json::Value = client.get(url.clone()).bearer_auth(token).send().await
+        .and_then(|response| response.error_for_status()).map_err(|e| e.to_string())?
+        .json().await.map_err(|e| e.to_string())?;
+    if current["type"] != "user" {
+        return Err("系统标签只能隐藏".into());
+    }
+    if let Some(name) = name {
+        super::folders::check_leaf_name(name, Some("/"))?;
+        let current_name = current["name"].as_str().ok_or("Gmail 标签缺少名称")?;
+        let name = super::folders::replace_leaf(current_name, name, Some("/"));
+        let updated: serde_json::Value = client.patch(url).bearer_auth(token)
+            .json(&serde_json::json!({ "name": name })).send().await
+            .and_then(|response| response.error_for_status()).map_err(|e| e.to_string())?
+            .json().await.map_err(|e| e.to_string())?;
+        Ok(Some(updated["name"].as_str().ok_or("Gmail 标签缺少名称")?.to_owned()))
+    } else {
+        client.delete(url).bearer_auth(token).send().await
+            .and_then(|response| response.error_for_status()).map_err(|e| e.to_string())?;
+        Ok(None)
+    }
+}
 
 pub(crate) async fn sync_gmail_at(
     db: &Database,
@@ -99,7 +133,7 @@ pub(crate) async fn sync_gmail_at(
     token: &str,
     base: &str,
 ) -> Result<usize, String> {
-    let client = Client::new();
+    let client = crate::http::mail_api()?;
     let label_data: serde_json::Value = client
         .get(format!("{base}/labels"))
         .bearer_auth(token)
@@ -134,7 +168,14 @@ pub(crate) async fn sync_gmail_at(
         &visible_labels,
         crate::models::ProviderKind::Gmail,
     )?;
+    let window = db.sync_window()?;
+    let floor = super::RangeFloor::read(db, account_id, FLOOR_SCOPE)?;
     let mut cursor = db.get_sync_cursor(account_id, "gmail_history")?;
+    // A longer download range than the last listing covered: list again, so the older mail
+    // it now includes is downloaded. Following the history alone would never reach it.
+    if cursor.is_some() && floor.needs_relisting(window) {
+        cursor = None;
+    }
     let mut seen_pages = std::collections::HashSet::new();
     let mut page = None::<String>;
     let mut synced = 0;
@@ -234,11 +275,15 @@ pub(crate) async fn sync_gmail_at(
                 };
                 fresh = db.remote_ids_stored_after(account_id, "gmail", mark)?;
                 baseline = Some(history_id);
-                stale = db.remote_ids(account_id, None, "gmail")?;
+                // Mail older than the range is not listed; it stays as it is.
+                stale = db.remote_ids_since(account_id, None, "gmail", window.map(|w| w.since_ms))?;
             }
             let mut req = client
                 .get(format!("{base}/messages"))
                 .query(&[("maxResults", "100"), ("includeSpamTrash", "true")]);
+            if let Some(window) = window {
+                req = req.query(&[("q", format!("after:{}", window.since_ms.div_euclid(1000)))]);
+            }
             if let Some(p) = &page {
                 req = req.query(&[("pageToken", p)]);
             }
@@ -315,6 +360,9 @@ pub(crate) async fn sync_gmail_at(
         }
         for id in stale {
             db.remove_remote_message(account_id, &id, None)?;
+        }
+        if baseline.is_some() {
+            super::RangeFloor::covered(window).save(db, account_id, FLOOR_SCOPE)?;
         }
         db.set_sync_cursor(
             account_id,
@@ -461,7 +509,7 @@ pub async fn apply_gmail_action(
     if msg_ids.is_empty() {
         return Ok(());
     }
-    let client = Client::new();
+    let client = crate::http::mail_api()?;
     let (add_labels, remove_labels): (Vec<&str>, Vec<&str>) = match action {
         "move" => (vec![target.ok_or("缺少目标标签")?], vec!["INBOX"]),
         "read" => (vec![], vec!["UNREAD"]),
@@ -583,7 +631,7 @@ pub async fn download_gmail_attachment(
     let url = format!(
         "https://gmail.googleapis.com/gmail/v1/users/me/messages/{provider_msg_id}/attachments/{attachment_id}"
     );
-    let resp = Client::new()
+    let resp = crate::http::mail_api()?
         .get(&url)
         .bearer_auth(access_token)
         .timeout(std::time::Duration::from_secs(90))
@@ -825,7 +873,7 @@ fn parse_mailbox_list(raw: &str) -> Vec<Participant> {
     // The header-field parser commits the last mailbox at the end-of-header newline.
     let field = format!("{raw}\n");
     let value = mail_parser::parsers::MessageStream::new(field.as_bytes()).parse_address();
-    super::imap::collect_participants(value.as_address())
+    super::mime::collect_participants(value.as_address())
 }
 
 #[cfg(test)]

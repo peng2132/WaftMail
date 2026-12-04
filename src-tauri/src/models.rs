@@ -124,11 +124,28 @@ pub struct ServerConfig {
     pub imap_host: String,
     pub imap_port: u16,
     pub imap_tls: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pop3: Option<Pop3Config>,
     pub smtp_host: String,
     pub smtp_port: u16,
     pub smtp_tls: String,
     pub needs_imap_id: bool,
     pub oauth_client_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pop3Config {
+    pub host: String,
+    pub port: u16,
+    pub security: Pop3Security,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Pop3Security {
+    Tls,
+    StartTls,
 }
 
 impl ServerConfig {
@@ -178,6 +195,8 @@ pub struct Folder {
     pub total_count: i64,
     pub is_pinned: bool,
     pub sort_order: i64,
+    pub is_system: bool,
+    pub is_hidden: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -306,6 +325,7 @@ pub struct SyncReviewItem {
     pub subject: String,
     pub action: String,
     pub reason: String,
+    pub retryable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -445,14 +465,34 @@ pub struct SendResponse {
 #[serde(rename_all = "camelCase")]
 pub struct SyncStatusPayload {
     pub account_id: String,
-    pub state: String, // "idle" | "syncing" | "error"
+    pub state: String, // "idle" | "syncing" | "writing" | "retrying" | "error"
     pub detail: String,
     pub pending_ops_count: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<SyncProgress>,
+    /// The detail describes paused operations that only the user can resolve in settings.
+    #[serde(default)]
+    pub needs_review: bool,
+    /// The account stopped syncing until the user signs in again or enters a new password.
+    #[serde(default)]
+    pub needs_reauth: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncProgress {
+    pub folder: String,
+    pub completed: usize,
+    pub total: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    /// Empty until the first run adopts the system language. Settings saved before the field
+    /// existed were shown in Simplified Chinese, so they keep it.
+    #[serde(default = "default_ui_language")]
+    pub language: String,
     pub theme: String,                // "system" | "light" | "dark"
     pub list_density: String,         // "card" | "list"
     pub shortcut_preset: String,      // "modern" | "gmail"
@@ -461,26 +501,85 @@ pub struct AppSettings {
     pub block_trackers: bool,
     pub darken_messages: bool,
     pub send_delay_seconds: i64,
+    #[serde(default = "default_new_mail_notifications")]
+    pub new_mail_notifications: bool,
     pub mark_read_on_open: bool,
     pub archive_after_reply: bool,
     pub confirm_before_trash: bool,
     pub text_zoom: f64,
+    /// The user's AI reply choices. `None` until they change anything, so the built-in
+    /// choices keep following the interface language.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_reply: Option<AiReplySettings>,
+    /// Only mail that arrived in this many most recent days is downloaded; `None` downloads
+    /// everything. Mail already downloaded stays when the range is made shorter.
+    #[serde(default)]
+    pub sync_window_days: Option<u32>,
+    /// Closing the main window keeps Waft running (in the notification area, or in the Dock
+    /// on macOS) instead of quitting.
+    #[serde(default = "default_close_to_tray")]
+    pub close_to_tray: bool,
+}
+
+/// On by default where the app stays reachable after its window closes: the Dock on
+/// macOS, the notification area on Windows. Linux desktops do not all show tray icons, so
+/// there closing quits unless the user turns this on.
+pub fn default_close_to_tray() -> bool {
+    !cfg!(target_os = "linux")
+}
+
+fn default_new_mail_notifications() -> bool {
+    true
+}
+
+/// One AI reply choice: a quick reply (what to say) or a tone (how to say it).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiReplyPreset {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiReplySettings {
+    #[serde(default)]
+    pub quick_replies: Vec<AiReplyPreset>,
+    #[serde(default)]
+    pub tones: Vec<AiReplyPreset>,
+    #[serde(default)]
+    pub default_tone: String,
+    /// Applies to every AI reply, e.g. how to sign off.
+    #[serde(default)]
+    pub guidance: String,
+}
+
+fn default_ui_language() -> String {
+    "zh-CN".to_string()
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            // Nothing saved yet: the interface picks the system language and saves it.
+            language: String::new(),
             theme: "system".to_string(),
             list_density: "card".to_string(),
             shortcut_preset: "modern".to_string(),
             block_remote_images: false,
             block_trackers: true,
             darken_messages: true,
-            send_delay_seconds: 5,
+            send_delay_seconds: 0,
+            new_mail_notifications: default_new_mail_notifications(),
             mark_read_on_open: true,
             archive_after_reply: false,
             confirm_before_trash: false,
             text_zoom: 1.0,
+            ai_reply: None,
+            sync_window_days: None,
+            close_to_tray: default_close_to_tray(),
         }
     }
 }
@@ -505,9 +604,10 @@ pub struct TestConnectionResult {
     pub capabilities: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutoconfigResult {
+    /// An IMAP server was verified or published for the domain.
     pub found: bool,
     pub imap_host: String,
     pub imap_port: u16,
@@ -515,7 +615,26 @@ pub struct AutoconfigResult {
     pub smtp_host: String,
     pub smtp_port: u16,
     pub smtp_tls: String,
+    /// "builtin", "autoconfig", "dns", "mx", "probe", "hint", "mx-guess", "pop3",
+    /// "untrusted", "heuristic" or "invalid-domain".
     pub source: String,
+    /// The server greeted as IMAP with a valid certificate during detection.
+    pub imap_verified: bool,
+    pub smtp_verified: bool,
+    /// The domain answers POP3 but no IMAP server could be found.
+    pub pop3_only: bool,
+    pub pop3_host: Option<String>,
+    pub pop3_port: Option<u16>,
+    pub pop3_security: Option<Pop3Security>,
+    /// The sign-in option whose servers these are, when there is one.
+    pub provider: Option<ProviderKind>,
+    /// The server expects the client to identify itself with the IMAP ID command.
+    pub needs_imap_id: bool,
+    /// An IMAP server answered but cannot be used safely: "certificate" when its
+    /// certificate cannot be trusted, "outdated" when it only offers obsolete encryption.
+    pub tls_problem: Option<String>,
+    /// The mailbox is hosted by a service without IMAP access ("proton", "tuta").
+    pub unsupported: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -525,6 +644,16 @@ pub struct ThreadMutationRequest {
     pub action: String, // "archive" | "unarchive" | "trash" | "spam" | "notSpam" | "read" | "unread" | "star" | "unstar" | "snooze" | "unsnooze" | "move"
     pub target_folder_id: Option<String>,
     pub snooze_until: Option<i64>,
+}
+
+/// Outcome of marking a whole folder read.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderReadResult {
+    /// Conversations that had unread mail.
+    pub thread_count: usize,
+    /// The messages that were unread, so an undo restores exactly those and no others.
+    pub message_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -565,6 +694,8 @@ pub enum SenderDomainAuth {
 pub struct AiSecurityReview {
     pub cache_key: String,
     pub note: String,
+    #[serde(default = "default_ui_language")]
+    pub language: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -626,6 +757,15 @@ pub struct AiReplyRequest {
     pub intent: String,
     pub tone: String,
     pub custom_instruction: String,
+    /// The wording of the chosen quick reply and tone, as the user set them in settings.
+    /// Empty means the built-in wording for `intent` / `tone`.
+    #[serde(default)]
+    pub intent_prompt: String,
+    #[serde(default)]
+    pub tone_prompt: String,
+    /// The user's standing preferences for every reply.
+    #[serde(default)]
+    pub guidance: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -667,8 +807,11 @@ pub struct AiTestResult {
 #[serde(rename_all = "camelCase")]
 pub struct TranslationConfig {
     pub provider: String, // "google" | "ai" | "deepl" | "microsoft" | "custom_llm"
+    /// Empty (or "auto") follows the interface language until the user picks a target.
+    #[serde(default)]
     pub target_language: String,
-    pub auto_translate: String, // "manual" | "suggest" | "always"
+    #[serde(default = "default_auto_translate", deserialize_with = "read_auto_translate")]
+    pub auto_translate: String, // "manual" | "always"
     #[serde(default)]
     pub deepl_endpoint: String,
     #[serde(default = "default_ms_region")]
@@ -684,12 +827,45 @@ fn default_ms_region() -> String {
     "global".to_string()
 }
 
+fn default_auto_translate() -> String {
+    "manual".to_string()
+}
+
+/// Older installations stored "suggest" for the retired translation banner.
+fn read_auto_translate<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let mode = String::deserialize(deserializer)?;
+    Ok(if mode == "suggest" { default_auto_translate() } else { mode })
+}
+
+/// The language mail is translated into: the chosen target, or else the interface language.
+pub fn effective_translation_target(target: &str, ui_language: &str) -> String {
+    let target = target.trim();
+    if !target.is_empty() && !target.eq_ignore_ascii_case("auto") {
+        return target.to_string();
+    }
+    match ui_language {
+        "zh-CN" => "zh-CN",
+        "zh-Hant" => "zh-TW",
+        "ja" => "ja",
+        "fr" => "fr",
+        "es" => "es",
+        _ => "en",
+    }
+    .to_string()
+}
+
+impl TranslationConfig {
+    pub fn effective_target_language(&self, ui_language: &str) -> String {
+        effective_translation_target(&self.target_language, ui_language)
+    }
+}
+
 impl Default for TranslationConfig {
     fn default() -> Self {
         Self {
             provider: "google".to_string(),
-            target_language: "zh-CN".to_string(),
-            auto_translate: "manual".to_string(),
+            target_language: String::new(),
+            auto_translate: default_auto_translate(),
             deepl_endpoint: String::new(),
             microsoft_region: default_ms_region(),
             custom_base_url: String::new(),
@@ -703,7 +879,9 @@ impl Default for TranslationConfig {
 #[serde(rename_all = "camelCase")]
 pub struct SaveTranslationConfigRequest {
     pub provider: String,
+    #[serde(default)]
     pub target_language: String,
+    #[serde(default = "default_auto_translate", deserialize_with = "read_auto_translate")]
     pub auto_translate: String,
     #[serde(default)]
     pub deepl_endpoint: String,

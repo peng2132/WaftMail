@@ -48,14 +48,24 @@ pub(crate) fn configured_client_id(provider: &ProviderKind) -> Option<&'static s
     configured.map(str::trim).filter(|id| !id.is_empty())
 }
 
+fn login_client_id<'a>(saved: Option<&'a str>, configured: Option<&'a str>) -> Option<&'a str> {
+    [saved, configured]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|id| !id.is_empty())
+}
+
 pub async fn start_pkce_oauth_login(
     app: &AppHandle,
     db: &Database,
     provider: ProviderKind,
-    client_id: String,
     color: Option<String>,
     reauthorize_id: Option<String>,
 ) -> Result<Account, String> {
+    if provider == ProviderKind::Gmail && reauthorize_id.is_none() {
+        return Err("当前版本未启用 Google 登录。".into());
+    }
     let existing = if let Some(id) = reauthorize_id {
         let account = db.get_account(&id)?.ok_or("找不到要重新授权的邮箱")?;
         if account.provider != provider || account.auth_method != AuthMethod::Oauth {
@@ -65,13 +75,16 @@ pub async fn start_pkce_oauth_login(
     } else {
         None
     };
-    let client_id = [Some(client_id.as_str()), existing.as_ref()
-        .and_then(|account| account.server_config.oauth_client_id.as_deref()), configured_client_id(&provider)]
-        .into_iter()
-        .flatten()
-        .map(str::trim)
-        .find(|id| !id.is_empty())
-        .ok_or("此构建尚未配置该服务的 OAuth 应用。可以在高级设置中填写你自己的 Client ID。")?
+    let saved_client_id = existing
+        .as_ref()
+        .and_then(|account| account.server_config.oauth_client_id.as_deref());
+    let configured_client = configured_client_id(&provider);
+    let client_id = login_client_id(saved_client_id, configured_client)
+        .ok_or(match provider {
+            ProviderKind::Gmail => "当前版本未启用 Google 登录。",
+            ProviderKind::Outlook => "当前版本未启用 Microsoft 登录。",
+            _ => "当前仅 Gmail 与 Outlook 支持 OAuth2 PKCE 授权",
+        })?
         .to_owned();
 
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -81,7 +94,7 @@ pub async fn start_pkce_oauth_login(
     // Entra desktop registrations can match a dynamic port on localhost.
     // Keep the original loopback URI for existing bring-your-own registrations.
     let redirect_host = if provider == ProviderKind::Outlook
-        && configured_client_id(&provider) == Some(client_id.as_str())
+        && configured_client == Some(client_id.as_str())
     {
         "localhost"
     } else {
@@ -422,6 +435,14 @@ fn refresh_requires_reauthorization(status: StatusCode, error: Option<&str>) -> 
 mod tests {
     use super::*;
     use reqwest::StatusCode;
+
+    #[test]
+    fn oauth_reauthorization_preserves_the_saved_client() {
+        assert_eq!(login_client_id(Some(" legacy "), Some("waft")), Some("legacy"));
+        assert_eq!(login_client_id(Some(" "), Some("waft")), Some("waft"));
+        assert_eq!(login_client_id(None, Some("waft")), Some("waft"));
+        assert_eq!(login_client_id(None, None), None);
+    }
 
     #[test]
     fn refresh_errors_only_request_reauthorization_for_terminal_credentials() {

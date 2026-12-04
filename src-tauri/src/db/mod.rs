@@ -1,10 +1,17 @@
 pub mod schema;
+mod contacts;
+pub(crate) use contacts::ContactImportSummary;
+mod folders;
 pub mod seed;
+pub mod triage;
+pub(crate) mod storage;
+#[cfg(target_os = "macos")]
+mod agent;
 
 use crate::credentials::{load_ai_api_key, load_translation_api_key, local_ai};
 use crate::models::{
-    Account, AiConfig, AppSettings, AttachmentInfo, AuthMethod, ComposeRequest, ContactSuggestion,
-    Folder, MessageBody, MessageDetail, Participant, PendingOp, ProviderKind, SearchRequest, SearchResultItem,
+    Account, AiConfig, AppSettings, AttachmentInfo, AuthMethod, ComposeRequest,
+    Folder, FolderReadResult, MessageBody, MessageDetail, Participant, PendingOp, ProviderKind, SearchRequest, SearchResultItem,
     SecurityAnalysis, SendOutcome, SendResponse, ServerConfig, ThreadCursor, ThreadDetail,
     ThreadMutationRequest, ThreadSummary, TranslationConfig,
 };
@@ -13,12 +20,24 @@ use crate::providers::presets::capabilities_for;
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 pub const SPAM_UNDO_MS: i64 = 8000;
+const LOCAL_ONLY_ACCOUNT: &str = "(a.provider = 'demo' OR CASE WHEN json_valid(a.server_config_json)
+    THEN json_type(a.server_config_json, '$.pop3') IS 'object' ELSE 0 END)";
+pub(crate) const GMAIL_IMAP_PREFIX: &str = "gmail-imap:";
+// A Gmail message can have a UID in several folders. Keep each copy for IMAP operations
+// and show one stable representative in a conversation or search.
+const DISPLAY_GMAIL_COPY: &str = "(NOT COALESCE(m.provider_msg_id GLOB 'gmail-imap:*',0)
+    OR NOT EXISTS (
+        SELECT 1 FROM messages copy
+        WHERE copy.account_id=m.account_id AND copy.provider_msg_id=m.provider_msg_id
+          AND copy.thread_id=m.thread_id AND copy.is_spam=m.is_spam AND copy.is_trash=m.is_trash
+          AND (copy.in_inbox,copy.is_sent,-copy.rowid) > (m.in_inbox,m.is_sent,-m.rowid)
+    ))";
 
 #[derive(Debug, Clone)]
 pub struct UpsertMessageInput {
@@ -91,6 +110,41 @@ impl SyncDataChange {
     }
 }
 
+pub(crate) const ACCOUNTS: &str = r#"
+                SELECT a.id, a.email, a.display_name, a.provider, a.auth_method, a.color,
+                       a.signature, a.server_config_json, a.needs_reauth, a.last_synced_at,
+                       a.created_at,
+                       (SELECT COUNT(*) FROM threads t
+                        WHERE t.account_id = a.id AND t.in_inbox = 1
+                          AND t.is_trash = 0 AND t.is_spam = 0 AND t.is_unread = 1) AS unread_count
+                FROM accounts a
+                WHERE ?1 IS NULL OR a.id = ?1
+                ORDER BY a.created_at ASC
+                "#;
+
+/// Only mail that arrived on or after `since_ms` is downloaded: the last `days` days.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncWindow {
+    pub days: u32,
+    pub since_ms: i64,
+}
+
+impl SyncWindow {
+    pub fn new(days: u32, now_ms: i64) -> Option<Self> {
+        (days > 0).then(|| Self {
+            days,
+            since_ms: now_ms.saturating_sub(i64::from(days) * 86_400_000),
+        })
+    }
+
+    /// Whether mail with this arrival time is downloaded. Mail without a known arrival
+    /// time is, so nothing is silently left out.
+    pub fn includes(&self, arrived_ms: Option<i64>) -> bool {
+        arrived_ms.is_none_or(|ms| ms >= self.since_ms)
+    }
+}
+
+
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
@@ -99,8 +153,26 @@ pub struct Database {
     /// messages no longer queue behind a running sync. In-memory databases cannot be shared
     /// between connections, so there it is the same connection as `conn`.
     read: Arc<Mutex<Connection>>,
+    /// A third connection for the short lookups behind opening a message: the thread, its
+    /// body, the settings they are shown with, an attachment's location. Lists, sidebar
+    /// counts and search stay on `read`, where one of them can take a while on a large
+    /// mailbox; an open message no longer waits behind them, nor behind a sync on `conn`.
+    quick: Arc<Mutex<Connection>>,
     // Only the clone used by one sync records its committed changes.
     sync_changes: Option<Arc<Mutex<SyncDataChange>>>,
+    new_inbox: Option<Arc<NewInbox>>,
+}
+
+struct NewInbox {
+    since: i64,
+    count: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) enum DraftWrite<'a> {
+    Upsert,
+    Create,
+    Update(&'a str),
 }
 
 impl Database {
@@ -119,10 +191,22 @@ impl Database {
              PRAGMA query_only = ON;",
         )
         .map_err(|e| e.to_string())?;
+        let quick = Connection::open(&path).map_err(|e| e.to_string())?;
+        quick
+            .execute_batch(
+                "PRAGMA busy_timeout = 5000;
+                 PRAGMA temp_store = MEMORY;
+                 PRAGMA cache_size = -8000;
+                 PRAGMA mmap_size = 268435456;
+                 PRAGMA query_only = ON;",
+            )
+            .map_err(|e| e.to_string())?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             read: Arc::new(Mutex::new(read)),
+            quick: Arc::new(Mutex::new(quick)),
             sync_changes: None,
+            new_inbox: None,
         })
     }
 
@@ -132,8 +216,10 @@ impl Database {
         let conn = Arc::new(Mutex::new(conn));
         Ok(Self {
             read: conn.clone(),
+            quick: conn.clone(),
             conn,
             sync_changes: None,
+            new_inbox: None,
         })
     }
 
@@ -141,6 +227,25 @@ impl Database {
         Self {
             sync_changes: Some(Arc::new(Mutex::new(SyncDataChange::new(account_id.into())))),
             ..self.clone()
+        }
+    }
+
+    pub(crate) fn track_new_inbox(mut self, since: Option<i64>) -> Self {
+        self.new_inbox = since.map(|since| Arc::new(NewInbox { since, count: 0.into() }));
+        self
+    }
+
+    pub(crate) fn take_new_inbox_count(&self) -> usize {
+        self.new_inbox.as_ref().map_or(0, |inbox| {
+            inbox.count.swap(0, std::sync::atomic::Ordering::Relaxed)
+        })
+    }
+
+    fn record_new_inbox(&self, date: Option<i64>) {
+        if let (Some(inbox), Some(date)) = (&self.new_inbox, date) {
+            if date >= inbox.since {
+                inbox.count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
 
@@ -209,12 +314,81 @@ impl Database {
                 .optional()
                 .map_err(|e| e.to_string())?
                 .unwrap_or(false);
-            has_demo_account && !has_phishing_msg
+            // Samples never join a mailbox that already holds real mail.
+            has_demo_account && !has_phishing_msg && !has_real_account(&conn)?
         };
         if should_insert {
             seed::insert_demo_phishing_message(self)?;
         }
         Ok(())
+    }
+
+    /// Whether the user has connected a mailbox of their own.
+    pub fn has_real_account(&self) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        has_real_account(&conn)
+    }
+
+    pub fn demo_account_ids(&self) -> Result<Vec<String>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        demo_account_ids(&conn)
+    }
+
+    /// Deletes the sample mailbox with everything stored for it (folders, threads, messages,
+    /// bodies, attachment records, drafts and outbox, queued operations, sync cursors, risk
+    /// results, search entries, translations and the contacts only it introduced), but only
+    /// once a real account exists. Real accounts and their mail are left as they are.
+    /// Returns the ids of the removed sample accounts.
+    pub fn remove_demo_data(&self) -> Result<Vec<String>, String> {
+        let guard = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = guard.unchecked_transaction().map_err(|e| e.to_string())?;
+        if !has_real_account(&tx)? {
+            return Ok(Vec::new());
+        }
+        let ids = demo_account_ids(&tx)?;
+        let mut contacts = BTreeSet::new();
+        for id in &ids {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT lower(from_email) FROM messages WHERE account_id=?1 AND is_sent=0
+                     UNION SELECT lower(j.value->>'email') FROM messages m, json_each(m.to_json) j
+                     WHERE m.account_id=?1 AND m.is_sent=1",
+                )
+                .map_err(|e| e.to_string())?;
+            let emails = stmt
+                .query_map([id], |r| r.get::<_, Option<String>>(0))
+                .map_err(|e| e.to_string())?;
+            for email in emails {
+                contacts.extend(email.map_err(|e| e.to_string())?);
+            }
+            // Neither table has a foreign key to the account; everything else cascades.
+            tx.execute(
+                "DELETE FROM translations WHERE message_id IN (SELECT id FROM messages WHERE account_id=?1)",
+                [id],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM message_references WHERE account_id=?1", [id])
+                .map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM accounts WHERE id=?1", [id])
+                .map_err(|e| e.to_string())?;
+        }
+        // Contacts the samples introduced are rebuilt from the mail that remains, so an
+        // address that only appeared in a sample leaves the suggestions.
+        for email in &contacts {
+            tx.execute("DELETE FROM contacts WHERE email=?1", [email])
+                .map_err(|e| e.to_string())?;
+            tx.execute(
+                "INSERT INTO contacts(email,name,sent_count,received_count,last_used_at)
+                 SELECT email,MAX(name),SUM(sent),SUM(received),MAX(date) FROM (
+                    SELECT lower(from_email) email,from_name name,0 sent,1 received,date FROM messages WHERE is_sent=0
+                    UNION ALL SELECT lower(j.value->>'email'),j.value->>'name',1,0,m.date FROM messages m,json_each(m.to_json) j WHERE m.is_sent=1
+                 ) WHERE email=?1 GROUP BY email",
+                [email],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(ids)
     }
 
     pub fn insert_account(&self, account: &Account) -> Result<(), String> {
@@ -271,8 +445,8 @@ impl Database {
                 conn.execute(
                     r#"
                     INSERT OR IGNORE INTO folders (
-                        id, account_id, name, remote_name, role, is_pinned, sort_order
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                        id, account_id, name, remote_name, role, is_pinned, sort_order, is_system
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)
                     "#,
                     params![fid, account_id, name, remote, role, pinned, order],
                 )
@@ -291,6 +465,19 @@ impl Database {
         color: Option<&str>,
         sort_order: i64,
     ) -> Result<String, String> {
+        self.upsert_catalog_folder(account_id, name, remote_name, role, color, sort_order, Some(role != "label"))
+    }
+
+    pub(crate) fn upsert_catalog_folder(
+        &self,
+        account_id: &str,
+        name: &str,
+        remote_name: &str,
+        role: &str,
+        color: Option<&str>,
+        sort_order: i64,
+        is_system: Option<bool>,
+    ) -> Result<String, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let existing: Option<String> = conn
             .query_row(
@@ -303,9 +490,11 @@ impl Database {
 
         if let Some(id) = existing {
             let updated = conn.execute(
-                "UPDATE folders SET name = ?1, role = ?2, color = COALESCE(?3, color) WHERE id = ?4
-                 AND (name IS NOT ?1 OR role IS NOT ?2 OR (?3 IS NOT NULL AND color IS NOT ?3))",
-                params![name, role, color, id],
+                "UPDATE folders SET name=?1, role=?2, color=COALESCE(?3,color), is_system=COALESCE(?5,is_system),
+                 is_hidden=CASE WHEN ?5=0 THEN 0 ELSE is_hidden END, is_present=1 WHERE id=?4
+                 AND (name IS NOT ?1 OR role IS NOT ?2 OR (?3 IS NOT NULL AND color IS NOT ?3)
+                   OR (?5 IS NOT NULL AND is_system IS NOT ?5) OR is_present=0)",
+                params![name, role, color, id, is_system],
             )
             .map_err(|e| e.to_string())?;
             if updated > 0 {
@@ -325,10 +514,10 @@ impl Database {
         };
         conn.execute(
             r#"
-            INSERT INTO folders (id, account_id, name, remote_name, role, color, is_pinned, sort_order)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            INSERT INTO folders (id, account_id, name, remote_name, role, color, is_pinned, sort_order, is_system)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, COALESCE(?9,0))
             "#,
-            params![id, account_id, name, remote_name, role, color, is_pinned, sort_order],
+            params![id, account_id, name, remote_name, role, color, is_pinned, sort_order, is_system],
         )
         .map_err(|e| e.to_string())?;
         self.record_sync_change(|changes| changes.folders_changed = true);
@@ -376,6 +565,24 @@ impl Database {
                     params![account, format!("graph_delta:{remote}")],
                 )
                 .map_err(|e| e.to_string())?;
+            } else if provider == ProviderKind::Gmail {
+                let mut stmt = tx.prepare(
+                    "UPDATE threads SET labels_json=(SELECT json_group_array(value)
+                       FROM json_each(threads.labels_json) WHERE value<>?2)
+                     WHERE account_id=?1 AND id IN (
+                       SELECT m.thread_id FROM message_labels l JOIN messages m ON m.id=l.message_id
+                       WHERE l.label=?2 AND m.account_id=?1)
+                     RETURNING id",
+                ).map_err(|e| e.to_string())?;
+                let threads = stmt.query_map(params![account, remote], |row| row.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                affected_threads.extend(threads.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?);
+                tx.execute(
+                    "DELETE FROM message_labels WHERE label=?2 AND message_id IN (
+                       SELECT m.id FROM message_labels l JOIN messages m ON m.id=l.message_id
+                       WHERE l.label=?2 AND m.account_id=?1)",
+                    params![account, remote],
+                ).map_err(|e| e.to_string())?;
             }
             tx.execute(
                 "DELETE FROM folders WHERE account_id=?1 AND id=?2",
@@ -392,23 +599,16 @@ impl Database {
     }
 
     pub fn list_accounts(&self) -> Result<Vec<Account>, String> {
+        self.read_accounts(None)
+    }
+
+    /// Every account, or just the one asked for. Sync, sending and each draft save look up
+    /// a single account; they no longer pay for the unread counts of all the others.
+    fn read_accounts(&self, only: Option<&str>) -> Result<Vec<Account>, String> {
         let conn = self.read.lock().map_err(|e| e.to_string())?;
-        let mut stmt = conn
-            .prepare(
-                r#"
-                SELECT a.id, a.email, a.display_name, a.provider, a.auth_method, a.color,
-                       a.signature, a.server_config_json, a.needs_reauth, a.last_synced_at,
-                       a.created_at,
-                       (SELECT COUNT(*) FROM threads t
-                        WHERE t.account_id = a.id AND t.in_inbox = 1
-                          AND t.is_trash = 0 AND t.is_spam = 0 AND t.is_unread = 1) AS unread_count
-                FROM accounts a
-                ORDER BY a.created_at ASC
-                "#,
-            )
-            .map_err(|e| e.to_string())?;
+        let mut stmt = conn.prepare(ACCOUNTS).map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map([], |row| {
+            .query_map([only], |row| {
                 let prov_str: String = row.get(3)?;
                 let auth_str: String = row.get(4)?;
                 let cfg_json: String = row.get(7)?;
@@ -445,8 +645,7 @@ impl Database {
     }
 
     pub fn get_account(&self, account_id: &str) -> Result<Option<Account>, String> {
-        let accounts = self.list_accounts()?;
-        Ok(accounts.into_iter().find(|a| a.id == account_id))
+        Ok(self.read_accounts(Some(account_id))?.pop())
     }
 
     pub(crate) fn sync_account_ids(&self) -> Result<Vec<String>, String> {
@@ -455,6 +654,16 @@ impl Database {
             .map_err(|e| e.to_string())?;
         let rows = stmt.query_map([], |row| row.get(0)).map_err(|e| e.to_string())?;
         rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn account_needs_reauth(&self, id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM accounts WHERE id=?1 AND needs_reauth!=0)",
+            [id],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())
     }
 
     pub(crate) fn can_sync_in_background(&self, id: &str) -> Result<bool, String> {
@@ -521,7 +730,8 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let now = Utc::now().timestamp_millis();
         let updated = conn.execute(
-            "UPDATE accounts SET last_synced_at = ?1, needs_reauth = 0 WHERE id = ?2",
+            "UPDATE accounts SET last_synced_at=?1, needs_reauth=0,
+                 decision_baseline_at=COALESCE(decision_baseline_at,?1) WHERE id=?2",
             params![now, account_id],
         )
         .map_err(|e| e.to_string())?;
@@ -547,7 +757,7 @@ impl Database {
     pub fn remote_folder(&self, account: &str, id: &str) -> Result<Option<String>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.query_row(
-            "SELECT remote_name FROM folders WHERE account_id=?1 AND id=?2",
+            "SELECT remote_name FROM folders WHERE account_id=?1 AND id=?2 AND is_present=1",
             params![account, id],
             |r| r.get(0),
         )
@@ -559,7 +769,7 @@ impl Database {
         &self,
         attachment_id: &str,
     ) -> Result<Option<(AttachmentInfo, String, Option<String>)>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.quick.lock().map_err(|e| e.to_string())?;
         conn.query_row(
             r#"
             SELECT a.id, a.message_id, a.filename, a.mime_type, a.size, a.is_inline,
@@ -641,6 +851,26 @@ impl Database {
         Ok(())
     }
 
+    pub fn cache_inline_preview(&self, image: &AttachmentInfo, version: i64) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE attachments SET content_id=?3,preview_data_url=?4
+             WHERE id=?1 AND message_id=?2 AND is_inline=1 AND EXISTS (
+                SELECT 1 FROM message_bodies b WHERE b.message_id=?2 AND b.body_version=?5
+             )",
+            params![image.id, image.message_id, image.content_id, image.preview_data_url, version],
+        ).map(|count| count == 1).map_err(|e| e.to_string())
+    }
+
+    pub fn cache_eml_attachment(&self, id: &str, name: &str, path: &Path) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE attachments SET filename=?2,mime_type='message/rfc822',local_path=?3 WHERE id=?1",
+            params![id, name, path.to_string_lossy()],
+        ).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn delete_account(&self, account_id: &str) -> Result<(), String> {
         let guard = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = guard.unchecked_transaction().map_err(|e| e.to_string())?;
@@ -664,11 +894,11 @@ impl Database {
     pub fn list_folders(&self, account_id: Option<&str>) -> Result<Vec<Folder>, String> {
         let conn = self.read.lock().map_err(|e| e.to_string())?;
         let sql = if account_id.is_some() {
-            "SELECT id, account_id, name, remote_name, role, color, is_pinned, sort_order
-             FROM folders WHERE account_id = ?1 ORDER BY sort_order ASC, name ASC"
+            "SELECT id, account_id, name, remote_name, role, color, is_pinned, sort_order, is_system, is_hidden
+             FROM folders WHERE account_id = ?1 AND is_present=1 ORDER BY sort_order ASC, name ASC"
         } else {
-            "SELECT id, account_id, name, remote_name, role, color, is_pinned, sort_order
-             FROM folders ORDER BY sort_order ASC, name ASC"
+            "SELECT id, account_id, name, remote_name, role, color, is_pinned, sort_order, is_system, is_hidden
+             FROM folders WHERE is_present=1 ORDER BY sort_order ASC, name ASC"
         };
 
         let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
@@ -684,6 +914,8 @@ impl Database {
                 total_count: 0,
                 is_pinned: row.get::<_, i64>(6)? != 0,
                 sort_order: row.get(7)?,
+                is_system: row.get::<_, bool>(8)?,
+                is_hidden: row.get(9)?,
             })
         };
 
@@ -776,18 +1008,54 @@ impl Database {
     }
 
     pub fn upsert_message(&self, input: UpsertMessageInput) -> Result<String, String> {
+        self.upsert_received_message(input, None)
+    }
+
+    pub(crate) fn upsert_received_message(
+        &self, input: UpsertMessageInput, received_at: Option<i64>,
+    ) -> Result<String, String> {
         let guard = self.conn.lock().map_err(|e| e.to_string())?;
         let conn = guard.unchecked_transaction().map_err(|e| e.to_string())?;
-        let (thread, previous_thread) = Self::write_message(&conn, input)?;
+        let (thread, previous_thread, new_inbox_date) = Self::write_message(&conn, input)?;
         conn.commit().map_err(|e| e.to_string())?;
+        self.record_new_inbox(new_inbox_date.map(|date| received_at.unwrap_or(date)));
         self.record_sync_threads(std::iter::once(&thread).chain(previous_thread.as_ref()));
         Ok(thread)
+    }
+
+    pub(crate) fn downloaded_pop3_uids(&self, account_id: &str) -> Result<HashSet<String>, String> {
+        let conn = self.read.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare_cached("SELECT uidl FROM pop3_downloads WHERE account_id=?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([account_id], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn store_pop3_message(&self, uidl: &str, input: UpsertMessageInput) -> Result<bool, String> {
+        let guard = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = guard.unchecked_transaction().map_err(|e| e.to_string())?;
+        // The receipt survives local deletion, and rolls back if storing the message fails.
+        if tx.execute(
+            "INSERT INTO pop3_downloads (account_id, uidl) VALUES (?1, ?2)
+             ON CONFLICT(account_id, uidl) DO NOTHING",
+            params![input.account_id, uidl],
+        ).map_err(|e| e.to_string())? == 0 {
+            return Ok(false);
+        }
+        let (thread, previous_thread, new_inbox_date) = Self::write_message(&tx, input)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        self.record_new_inbox(new_inbox_date.map(|_| Utc::now().timestamp_millis()));
+        self.record_sync_threads(std::iter::once(&thread).chain(previous_thread.as_ref()));
+        Ok(true)
     }
 
     fn write_message(
         conn: &Connection,
         mut input: UpsertMessageInput,
-    ) -> Result<(String, Option<String>), String> {
+    ) -> Result<(String, Option<String>, Option<i64>), String> {
         let now = Utc::now().timestamp_millis();
         let previous: Option<(String, String)> = if let Some(uid) = input.remote_uid {
             conn.query_row(
@@ -835,15 +1103,30 @@ impl Database {
             input.is_spam = true;
             input.in_inbox = false;
         }
-        let thread_id = resolve_thread_id(
-            &conn,
-            &input.account_id,
-            input.provider_thread_id.as_deref(),
-            &input.rfc_message_id,
-            &input.in_reply_to,
-            &input.references_header,
-            &message_id,
-        )?;
+        let gmail_thread = if let Some(key) = input.provider_msg_id.as_deref().filter(|key| key.starts_with(GMAIL_IMAP_PREFIX)) {
+            conn.query_row(
+                "SELECT thread_id FROM messages WHERE account_id=?1 AND provider_msg_id=?2 ORDER BY rowid LIMIT 1",
+                params![input.account_id, key],
+                |row| row.get::<_, String>(0),
+            ).optional().map_err(|e| e.to_string())?
+        } else {
+            None
+        };
+        let new_inbox_date = (previous.is_none() && gmail_thread.is_none() && input.in_inbox
+            && input.is_unread && !input.is_spam && !input.is_trash && !input.is_sent && !input.is_draft)
+            .then_some(input.date);
+        let thread_id = match gmail_thread {
+            Some(thread) => thread,
+            None => resolve_thread_id(
+                conn,
+                &input.account_id,
+                input.provider_thread_id.as_deref(),
+                &input.rfc_message_id,
+                &input.in_reply_to,
+                &input.references_header,
+                &message_id,
+            )?,
+        };
 
         // Ensure thread row exists before inserting message (FK constraint)
         let thread_exists: bool = conn
@@ -996,42 +1279,56 @@ impl Database {
         };
         let truncated_body: String = plain_for_search.chars().take(20_000).collect();
         let content_bytes = (input.html_body.len() + input.text_body.len()) as i64;
+        let shared = storage::shared_gmail_body(conn, &input.account_id, input.provider_msg_id.as_deref(),
+            input.is_draft, &input.html_body, &input.text_body)?;
+        let (html, text, bytes) = if shared.is_some() { ("", "", 0) }
+            else { (input.html_body.as_str(), input.text_body.as_str(), content_bytes) };
 
         conn.execute(
             r#"
-            INSERT INTO message_bodies (message_id, html, text, search_text, content_bytes, accessed_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            INSERT INTO message_bodies (message_id, html, text, search_text, content_bytes, accessed_at, shared_body_id)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
             ON CONFLICT(message_id) DO UPDATE SET
-                body_version = body_version + (html IS NOT excluded.html OR text IS NOT excluded.text),
+                body_version = body_version + (html IS NOT excluded.html OR text IS NOT excluded.text
+                    OR shared_body_id IS NOT excluded.shared_body_id OR evicted<>0),
                 html = excluded.html,
                 text = excluded.text,
                 search_text = excluded.search_text,
                 content_bytes = excluded.content_bytes,
-                accessed_at = excluded.accessed_at
+                accessed_at = excluded.accessed_at,
+                shared_body_id = excluded.shared_body_id,
+                evicted = 0
             "#,
             params![
                 message_id,
-                input.html_body,
-                input.text_body,
+                html,
+                text,
                 truncated_body,
-                content_bytes,
+                bytes,
                 now,
+                shared,
             ],
         )
         .map_err(|e| e.to_string())?;
 
+        let graph_attachments = message_id.starts_with(&format!("{}:graph:", input.account_id));
         let cached = {
             let mut stmt = conn
-                .prepare("SELECT id,filename,mime_type,local_path FROM attachments WHERE message_id=?1")
+                .prepare("SELECT id,filename,mime_type,local_path,size,is_inline,
+                    CASE WHEN is_inline=1 AND ?2 THEN content_id END
+                    FROM attachments WHERE message_id=?1")
                 .map_err(|e| e.to_string())?;
             let rows = stmt
-                .query_map([&message_id], |r| {
+                .query_map(params![message_id, graph_attachments], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         (
                             r.get::<_, String>(1)?,
                             r.get::<_, String>(2)?,
                             r.get::<_, Option<String>>(3)?,
+                            r.get::<_, i64>(4)?,
+                            r.get::<_, bool>(5)?,
+                            r.get::<_, Option<String>>(6)?,
                         ),
                     ))
                 })
@@ -1039,13 +1336,13 @@ impl Database {
             rows.collect::<rusqlite::Result<HashMap<_, _>>>()
                 .map_err(|e| e.to_string())?
         };
-        if cached.len() != input.attachments.len()
-            || input.attachments.iter().any(|a| {
-                !cached
-                    .get(&a.id)
-                    .is_some_and(|(name, mime, _)| name == &a.filename && mime == &a.mime_type)
-            })
-        {
+        let previous_attachment = |att: &AttachmentInfo| cached.get(&att.id).filter(|entry| {
+            entry.0 == att.filename && entry.1 == att.mime_type
+                && entry.3 == att.size && entry.4 == att.is_inline
+        });
+        let attachments_changed = cached.len() != input.attachments.len()
+            || input.attachments.iter().any(|att| previous_attachment(att).is_none());
+        if attachments_changed {
             conn.execute(
                 "DELETE FROM security_analyses WHERE message_id=?1",
                 [&message_id],
@@ -1058,33 +1355,55 @@ impl Database {
             .map_err(|e| e.to_string())?;
         }
 
-        // Replace attachments
-        conn.execute(
-            "DELETE FROM attachments WHERE message_id = ?1",
-            params![message_id],
-        )
-        .map_err(|e| e.to_string())?;
-        for att in &input.attachments {
+        // A Graph flag refresh can return the same attachment metadata. Keep its cached
+        // previews in place so reading mail does not rewrite megabytes of image data.
+        let keep_graph_attachments = graph_attachments && !attachments_changed
+            && input.attachments.iter().all(|att| {
+                att.preview_data_url.is_none() && att.local_path.is_none()
+                    && att.content_id.as_ref().is_none_or(|cid| {
+                        previous_attachment(att).and_then(|entry| entry.5.as_ref()) == Some(cid)
+                    })
+            });
+        if !keep_graph_attachments {
+            let mut cached_previews = HashMap::<String, String>::new();
+            if graph_attachments && cached.values().any(|entry| entry.4) {
+                let mut stmt = conn.prepare(
+                    "SELECT id,preview_data_url FROM attachments
+                     WHERE message_id=?1 AND is_inline=1 AND preview_data_url IS NOT NULL",
+                ).map_err(|e| e.to_string())?;
+                let rows = stmt.query_map([&message_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(|e| e.to_string())?;
+                cached_previews = rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())?;
+            }
             conn.execute(
-                r#"
-                INSERT INTO attachments (
-                    id, message_id, filename, mime_type, size, is_inline,
-                    content_id, local_path, preview_data_url
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                "#,
-                params![
-                    att.id,
-                    message_id,
-                    att.filename,
-                    att.mime_type,
-                    att.size,
-                    att.is_inline as i64,
-                    att.content_id,
-                    att.local_path.as_ref().or_else(|| cached.get(&att.id).filter(|(name, mime, _)| name == &att.filename && mime == &att.mime_type).and_then(|x| x.2.as_ref())),
-                    att.preview_data_url,
-                ],
-            )
-            .map_err(|e| e.to_string())?;
+                "DELETE FROM attachments WHERE message_id = ?1",
+                [&message_id],
+            ).map_err(|e| e.to_string())?;
+            for att in &input.attachments {
+                let previous = previous_attachment(att);
+                let previous_inline = previous.filter(|entry| {
+                    att.content_id.as_ref().is_none_or(|cid| entry.5.as_ref() == Some(cid))
+                });
+                conn.execute(
+                    r#"
+                    INSERT INTO attachments (
+                        id, message_id, filename, mime_type, size, is_inline,
+                        content_id, local_path, preview_data_url
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                    "#,
+                    params![
+                        att.id,
+                        message_id,
+                        att.filename,
+                        att.mime_type,
+                        att.size,
+                        att.is_inline as i64,
+                        att.content_id.as_ref().or_else(|| previous_inline.and_then(|entry| entry.5.as_ref())),
+                        att.local_path.as_ref().or_else(|| previous.and_then(|entry| entry.2.as_ref())),
+                        att.preview_data_url.as_ref().or_else(|| previous_inline.and_then(|_| cached_previews.get(&att.id))),
+                    ],
+                ).map_err(|e| e.to_string())?;
+            }
         }
 
         conn.execute(
@@ -1186,16 +1505,20 @@ impl Database {
         let assessed: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM security_analyses WHERE message_id=?1)",
             [&message_id], |r| r.get(0)).map_err(|e| e.to_string())?;
         if !assessed {
-            analyze_local(conn, &message_id)?;
+            analyze_local(conn, &message_id, false)?;
         }
         // Recompute thread aggregates
         recompute_thread_aggregates(&conn, &thread_id, &input.labels)?;
+        // A new message changes what the decision model's conclusion about the conversation
+        // refers to (and a reply of the user's own settles "needs a reply").
+        triage::refresh_thread_triage(conn, &thread_id)?;
 
         let previous_thread = previous.map(|(_, old)| old).filter(|old| old != &thread_id);
         if let Some(old) = &previous_thread {
             recompute_thread_aggregates(conn, old, &[])?;
+            triage::refresh_thread_triage(conn, old)?;
         }
-        Ok((thread_id, previous_thread))
+        Ok((thread_id, previous_thread, new_inbox_date))
     }
 
     pub fn save_local_draft(
@@ -1204,9 +1527,39 @@ impl Database {
         request: &ComposeRequest,
         send_at: Option<i64>,
     ) -> Result<(), String> {
+        self.save_local_draft_checked(input, request, send_at, DraftWrite::Upsert)
+    }
+
+    pub(crate) fn save_local_draft_checked(
+        &self,
+        input: UpsertMessageInput,
+        request: &ComposeRequest,
+        send_at: Option<i64>,
+        write: DraftWrite<'_>,
+    ) -> Result<(), String> {
         let guard = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = guard.unchecked_transaction().map_err(|e| e.to_string())?;
         let id = input.id.clone();
+        let valid = match write {
+            DraftWrite::Upsert => true,
+            DraftWrite::Create => !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE id=?1)",
+                [&id],
+                |row| row.get::<_, bool>(0),
+            ).map_err(|e| e.to_string())?,
+            DraftWrite::Update(expected) => tx.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM draft_payloads d JOIN messages m ON m.id=d.message_id
+                    WHERE m.id=?1 AND m.account_id=?2 AND m.is_draft=1 AND m.is_trash=0
+                      AND d.state='draft' AND d.request=?3
+                 )",
+                params![id, input.account_id, expected],
+                |row| row.get::<_, bool>(0),
+            ).map_err(|e| e.to_string())?,
+        };
+        if !valid {
+            return Err("草稿已变更，请刷新后重试".into());
+        }
         let state = if !input.is_draft {
             "sent"
         } else if send_at.is_some() {
@@ -1227,7 +1580,7 @@ impl Database {
     }
 
     pub fn draft_request(&self, id: &str) -> Result<Option<ComposeRequest>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.quick.lock().map_err(|e| e.to_string())?;
         let stored: Option<String> = conn
             .query_row(
                 "SELECT request FROM draft_payloads WHERE message_id=?1",
@@ -1346,7 +1699,8 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt=conn.prepare("SELECT remote_uid FROM messages WHERE folder_id=?1 AND uid_validity=?2
           AND remote_uid IS NOT NULL AND (reply_to_json IS NULL OR id IN (SELECT message_id FROM pending_body_refresh)
-              OR provider_msg_id IS NOT (folder_id||':'||uid_validity||':'||remote_uid))").map_err(|e|e.to_string())?;
+              OR (NOT COALESCE(provider_msg_id GLOB 'gmail-imap:*',0)
+                  AND provider_msg_id IS NOT (folder_id||':'||uid_validity||':'||remote_uid)))").map_err(|e|e.to_string())?;
         let rows = stmt
             .query_map(params![folder, epoch], |r| r.get(0))
             .map_err(|e| e.to_string())?;
@@ -1356,8 +1710,11 @@ impl Database {
 
     pub fn pending_gmail_bodies(&self, account: &str) -> Result<Vec<String>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        // CROSS JOIN fixes the order: start from the short list of waiting bodies. Left to
+        // itself SQLite walked every message of the account to look each one up in a list
+        // that is normally empty, on every sync.
         let mut query = conn.prepare("SELECT m.provider_msg_id FROM pending_body_refresh p
-            JOIN messages m ON m.id=p.message_id WHERE m.account_id=?1
+            CROSS JOIN messages m ON m.id=p.message_id WHERE m.account_id=?1
               AND instr(m.id,m.account_id||':gmail:')=1 AND m.provider_msg_id IS NOT NULL
             ORDER BY m.date DESC LIMIT 32").map_err(|e| e.to_string())?;
         let rows = query.query_map([account], |row| row.get(0)).map_err(|e| e.to_string())?;
@@ -1385,6 +1742,18 @@ impl Database {
             .map_err(|e| e.to_string())
     }
 
+    pub fn imap_gmail_ids(&self, folder: &str, epoch: i64) -> Result<HashMap<u32, String>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn.prepare(
+            "SELECT remote_uid,provider_msg_id FROM messages
+             WHERE folder_id=?1 AND uid_validity=?2 AND remote_uid IS NOT NULL
+               AND provider_msg_id GLOB 'gmail-imap:*'",
+        ).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![folder, epoch], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
+    }
+
     pub fn finish_imap_folder(
         &self,
         folder: &str,
@@ -1392,6 +1761,7 @@ impl Database {
         next: i64,
         vanished: &[u32],
         flags: &[(u32, (bool, bool, bool))],
+        gmail_ids: &[(u32, String)],
     ) -> Result<(), String> {
         let guard = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = guard.unchecked_transaction().map_err(|e| e.to_string())?;
@@ -1428,6 +1798,19 @@ impl Database {
                 threads.insert(t);
             }
         }
+        if !gmail_ids.is_empty() {
+            let mut update = tx.prepare(
+                "UPDATE messages SET provider_msg_id=?4
+                 WHERE folder_id=?1 AND uid_validity=?2 AND remote_uid=?3
+                   AND provider_msg_id IS NOT ?4 RETURNING thread_id",
+            ).map_err(|e| e.to_string())?;
+            for (uid, key) in gmail_ids {
+                if let Some(thread) = update.query_row(params![folder, epoch, uid, key], |r| r.get(0))
+                    .optional().map_err(|e| e.to_string())? {
+                    threads.insert(thread);
+                }
+            }
+        }
         for t in &threads {
             recompute_thread_aggregates(&tx, t, &[])?;
         }
@@ -1447,11 +1830,24 @@ impl Database {
         folder: Option<&str>,
         kind: &str,
     ) -> Result<std::collections::HashSet<String>, String> {
+        self.remote_ids_since(account, folder, kind, None)
+    }
+
+    /// `remote_ids`, limited to mail dated `since` (milliseconds) or later when given: what a
+    /// listing limited to a download range is expected to contain.
+    pub fn remote_ids_since(
+        &self,
+        account: &str,
+        folder: Option<&str>,
+        kind: &str,
+        since: Option<i64>,
+    ) -> Result<std::collections::HashSet<String>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt=conn.prepare("SELECT provider_msg_id FROM messages WHERE account_id=?1 AND (?2 IS NULL OR folder_id=?2)
-            AND instr(id,account_id || ':' || ?3 || ':')=1 AND provider_msg_id IS NOT NULL").map_err(|e|e.to_string())?;
+            AND instr(id,account_id || ':' || ?3 || ':')=1 AND provider_msg_id IS NOT NULL
+            AND (?4 IS NULL OR date>=?4)").map_err(|e|e.to_string())?;
         let rows = stmt
-            .query_map(params![account, folder, kind], |r| r.get(0))
+            .query_map(params![account, folder, kind, since], |r| r.get(0))
             .map_err(|e| e.to_string())?;
         rows.collect::<rusqlite::Result<_>>()
             .map_err(|e| e.to_string())
@@ -1492,118 +1888,30 @@ impl Database {
         limit: i64,
         before: Option<&ThreadCursor>,
     ) -> Result<Vec<ThreadSummary>, String> {
+        self.list_threads_triaged(
+            account_id, folder_role, folder_id, only_unread, has_attachment, limit, before, None,
+        )
+    }
+
+    /// `list_threads`, optionally narrowed to conversations that need a reply or belong to
+    /// one category (what the decision model concluded; see `db::triage`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_threads_triaged(
+        &self,
+        account_id: Option<&str>,
+        folder_role: &str,
+        folder_id: Option<&str>,
+        only_unread: bool,
+        has_attachment: bool,
+        limit: i64,
+        before: Option<&ThreadCursor>,
+        triage: Option<&triage::TriageFilter>,
+    ) -> Result<Vec<ThreadSummary>, String> {
         let conn = self.read.lock().map_err(|e| e.to_string())?;
-        let mut conditions = Vec::new();
-        let mut bind_values: Vec<rusqlite::types::Value> = Vec::new();
-
-        if let Some(acc) = account_id {
-            conditions.push("t.account_id = ?".to_string());
-            bind_values.push(acc.to_string().into());
-        }
-
-        match folder_role {
-            "inbox" => {
-                conditions.push("t.in_inbox = 1 AND t.is_trash = 0 AND t.is_spam = 0 AND t.snooze_until IS NULL".to_string());
-            }
-            "starred" => {
-                conditions.push("t.is_starred = 1 AND t.is_trash = 0 AND t.is_spam = 0".to_string());
-            }
-            "snoozed" => {
-                conditions.push("t.snooze_until IS NOT NULL AND t.is_trash = 0".to_string());
-            }
-            "sent" => {
-                conditions.push("t.is_sent = 1 AND t.is_trash = 0".to_string());
-            }
-            "drafts" => {
-                conditions.push("t.is_draft = 1 AND t.is_trash = 0".to_string());
-            }
-            "archive" => {
-                conditions.push("t.is_archived = 1 AND t.is_trash = 0 AND t.is_spam = 0".to_string());
-            }
-            "spam" => {
-                conditions.push("EXISTS(SELECT 1 FROM messages m WHERE m.thread_id=t.id AND m.is_spam=1 AND m.is_trash=0)".to_string());
-            }
-            "trash" => {
-                conditions.push("t.is_trash = 1".to_string());
-            }
-            "flow" => {
-                conditions.push("t.in_inbox = 1 AND t.is_trash = 0 AND t.is_spam = 0 AND t.snooze_until IS NULL".to_string());
-            }
-            _ => {
-                if let Some(fid) = folder_id {
-                    // Collect the label's thread ids once. The previous correlated EXISTS walked
-                    // every message carrying the label again for each thread in the account.
-                    conditions.push("(t.folder_id = ? OR t.id IN (SELECT m.thread_id FROM folders f
-                      JOIN message_labels l ON l.label=f.remote_name
-                      JOIN messages m ON m.id=l.message_id AND m.account_id=f.account_id
-                      WHERE f.id=?)) AND t.is_trash=0".to_string());
-                    bind_values.push(fid.to_string().into());
-                    bind_values.push(fid.to_string().into());
-                }
-            }
-        }
-
-        if only_unread {
-            conditions.push(if folder_role == "spam" {
-                "EXISTS(SELECT 1 FROM messages m WHERE m.thread_id=t.id AND m.is_spam=1 AND m.is_trash=0 AND m.is_unread=1)"
-            } else {
-                "t.is_unread = 1"
-            }.to_string());
-        }
-        if has_attachment {
-            conditions.push("t.has_attachments = 1".to_string());
-        }
-
-        let only_spam = i64::from(folder_role == "spam");
-        if let Some(cursor) = before {
-            let date = if only_spam == 1 { "ms.date" } else { "t.last_date" };
-            conditions.push(format!("({date}, t.id) < (?, ?)"));
-            bind_values.push(cursor.last_date.into());
-            bind_values.push(cursor.id.clone().into());
-        }
-
-        let where_clause = if conditions.is_empty() {
-            "1=1".to_string()
-        } else {
-            conditions.join(" AND ")
-        };
-
-        let (subject, snippet, people, date, count, unread, spam_join) = if only_spam == 1 {
-            (
-                "ms.subject", "ms.snippet",
-                "json_array(json_object('name',ms.from_name,'email',ms.from_email))",
-                "ms.date",
-                "(SELECT count(*) FROM messages m WHERE m.thread_id=t.id AND m.is_spam=1 AND m.is_trash=0)",
-                "EXISTS(SELECT 1 FROM messages m WHERE m.thread_id=t.id AND m.is_spam=1 AND m.is_trash=0 AND m.is_unread=1)",
-                "JOIN messages ms ON ms.id=(
-                    SELECT id FROM messages m WHERE m.thread_id=t.id AND m.is_spam=1 AND m.is_trash=0
-                    ORDER BY date DESC,rowid DESC LIMIT 1
-                )",
-            )
-        } else {
-            ("t.subject", "t.snippet", "t.participants_json", "t.last_date",
-             "t.message_count", "t.is_unread", "")
-        };
-        let sql = format!(
-            r#"
-            SELECT t.id, t.account_id, a.color, a.email, {subject}, {snippet},
-                   {people}, {date} AS display_date, {count}, {unread},
-                   t.is_starred, t.is_important, t.in_inbox, t.is_archived, t.is_trash,
-                   t.is_spam, t.is_sent, t.is_draft, t.snooze_until, t.has_attachments,
-                   t.tracker_count, t.otp_code, t.labels_json, t.folder_id,
-                   (SELECT sa.risk_level FROM security_analyses sa
-                    JOIN messages m2 ON m2.id = sa.message_id
-                    WHERE m2.thread_id = t.id AND m2.is_spam = {only_spam}
-                    ORDER BY CASE sa.risk_level WHEN 'danger' THEN 2 WHEN 'caution' THEN 1 ELSE 0 END DESC, sa.score DESC LIMIT 1) AS security_risk
-            FROM threads t
-            JOIN accounts a ON a.id = t.account_id
-            {spam_join}
-            WHERE {where_clause}
-            ORDER BY display_date DESC, t.id DESC
-            LIMIT ?
-            "#
+        let (sql, bind_values) = thread_list_query_triaged(
+            account_id, folder_role, folder_id, only_unread, has_attachment, limit, before, triage,
         );
-        bind_values.push(limit.into());
+        let only_spam = i64::from(folder_role == "spam");
 
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
         let params_refs: Vec<&dyn rusqlite::ToSql> =
@@ -1624,6 +1932,129 @@ impl Database {
         Ok(out)
     }
 
+    /// The plan SQLite chose for a statement on the connection the window reads from.
+    #[cfg(test)]
+    pub(crate) fn query_plan(&self, sql: &str, values: &[rusqlite::types::Value]) -> Vec<String> {
+        let conn = self.read.lock().unwrap();
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let params: Vec<&dyn rusqlite::ToSql> = values.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        let rows = stmt.query_map(params.as_slice(), |r| r.get::<_, String>(3)).unwrap();
+        rows.collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn thread_list_plan(
+        &self,
+        account_id: Option<&str>,
+        folder_role: &str,
+        folder_id: Option<&str>,
+        only_unread: bool,
+    ) -> Vec<String> {
+        let (sql, values) = thread_list_query(account_id, folder_role, folder_id, only_unread, false, 151, None);
+        self.query_plan(&sql, &values)
+    }
+}
+
+/// The statement behind a thread list and the values it is run with.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn thread_list_query(
+    account_id: Option<&str>,
+    folder_role: &str,
+    folder_id: Option<&str>,
+    only_unread: bool,
+    has_attachment: bool,
+    limit: i64,
+    before: Option<&ThreadCursor>,
+) -> (String, Vec<rusqlite::types::Value>) {
+    thread_list_query_triaged(
+        account_id, folder_role, folder_id, only_unread, has_attachment, limit, before, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn thread_list_query_triaged(
+    account_id: Option<&str>,
+    folder_role: &str,
+    folder_id: Option<&str>,
+    only_unread: bool,
+    has_attachment: bool,
+    limit: i64,
+    before: Option<&ThreadCursor>,
+    triage: Option<&triage::TriageFilter>,
+) -> (String, Vec<rusqlite::types::Value>) {
+        let sent = folder_role == "sent";
+        let (mut conditions, mut bind_values) =
+            thread_scope_filter(account_id, folder_role, folder_id, only_unread, has_attachment);
+        match triage {
+            Some(triage::TriageFilter::NeedsReply) => {
+                conditions.push("t.triage_reply >= ?".to_string());
+                bind_values.push(triage::REPLY_THRESHOLD.into());
+            }
+            Some(triage::TriageFilter::Category(category)) => {
+                conditions.push("t.triage_category = ?".to_string());
+                bind_values.push(category.clone().into());
+            }
+            None => {}
+        }
+
+        let only_spam = i64::from(folder_role == "spam");
+        let (subject, snippet, people, date, count, unread, message_join) = if only_spam == 1 {
+            (
+                "ms.subject", "ms.snippet",
+                "json_array(json_object('name',ms.from_name,'email',ms.from_email))",
+                "ms.date",
+                "(SELECT count(*) FROM messages m WHERE m.thread_id=t.id AND m.is_spam=1 AND m.is_trash=0)",
+                "EXISTS(SELECT 1 FROM messages m WHERE m.thread_id=t.id AND m.is_spam=1 AND m.is_trash=0 AND m.is_unread=1)",
+                "JOIN messages ms ON ms.id=(
+                    SELECT id FROM messages m WHERE m.thread_id=t.id AND m.is_spam=1 AND m.is_trash=0
+                    ORDER BY date DESC,rowid DESC LIMIT 1
+                )",
+            )
+        } else if sent {
+            (
+                "ms.subject", "ms.snippet",
+                "CASE WHEN ms.to_json!='[]' THEN ms.to_json WHEN ms.cc_json!='[]' THEN ms.cc_json
+                      WHEN ms.bcc_json!='[]' THEN ms.bcc_json
+                      ELSE json_array(json_object('name',ms.from_name,'email',ms.from_email)) END",
+                "t.last_sent_date", "t.message_count", "t.is_unread",
+                "JOIN messages ms ON ms.id=t.last_sent_message_id",
+            )
+        } else {
+            ("t.subject", "t.snippet", "t.participants_json", "t.last_date",
+             "t.message_count", "t.is_unread", "")
+        };
+        if let Some(cursor) = before {
+            conditions.push(format!("({date}, t.id) < (?, ?)"));
+            bind_values.push(cursor.last_date.into());
+            bind_values.push(cursor.id.clone().into());
+        }
+        let where_clause = if conditions.is_empty() { "1=1".to_owned() } else { conditions.join(" AND ") };
+        let sql = format!(
+            r#"
+            SELECT t.id, t.account_id, a.color, a.email, {subject}, {snippet},
+                   {people}, {date} AS display_date, {count}, {unread},
+                   t.is_starred, t.is_important, t.in_inbox, t.is_archived, t.is_trash,
+                   t.is_spam, t.is_sent, t.is_draft, t.snooze_until, t.has_attachments,
+                   t.tracker_count, t.otp_code, t.labels_json, t.folder_id,
+                   (SELECT sa.risk_level FROM security_analyses sa
+                    JOIN messages m2 ON m2.id = sa.message_id
+                    WHERE m2.thread_id = t.id AND m2.is_spam = {only_spam}
+                    ORDER BY CASE sa.risk_level WHEN 'danger' THEN 2 WHEN 'caution' THEN 1 ELSE 0 END DESC, sa.score DESC LIMIT 1) AS security_risk
+            FROM threads t
+            JOIN accounts a ON a.id = t.account_id
+            {message_join}
+            WHERE {where_clause}
+            ORDER BY display_date DESC, t.id DESC
+            LIMIT ?
+            "#
+        );
+        bind_values.push(limit.into());
+        (sql, bind_values)
+}
+
+impl Database {
     pub fn get_thread_detail(&self, thread_id: &str) -> Result<Option<ThreadDetail>, String> {
         self.read_thread_detail(thread_id, None, false)
     }
@@ -1638,7 +2069,7 @@ impl Database {
         spam: Option<bool>,
         overview: bool,
     ) -> Result<Option<ThreadDetail>, String> {
-        let guard = self.read.lock().map_err(|e| e.to_string())?;
+        let guard = self.quick.lock().map_err(|e| e.to_string())?;
         // One snapshot for the summary, the messages and their attachments, even while a
         // sync commits in between.
         let conn = guard.unchecked_transaction().map_err(|e| e.to_string())?;
@@ -1671,6 +2102,7 @@ impl Database {
 
         let mut msg_stmt = conn.prepare(&format!(
             "{MESSAGE_SELECT} WHERE m.thread_id = ?1 AND (?2 IS NULL OR (m.is_spam=?2 AND (?2=0 OR m.is_trash=0)))
+             AND {DISPLAY_GMAIL_COPY}
              ORDER BY m.date ASC, m.rowid ASC"
         )).map_err(|e| e.to_string())?;
         let msg_rows = msg_stmt.query_map(params![thread_id, spam, overview], map_message)
@@ -1721,11 +2153,13 @@ impl Database {
     }
 
     pub fn get_message_body(&self, id: &str, version: i64) -> Result<Option<MessageBody>, String> {
-        let conn = self.read.lock().map_err(|e| e.to_string())?;
+        let conn = self.quick.lock().map_err(|e| e.to_string())?;
         let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
         let body = tx.query_row(
-            "SELECT COALESCE(b.html,''),COALESCE(b.text,'') FROM messages m
-             LEFT JOIN message_bodies b ON b.message_id=m.id WHERE m.id=?1 AND COALESCE(b.body_version,0)=?2",
+            "SELECT COALESCE(g.html,b.html,''),COALESCE(g.text,b.text,'') FROM messages m
+             LEFT JOIN message_bodies b ON b.message_id=m.id
+             LEFT JOIN gmail_message_bodies g ON g.id=b.shared_body_id
+             WHERE m.id=?1 AND COALESCE(b.body_version,0)=?2 AND COALESCE(b.evicted,0)=0",
             params![id, version],
             |row| Ok(MessageBody {
                 html_body: row.get(0)?,
@@ -1750,166 +2184,143 @@ impl Database {
     pub fn mutate_thread_scope(&self, req: &ThreadMutationRequest, spam: Option<bool>) -> Result<Vec<PendingOp>, String> {
         let guard = self.conn.lock().map_err(|e| e.to_string())?;
         let conn = guard.unchecked_transaction().map_err(|e| e.to_string())?;
-        let now = Utc::now().timestamp_millis();
-        let mut created_ops = Vec::new();
+        let created_ops = mutate_threads_in(&conn, req, spam)?;
+        conn.commit().map_err(|e| e.to_string())?;
+        Ok(created_ops)
+    }
 
-        for tid in &req.thread_ids {
-            let acc_info: Option<(String, String)> = conn
+    /// Marks every unread conversation of one folder view read, beyond the loaded page. Each
+    /// conversation goes through the same queue as a single "read", so the server gets it too.
+    pub fn mark_scope_read(
+        &self,
+        account_id: Option<&str>,
+        folder_role: &str,
+        folder_id: Option<&str>,
+        has_attachment: bool,
+    ) -> Result<(Vec<PendingOp>, FolderReadResult), String> {
+        let system_role = matches!(
+            folder_role,
+            "inbox" | "starred" | "snoozed" | "sent" | "drafts" | "archive" | "spam" | "trash" | "flow"
+        );
+        // Without a folder the filter would cover every conversation of the account.
+        if !system_role && folder_id.is_none() {
+            return Err("找不到要标为已读的文件夹".into());
+        }
+        let spam = folder_role == "spam";
+        let (conditions, binds) =
+            thread_scope_filter(account_id, folder_role, folder_id, true, has_attachment);
+        let guard = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = guard.unchecked_transaction().map_err(|e| e.to_string())?;
+        let thread_ids: Vec<String> = {
+            let mut stmt = tx
+                .prepare(&format!(
+                    "SELECT t.id FROM threads t WHERE {} ORDER BY t.last_date DESC, t.id DESC",
+                    conditions.join(" AND ")
+                ))
+                .map_err(|e| e.to_string())?;
+            let refs: Vec<&dyn rusqlite::ToSql> =
+                binds.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+            let rows = stmt
+                .query_map(refs.as_slice(), |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())?
+        };
+        // Exactly the messages the "read" below changes, so undo touches nothing else.
+        let mut message_ids = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id FROM messages WHERE thread_id=?1 AND is_unread=1 AND is_spam=?2
+                     ORDER BY date, rowid",
+                )
+                .map_err(|e| e.to_string())?;
+            for tid in &thread_ids {
+                let rows = stmt
+                    .query_map(params![tid, spam], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                for id in rows {
+                    message_ids.push(id.map_err(|e| e.to_string())?);
+                }
+            }
+        }
+        let thread_count = thread_ids.len();
+        let ops = mutate_threads_in(
+            &tx,
+            &ThreadMutationRequest {
+                thread_ids,
+                action: "read".into(),
+                target_folder_id: None,
+                snooze_until: None,
+            },
+            Some(spam),
+        )?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok((ops, FolderReadResult { thread_count, message_ids }))
+    }
+
+    /// Undo for `mark_scope_read`: makes these messages unread again, and only them, so
+    /// conversations that were partly read stay that way on the server as well.
+    pub fn restore_unread(&self, message_ids: &[String]) -> Result<Vec<PendingOp>, String> {
+        let guard = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = guard.unchecked_transaction().map_err(|e| e.to_string())?;
+        let mut ops = Vec::new();
+        let mut threads = BTreeSet::new();
+        let lookup = format!(
+            "SELECT m.thread_id, m.account_id, {LOCAL_ONLY_ACCOUNT} FROM messages m
+             JOIN accounts a ON a.id=m.account_id WHERE m.id=?1 AND m.is_unread=0"
+        );
+        for id in message_ids {
+            let found: Option<(String, String, bool)> = tx
                 .query_row(
-                    "SELECT t.account_id, a.provider FROM threads t JOIN accounts a ON a.id = t.account_id WHERE t.id = ?1
-                     AND EXISTS(SELECT 1 FROM messages m WHERE m.thread_id=t.id AND (?2 IS NULL OR m.is_spam=?2))",
-                    params![tid, spam],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    &lookup,
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()
                 .map_err(|e| e.to_string())?;
-
-            let Some((account_id, provider)) = acc_info else {
+            let Some((thread_id, account_id, local_only)) = found else {
                 continue;
             };
-
-            if provider != "demo" && !matches!(req.action.as_str(), "snooze" | "unsnooze") {
-                created_ops.push(enqueue_mutation(
-                    &conn, &account_id,
+            tx.execute("UPDATE messages SET is_unread=1 WHERE id=?1", [id])
+                .map_err(|e| e.to_string())?;
+            if !local_only {
+                ops.push(enqueue_mutation(
+                    &tx,
+                    &account_id,
                     MutationOpPayload {
-                        thread_id: tid.clone(),
-                        action: req.action.clone(),
-                        target_folder_id: req.target_folder_id.clone(),
-                        snooze_until: req.snooze_until,
+                        thread_id: thread_id.clone(),
+                        action: "unread".into(),
+                        message_id: Some(id.clone()),
                         ..Default::default()
                     },
-                    spam,
+                    None,
                 )?);
             }
-
-            let update_messages = |assignment: &str| -> Result<(), String> {
-                conn.execute(
-                    &format!("UPDATE messages SET {assignment} WHERE thread_id=?1 AND (?2 IS NULL OR is_spam=?2)"),
-                    params![tid, spam],
-                ).map(|_| ()).map_err(|e| e.to_string())
-            };
-            match req.action.as_str() {
-                "archive" => {
-                    conn.execute(
-                        "UPDATE threads SET in_inbox = 0, is_archived = 1, snooze_until = NULL WHERE id = ?1",
-                        params![tid],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    update_messages("in_inbox = 0")?;
-                }
-                "unarchive" => {
-                    conn.execute(
-                        "UPDATE threads SET in_inbox = 1, is_archived = 0, is_trash = 0, is_spam = 0 WHERE id = ?1",
-                        params![tid],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    update_messages("in_inbox = 1, is_trash = 0, is_spam = 0")?;
-                }
-                "trash" => {
-                    conn.execute(
-                        "UPDATE threads SET is_trash = 1, in_inbox = 0, is_archived = 0, snooze_until = NULL WHERE id = ?1",
-                        params![tid],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    update_messages("is_trash = 1, in_inbox = 0, is_spam = 0")?;
-                }
-                "spam" => {
-                    conn.execute(
-                        "UPDATE threads SET is_spam = 1, in_inbox = 0, is_archived = 0, snooze_until = NULL WHERE id = ?1",
-                        params![tid],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    update_messages("is_spam = 1, in_inbox = 0")?;
-                }
-                "notSpam" => {
-                    conn.execute(
-                        "UPDATE threads SET is_spam = 0, in_inbox = 1 WHERE id = ?1",
-                        params![tid],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    update_messages("is_spam = 0, in_inbox = 1")?;
-                }
-                "read" => {
-                    conn.execute(
-                        "UPDATE threads SET is_unread = 0 WHERE id = ?1",
-                        params![tid],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    update_messages("is_unread = 0")?;
-                }
-                "unread" => {
-                    conn.execute(
-                        "UPDATE threads SET is_unread = 1 WHERE id = ?1",
-                        params![tid],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    update_messages("is_unread = 1")?;
-                }
-                "star" => {
-                    conn.execute(
-                        "UPDATE threads SET is_starred = 1 WHERE id = ?1",
-                        params![tid],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    update_messages("is_starred = 1")?;
-                }
-                "unstar" => {
-                    conn.execute(
-                        "UPDATE threads SET is_starred = 0 WHERE id = ?1",
-                        params![tid],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    update_messages("is_starred = 0")?;
-                }
-                "snooze" => {
-                    let until = req.snooze_until.unwrap_or(now + 3_600_000);
-                    conn.execute(
-                        "UPDATE threads SET snooze_until = ?1, in_inbox = 0 WHERE id = ?2",
-                        params![until, tid],
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-                "unsnooze" => {
-                    conn.execute(
-                        "UPDATE threads SET snooze_until = NULL, in_inbox = 1 WHERE id = ?1",
-                        params![tid],
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-                "move" => {
-                    if let Some(ref target_fid) = req.target_folder_id {
-                        conn.execute(
-                            "UPDATE threads SET folder_id = ?1, in_inbox = 0 WHERE id = ?2",
-                            params![target_fid, tid],
-                        )
-                        .map_err(|e| e.to_string())?;
-                        conn.execute(
-                            "UPDATE messages SET folder_id = ?1 WHERE thread_id = ?2 AND (?3 IS NULL OR is_spam=?3) AND remote_uid IS NULL AND EXISTS(SELECT 1 FROM accounts a WHERE a.id=messages.account_id AND a.provider='demo')",
-                            params![target_fid, tid, spam],
-                        )
-                        .map_err(|e| e.to_string())?;
-                    }
-                }
-                _ => {}
-            }
-
-            if spam.is_some() && !matches!(req.action.as_str(), "snooze" | "unsnooze" | "move") {
-                recompute_thread_aggregates(&conn, tid, &[])?;
-            }
+            threads.insert(thread_id);
         }
-
-        conn.commit().map_err(|e| e.to_string())?;
-        Ok(created_ops)
+        for thread in &threads {
+            // Same rule as the thread totals: spam copies count only in all-spam threads.
+            tx.execute(
+                "UPDATE threads SET is_unread = EXISTS(SELECT 1 FROM messages m
+                   WHERE m.thread_id=threads.id AND m.is_unread=1 AND (m.is_spam=0 OR NOT EXISTS(
+                     SELECT 1 FROM messages n WHERE n.thread_id=threads.id AND n.is_spam=0)))
+                 WHERE id=?1",
+                [thread],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(ops)
     }
 
     /// Change only the selected message and enqueue only its provider identifier.
     pub fn set_message_spam(&self, id: &str, spam: bool) -> Result<Option<PendingOp>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-        let (thread_id, account_id, provider, current, was_inbox): (String, String, String, bool, bool) = tx.query_row(
-            "SELECT m.thread_id, m.account_id, a.provider, m.is_spam, m.in_inbox FROM messages m
+        let (thread_id, account_id, local_only, current, was_inbox): (String, String, bool, bool, bool) = tx.query_row(
+            &format!("SELECT m.thread_id, m.account_id, {LOCAL_ONLY_ACCOUNT}, m.is_spam, m.in_inbox FROM messages m
              JOIN accounts a ON a.id=m.account_id
-             WHERE m.id=?1 AND m.is_draft=0 AND m.is_trash=0",
+             WHERE m.id=?1 AND m.is_draft=0 AND m.is_trash=0"),
             [id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         ).optional().map_err(|e| e.to_string())?.ok_or("这封邮件已不可操作")?;
@@ -1926,7 +2337,7 @@ impl Database {
         tx.execute("UPDATE messages SET is_spam=?2,in_inbox=NOT ?2 WHERE id=?1", params![id, spam])
             .map_err(|e| e.to_string())?;
         recompute_thread_aggregates(&tx, &thread_id, &[])?;
-        let op = if provider == "demo" {
+        let op = if local_only {
             None
         } else {
             Some(enqueue_mutation(
@@ -2010,14 +2421,16 @@ impl Database {
                   AND NOT EXISTS (SELECT 1 FROM pending_ops AS earlier
                     WHERE earlier.account_id=current.account_id AND earlier.slot_key=current.slot_key AND earlier.seq<current.seq
                       AND ((earlier.state IN ('pending','failed') AND earlier.next_attempt_at>?2)
-                        OR (earlier.state='review' AND earlier.last_error=?3)))
+                        OR (earlier.state='review' AND (earlier.last_error=?3
+                          OR instr(earlier.last_error,?4)=1))))
                 ORDER BY seq ASC
-                LIMIT 20
+                LIMIT 100
                 "#,
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![account_id, now, crate::mail::imap::MOVE_OUTCOME_UNKNOWN], |r| {
+            .query_map(params![account_id, now, crate::mail::imap::MOVE_OUTCOME_UNKNOWN,
+                crate::mail::sync::FLAG_RETRIES_EXHAUSTED], |r| {
                 Ok(PendingOp {
                     op_id: r.get(0)?,
                     account_id: r.get(1)?,
@@ -2038,6 +2451,18 @@ impl Database {
             ops.push(item.map_err(|e| e.to_string())?);
         }
         Ok(ops)
+    }
+
+    pub(crate) fn pending_imap_folders(&self, account: &str) -> Result<HashSet<String>, String> {
+        let conn = self.read.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn.prepare(
+            "SELECT json_extract(location.value,'$[0]') FROM pending_ops p, json_each(p.payload_json,'$.remote_uids') location
+               WHERE p.account_id=?1 AND p.state!='settled'
+             UNION SELECT f.remote_name FROM pending_ops p JOIN folders f ON f.id=json_extract(p.payload_json,'$.target_folder_id')
+               WHERE p.account_id=?1 AND p.state!='settled'",
+        ).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([account], |row| row.get(0)).map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
     }
 
     pub fn count_pending_ops(&self, account_id: Option<&str>) -> Result<i64, String> {
@@ -2078,20 +2503,36 @@ impl Database {
         Ok(changed > 0)
     }
 
+    /// How many of the account's operations wait for the user, and why the oldest one stopped.
+    pub fn review_summary(&self, account_id: &str) -> Result<Option<(i64, String)>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT COUNT(*) OVER (), COALESCE(last_error, '') FROM pending_ops
+             WHERE account_id=?1 AND state='review' ORDER BY seq LIMIT 1",
+            [account_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
     pub fn sync_review_items(&self) -> Result<Vec<crate::models::SyncReviewItem>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt=conn.prepare("SELECT p.op_id,p.account_id,COALESCE(t.subject,'原邮件已变更'),
-          json_extract(p.payload_json,'$.action'),p.last_error FROM pending_ops p
+          json_extract(p.payload_json,'$.action'),p.last_error,
+          json_extract(p.payload_json,'$.action') IN ('read','unread','star','unstar') AND instr(p.last_error,?1)=1
+          FROM pending_ops p
           LEFT JOIN threads t ON t.id=json_extract(p.payload_json,'$.thread_id') AND t.account_id=p.account_id
           WHERE p.state='review' ORDER BY p.seq").map_err(|e|e.to_string())?;
         let rows = stmt
-            .query_map([], |r| {
+            .query_map([crate::mail::sync::FLAG_RETRIES_EXHAUSTED], |r| {
                 Ok(crate::models::SyncReviewItem {
                     id: r.get(0)?,
                     account_id: r.get(1)?,
                     subject: r.get(2)?,
                     action: r.get(3)?,
                     reason: r.get(4)?,
+                    retryable: r.get(5)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -2101,19 +2542,45 @@ impl Database {
 
     pub fn dismiss_review_op(&self, id: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
         // The dismissed change exists only locally. Forget the "folder unchanged" snapshots so
         // the next sync compares every flag with the server again and puts things right.
-        conn.execute(
+        tx.execute(
             "DELETE FROM sync_state WHERE scope LIKE 'imap_snapshot:%' AND account_id IN
                (SELECT account_id FROM pending_ops WHERE op_id=?1 AND state='review')",
             [id],
         )
         .map_err(|e| e.to_string())?;
-        conn.execute(
+        tx.execute(
             "DELETE FROM pending_ops WHERE op_id=?1 AND state='review'",
             [id],
         )
         .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    pub fn retry_review_flag(&self, id: &str) -> Result<Option<String>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "UPDATE pending_ops SET state='pending',attempt=0,next_attempt_at=?2,last_error=NULL,updated_at=?2
+              WHERE op_id=?1 AND state='review' AND instr(last_error,?3)=1
+                AND json_extract(payload_json,'$.action') IN ('read','unread','star','unstar')
+              RETURNING account_id",
+            params![id, Utc::now().timestamp_millis(), crate::mail::sync::FLAG_RETRIES_EXHAUSTED],
+            |row| row.get(0),
+        ).optional().map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn nudge_failed_flags(&self, account: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE pending_ops SET next_attempt_at=?2 WHERE account_id=?1 AND state='failed'
+              AND next_attempt_at>?2 AND json_extract(payload_json,'$.action') IN ('read','unread','star','unstar')
+              AND lower(COALESCE(last_error,'')) NOT LIKE '%limit%'
+              AND lower(COALESCE(last_error,'')) NOT LIKE '%too many%'
+              AND lower(COALESCE(last_error,'')) NOT LIKE '%throttl%'",
+            params![account, Utc::now().timestamp_millis()],
+        ).map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -2206,7 +2673,7 @@ impl Database {
             return Ok(Vec::new());
         }
 
-        let mut filters = vec!["message_search MATCH ?".to_string()];
+        let mut filters = vec!["message_search MATCH ?".to_string(), DISPLAY_GMAIL_COPY.to_owned()];
         let mut binds: Vec<rusqlite::types::Value> = vec![fts_query.into()];
 
         if let Some(ref acc) = req.account_id {
@@ -2267,37 +2734,6 @@ impl Database {
         Ok(results)
     }
 
-    pub fn suggest_contacts(&self, query: &str) -> Result<Vec<ContactSuggestion>, String> {
-        let conn = self.read.lock().map_err(|e| e.to_string())?;
-        let pattern = format!("%{}%", query.trim().to_lowercase());
-        let mut stmt = conn
-            .prepare(
-                r#"
-                SELECT email, name, (sent_count * 3 + received_count) AS score
-                FROM contacts
-                WHERE lower(email) LIKE ?1 OR lower(name) LIKE ?1
-                ORDER BY score DESC, last_used_at DESC
-                LIMIT 12
-                "#,
-            )
-            .map_err(|e| e.to_string())?;
-
-        let rows = stmt
-            .query_map(params![pattern], |r| {
-                Ok(ContactSuggestion {
-                    email: r.get(0)?,
-                    name: r.get(1)?,
-                    score: r.get(2)?,
-                })
-            })
-            .map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
-        for item in rows {
-            out.push(item.map_err(|e| e.to_string())?);
-        }
-        Ok(out)
-    }
-
     pub fn allow_image_sender(&self, sender_email: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let now = Utc::now().timestamp_millis();
@@ -2320,7 +2756,7 @@ impl Database {
     }
 
     pub fn list_allowed_image_senders(&self) -> Result<Vec<String>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.quick.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare("SELECT sender_email FROM allowed_image_senders ORDER BY created_at DESC")
             .map_err(|e| e.to_string())?;
@@ -2335,7 +2771,7 @@ impl Database {
     }
 
     pub fn get_settings(&self) -> Result<AppSettings, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.quick.lock().map_err(|e| e.to_string())?;
         let json: Option<String> = conn
             .query_row(
                 "SELECT value_json FROM kv_settings WHERE key = 'app_settings'",
@@ -2350,6 +2786,13 @@ impl Database {
             }
         }
         Ok(AppSettings::default())
+    }
+
+    /// The range of mail to download, from the saved settings. `None` downloads all mail.
+    pub fn sync_window(&self) -> Result<Option<SyncWindow>, String> {
+        Ok(self.get_settings()?.sync_window_days.and_then(|days| {
+            SyncWindow::new(days, Utc::now().timestamp_millis())
+        }))
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), String> {
@@ -2423,7 +2866,8 @@ impl Database {
             .unwrap_or(0);
         let body_bytes: i64 = conn
             .query_row(
-                "SELECT COALESCE(SUM(content_bytes), 0) FROM message_bodies",
+                "SELECT COALESCE((SELECT SUM(content_bytes) FROM message_bodies),0)
+                      + COALESCE((SELECT SUM(length(CAST(html AS BLOB))+length(CAST(text AS BLOB))) FROM gmail_message_bodies),0)",
                 [],
                 |r| r.get(0),
             )
@@ -2440,7 +2884,7 @@ impl Database {
     }
 
     pub fn message_sender(&self, id: &str) -> Result<Participant, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.quick.lock().map_err(|e| e.to_string())?;
         conn.query_row("SELECT from_name,from_email FROM messages WHERE id=?1", [id],
             |r| Ok(Participant { name: r.get(0)?, email: r.get(1)? })).map_err(|e| e.to_string())
     }
@@ -2468,7 +2912,7 @@ impl Database {
                 .map_err(|e| e.to_string())?
         };
         for id in &ids {
-            analyze_local(&tx, id)?;
+            analyze_local(&tx, id, true)?;
         }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(ids.last().cloned())
@@ -2507,7 +2951,7 @@ impl Database {
         if let Some(verdict) = json.and_then(|s| serde_json::from_str(&s).ok()) {
             return Ok(verdict);
         }
-        analyze_local(&conn, id)
+        analyze_cached_mail(&conn, id)
     }
 
     /// Whether the user has ever sent mail to this address (tracked in `contacts`).
@@ -2558,7 +3002,7 @@ impl Database {
         &self,
         message_id: &str,
     ) -> Result<Option<SecurityAnalysis>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.quick.lock().map_err(|e| e.to_string())?;
         let json: Option<String> = conn
             .query_row(
                 "SELECT payload_json FROM security_analyses WHERE message_id = ?1",
@@ -2606,7 +3050,7 @@ impl Database {
         }
         let mut verdict = match current.security_analysis {
             Some(verdict) => verdict,
-            None => analyze_local(&conn, &source.id)?,
+            None => analyze_cached_mail(&conn, &source.id)?,
         };
         if let Some(health) = domain_health {
             verdict.domain_verdict = crate::security::describe_domain_health(&health);
@@ -2623,7 +3067,7 @@ impl Database {
         // Release the database before asking the Keychain: that call can block on a system
         // prompt, and every other query would wait behind it.
         let json: Option<String> = {
-            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let conn = self.quick.lock().map_err(|e| e.to_string())?;
             conn.query_row(
                 "SELECT value_json FROM kv_settings WHERE key = 'ai_config'",
                 [],
@@ -2655,7 +3099,7 @@ impl Database {
 
     pub fn get_translation_config(&self) -> Result<TranslationConfig, String> {
         let json: Option<String> = {
-            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let conn = self.quick.lock().map_err(|e| e.to_string())?;
             conn.query_row(
                 "SELECT value_json FROM kv_settings WHERE key = 'translation_config'",
                 [],
@@ -2793,12 +3237,30 @@ impl Database {
 const MESSAGE_SELECT: &str = "SELECT m.id,m.thread_id,m.account_id,m.remote_uid,m.rfc_message_id,
     m.subject,m.snippet,m.from_name,m.from_email,m.to_json,m.cc_json,m.bcc_json,m.date,
     m.is_unread,m.is_starred,m.is_draft,
-    CASE WHEN ?3 THEN '' ELSE COALESCE(b.html,'') END,
-    CASE WHEN ?3 THEN '' ELSE COALESCE(b.text,'') END,m.tracker_count,
+    CASE WHEN ?3 THEN '' ELSE COALESCE(g.html,b.html,'') END,
+    CASE WHEN ?3 THEN '' ELSE COALESCE(g.text,b.text,'') END,m.tracker_count,
     m.tracker_vendors_json,m.otp_code,m.list_unsubscribe,m.list_unsubscribe_post,m.local_state,
     m.reply_to_json,s.payload_json,m.is_spam,CASE WHEN ?3 THEN COALESCE(b.body_version,0) END
     FROM messages m LEFT JOIN message_bodies b ON b.message_id=m.id
+    LEFT JOIN gmail_message_bodies g ON g.id=b.shared_body_id
     LEFT JOIN security_analyses s ON s.message_id=m.id";
+
+fn has_real_account(conn: &Connection) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM accounts WHERE provider!='demo')",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn demo_account_ids(conn: &Connection) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare("SELECT id FROM accounts WHERE provider='demo'")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], |r| r.get(0)).map_err(|e| e.to_string())?;
+    rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
+}
 
 fn map_message(row: &rusqlite::Row) -> rusqlite::Result<MessageDetail> {
     let to_json: String = row.get(9)?;
@@ -2884,8 +3346,28 @@ fn security_message(conn: &Connection, id: &str) -> Result<Option<MessageDetail>
     Ok(Some(msg))
 }
 
-fn analyze_local(conn: &Connection, id: &str) -> Result<SecurityAnalysis, String> {
+fn analyze_cached_mail(conn: &Connection, id: &str) -> Result<SecurityAnalysis, String> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let verdict = analyze_local(&tx, id, true)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(verdict)
+}
+
+fn analyze_local(conn: &Connection, id: &str, refresh_cached_otp: bool) -> Result<SecurityAnalysis, String> {
     let msg = security_message(conn, id)?.ok_or("未找到该邮件记录")?;
+    // Imported mail already has its OTP field set. The historical rules backfill can
+    // now recover codes that older language rules never marked.
+    if refresh_cached_otp && msg.otp_code.is_none() {
+        if let Some(code) = extract_otp_code(&msg.subject, &msg.text_body) {
+            conn.execute("UPDATE messages SET otp_code=?2 WHERE id=?1", params![id, code])
+                .map_err(|e| e.to_string())?;
+            conn.execute(
+                &format!("UPDATE threads AS t SET otp_code = {} WHERE t.id=?1", schema::LATEST_THREAD_OTP),
+                [&msg.thread_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
     let trackers = scan_trackers(&msg.html_body);
     if msg.tracker_count != trackers.count || msg.tracker_vendors != trackers.vendors {
         conn.execute("UPDATE messages SET tracker_count=?2,tracker_vendors_json=?3 WHERE id=?1",
@@ -2941,6 +3423,247 @@ fn store_analysis(conn: &Connection, analysis: &SecurityAnalysis) -> Result<(), 
     Ok(())
 }
 
+/// Applies one thread action inside the caller's transaction and queues it for the server.
+fn mutate_threads_in(
+    conn: &Connection,
+    req: &ThreadMutationRequest,
+    spam: Option<bool>,
+) -> Result<Vec<PendingOp>, String> {
+    let now = Utc::now().timestamp_millis();
+    let mut created_ops = Vec::new();
+    let lookup = format!(
+        "SELECT t.account_id, {LOCAL_ONLY_ACCOUNT} FROM threads t JOIN accounts a ON a.id = t.account_id WHERE t.id = ?1
+         AND EXISTS(SELECT 1 FROM messages m WHERE m.thread_id=t.id AND (?2 IS NULL OR m.is_spam=?2))"
+    );
+
+    for tid in &req.thread_ids {
+        let acc_info: Option<(String, bool)> = conn
+            .query_row(
+                &lookup,
+                params![tid, spam],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        let Some((account_id, local_only)) = acc_info else {
+            continue;
+        };
+
+        if !local_only && !matches!(req.action.as_str(), "snooze" | "unsnooze") {
+            created_ops.push(enqueue_mutation(
+                conn, &account_id,
+                MutationOpPayload {
+                    thread_id: tid.clone(),
+                    action: req.action.clone(),
+                    target_folder_id: req.target_folder_id.clone(),
+                    snooze_until: req.snooze_until,
+                    ..Default::default()
+                },
+                spam,
+            )?);
+        }
+
+        let update_messages = |assignment: &str| -> Result<(), String> {
+            conn.execute(
+                &format!("UPDATE messages SET {assignment} WHERE thread_id=?1 AND (?2 IS NULL OR is_spam=?2)"),
+                params![tid, spam],
+            ).map(|_| ()).map_err(|e| e.to_string())
+        };
+        match req.action.as_str() {
+            "archive" => {
+                conn.execute(
+                    "UPDATE threads SET in_inbox = 0, is_archived = 1, snooze_until = NULL WHERE id = ?1",
+                    params![tid],
+                )
+                .map_err(|e| e.to_string())?;
+                update_messages("in_inbox = 0")?;
+            }
+            "unarchive" => {
+                conn.execute(
+                    "UPDATE threads SET in_inbox = 1, is_archived = 0, is_trash = 0, is_spam = 0 WHERE id = ?1",
+                    params![tid],
+                )
+                .map_err(|e| e.to_string())?;
+                update_messages("in_inbox = 1, is_trash = 0, is_spam = 0")?;
+            }
+            "trash" => {
+                conn.execute(
+                    "UPDATE threads SET is_trash = 1, in_inbox = 0, is_archived = 0, snooze_until = NULL WHERE id = ?1",
+                    params![tid],
+                )
+                .map_err(|e| e.to_string())?;
+                update_messages("is_trash = 1, in_inbox = 0, is_spam = 0")?;
+            }
+            "spam" => {
+                conn.execute(
+                    "UPDATE threads SET is_spam = 1, in_inbox = 0, is_archived = 0, snooze_until = NULL WHERE id = ?1",
+                    params![tid],
+                )
+                .map_err(|e| e.to_string())?;
+                update_messages("is_spam = 1, in_inbox = 0")?;
+            }
+            "notSpam" => {
+                conn.execute(
+                    "UPDATE threads SET is_spam = 0, in_inbox = 1 WHERE id = ?1",
+                    params![tid],
+                )
+                .map_err(|e| e.to_string())?;
+                update_messages("is_spam = 0, in_inbox = 1")?;
+            }
+            "read" => {
+                conn.execute(
+                    "UPDATE threads SET is_unread = 0 WHERE id = ?1",
+                    params![tid],
+                )
+                .map_err(|e| e.to_string())?;
+                update_messages("is_unread = 0")?;
+            }
+            "unread" => {
+                conn.execute(
+                    "UPDATE threads SET is_unread = 1 WHERE id = ?1",
+                    params![tid],
+                )
+                .map_err(|e| e.to_string())?;
+                update_messages("is_unread = 1")?;
+            }
+            "star" => {
+                conn.execute(
+                    "UPDATE threads SET is_starred = 1 WHERE id = ?1",
+                    params![tid],
+                )
+                .map_err(|e| e.to_string())?;
+                update_messages("is_starred = 1")?;
+            }
+            "unstar" => {
+                conn.execute(
+                    "UPDATE threads SET is_starred = 0 WHERE id = ?1",
+                    params![tid],
+                )
+                .map_err(|e| e.to_string())?;
+                update_messages("is_starred = 0")?;
+            }
+            "snooze" => {
+                let until = req.snooze_until.unwrap_or(now + 3_600_000);
+                conn.execute(
+                    "UPDATE threads SET snooze_until = ?1, in_inbox = 0 WHERE id = ?2",
+                    params![until, tid],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            "unsnooze" => {
+                conn.execute(
+                    "UPDATE threads SET snooze_until = NULL, in_inbox = 1 WHERE id = ?1",
+                    params![tid],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            "move" => {
+                if let Some(ref target_fid) = req.target_folder_id {
+                    conn.execute(
+                        "UPDATE threads SET folder_id = ?1, in_inbox = 0 WHERE id = ?2",
+                        params![target_fid, tid],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if local_only {
+                        conn.execute(
+                            "UPDATE messages SET folder_id = ?1 WHERE thread_id = ?2 AND (?3 IS NULL OR is_spam=?3) AND remote_uid IS NULL",
+                            params![target_fid, tid, spam],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if spam.is_some() && !matches!(req.action.as_str(), "snooze" | "unsnooze" | "move") {
+            recompute_thread_aggregates(conn, tid, &[])?;
+        }
+    }
+
+    Ok(created_ops)
+}
+
+/// Conditions on `threads t` that select one folder view with its filters. The list and
+/// folder-wide actions share them, so "everything in this folder" means exactly the mail shown.
+fn thread_scope_filter(
+    account_id: Option<&str>,
+    folder_role: &str,
+    folder_id: Option<&str>,
+    only_unread: bool,
+    has_attachment: bool,
+) -> (Vec<String>, Vec<rusqlite::types::Value>) {
+    let mut conditions = Vec::new();
+    let mut bind_values: Vec<rusqlite::types::Value> = Vec::new();
+
+    if let Some(acc) = account_id {
+        // In the spam folder the conversations come from the short list of spam messages.
+        // The leading `+` only keeps SQLite from starting at the account's index instead,
+        // which would visit every conversation of the account; the comparison is the same.
+        conditions.push(if folder_role == "spam" { "+t.account_id = ?" } else { "t.account_id = ?" }.to_string());
+        bind_values.push(acc.to_string().into());
+    }
+
+    match folder_role {
+        "inbox" => {
+            conditions.push("t.in_inbox = 1 AND t.is_trash = 0 AND t.is_spam = 0 AND t.snooze_until IS NULL".to_string());
+        }
+        "starred" => {
+            conditions.push("t.is_starred = 1 AND t.is_trash = 0 AND t.is_spam = 0".to_string());
+        }
+        "snoozed" => {
+            conditions.push("t.snooze_until IS NOT NULL AND t.is_trash = 0".to_string());
+        }
+        "sent" => {
+            conditions.push("t.is_sent = 1 AND t.is_trash = 0".to_string());
+        }
+        "drafts" => {
+            conditions.push("t.is_draft = 1 AND t.is_trash = 0".to_string());
+        }
+        "archive" => {
+            conditions.push("t.is_archived = 1 AND t.is_trash = 0 AND t.is_spam = 0".to_string());
+        }
+        "spam" => {
+            // The spam threads are read once from the small index kept for them
+            // (idx_messages_spam). The earlier per-thread EXISTS made every conversation of
+            // the mailbox look for a spam message of its own.
+            conditions.push("t.id IN (SELECT m.thread_id FROM messages m WHERE m.is_spam=1 AND m.is_trash=0)".to_string());
+        }
+        "trash" => {
+            conditions.push("t.is_trash = 1".to_string());
+        }
+        "flow" => {
+            conditions.push("t.in_inbox = 1 AND t.is_trash = 0 AND t.is_spam = 0 AND t.snooze_until IS NULL".to_string());
+        }
+        _ => {
+            if let Some(fid) = folder_id {
+                // Collect the label's thread ids once. The previous correlated EXISTS walked
+                // every message carrying the label again for each thread in the account.
+                conditions.push("(t.folder_id = ? OR t.id IN (SELECT m.thread_id FROM folders f
+                  JOIN message_labels l ON l.label=f.remote_name
+                  JOIN messages m ON m.id=l.message_id AND m.account_id=f.account_id
+                  WHERE f.id=?)) AND t.is_trash=0".to_string());
+                bind_values.push(fid.to_string().into());
+                bind_values.push(fid.to_string().into());
+            }
+        }
+    }
+
+    if only_unread {
+        conditions.push(if folder_role == "spam" {
+            "EXISTS(SELECT 1 FROM messages m WHERE m.thread_id=t.id AND m.is_spam=1 AND m.is_trash=0 AND m.is_unread=1)"
+        } else {
+            "t.is_unread = 1"
+        }.to_string());
+    }
+    if has_attachment {
+        conditions.push("t.has_attachments = 1".to_string());
+    }
+
+    (conditions, bind_values)
+}
+
 fn enqueue_mutation(
     conn: &Connection,
     account_id: &str,
@@ -2948,7 +3671,9 @@ fn enqueue_mutation(
     spam: Option<bool>,
 ) -> Result<PendingOp, String> {
     let mut stmt = conn.prepare(
-        "SELECT COALESCE(f.remote_name, 'INBOX'), m.remote_uid, m.provider_msg_id, m.uid_validity
+        "SELECT COALESCE(f.remote_name, 'INBOX'),
+           CASE WHEN f.is_present IS NOT 0 THEN m.remote_uid END, m.provider_msg_id,
+           CASE WHEN f.is_present IS NOT 0 THEN m.uid_validity END
          FROM messages m LEFT JOIN folders f ON f.id=m.folder_id
          WHERE m.thread_id=?1 AND (?2 IS NULL OR m.id=?2) AND (?3 IS NULL OR m.is_spam=?3)",
     ).map_err(|e| e.to_string())?;
@@ -2995,12 +3720,9 @@ fn enqueue_mutation(
     Ok(op)
 }
 
-fn folder_counts(
-    conn: &Connection,
-    account: Option<&str>,
-) -> rusqlite::Result<HashMap<(String, String), (i64, i64)>> {
-    let mut result = HashMap::new();
-    let mut stmt=conn.prepare("SELECT account_id,
+// Both statements read only columns of idx_threads_counts, so SQLite answers them from that
+// index without visiting the conversations themselves.
+pub(crate) const COUNTS_BY_ROLE: &str = "SELECT account_id,
           count(*) FILTER (WHERE in_inbox = 1 AND is_trash = 0 AND is_spam = 0 AND snooze_until IS NULL AND is_unread=1), count(*) FILTER (WHERE in_inbox = 1 AND is_trash = 0 AND is_spam = 0 AND snooze_until IS NULL),
           count(*) FILTER (WHERE is_starred = 1 AND is_trash = 0 AND is_spam = 0 AND is_unread=1), count(*) FILTER (WHERE is_starred = 1 AND is_trash = 0 AND is_spam = 0),
           count(*) FILTER (WHERE snooze_until IS NOT NULL AND is_trash = 0 AND is_unread=1), count(*) FILTER (WHERE snooze_until IS NOT NULL AND is_trash = 0),
@@ -3009,7 +3731,16 @@ fn folder_counts(
           count(*) FILTER (WHERE is_archived = 1 AND is_trash = 0 AND is_spam = 0 AND is_unread=1), count(*) FILTER (WHERE is_archived = 1 AND is_trash = 0 AND is_spam = 0),
           count(*) FILTER (WHERE is_spam = 1 AND is_trash = 0 AND is_unread=1), count(*) FILTER (WHERE is_spam = 1 AND is_trash = 0),
           count(*) FILTER (WHERE is_trash = 1 AND is_unread=1), count(*) FILTER (WHERE is_trash = 1)
-        FROM threads WHERE (?1 IS NULL OR account_id=?1) GROUP BY account_id")?;
+        FROM threads WHERE (?1 IS NULL OR account_id=?1) GROUP BY account_id";
+pub(crate) const COUNTS_BY_FOLDER: &str = "SELECT account_id,folder_id,SUM(is_unread),COUNT(*) FROM threads
+      WHERE is_trash=0 AND (?1 IS NULL OR account_id=?1) GROUP BY account_id,folder_id";
+
+fn folder_counts(
+    conn: &Connection,
+    account: Option<&str>,
+) -> rusqlite::Result<HashMap<(String, String), (i64, i64)>> {
+    let mut result = HashMap::new();
+    let mut stmt = conn.prepare(COUNTS_BY_ROLE)?;
     let mut rows = stmt.query([account])?;
     while let Some(row) = rows.next()? {
         let account: String = row.get(0)?;
@@ -3036,10 +3767,7 @@ fn folder_counts(
     while let Some(row) = rows.next()? {
         result.insert((row.get(0)?, "spam".into()), (row.get(1)?, row.get(2)?));
     }
-    let mut stmt = conn.prepare(
-        "SELECT account_id,folder_id,SUM(is_unread),COUNT(*) FROM threads
-      WHERE is_trash=0 AND (?1 IS NULL OR account_id=?1) GROUP BY account_id,folder_id",
-    )?;
+    let mut stmt = conn.prepare(COUNTS_BY_FOLDER)?;
     let mut rows = stmt.query([account])?;
     while let Some(r) = rows.next()? {
         result.insert((r.get(0)?, r.get(1)?), (r.get(2)?, r.get(3)?));
@@ -3180,10 +3908,10 @@ fn recompute_thread_aggregates(
             r#"
             SELECT subject, snippet, from_name, from_email, date,
                    is_unread, is_starred, is_draft, is_sent, is_trash, is_spam,
-                   in_inbox, tracker_count, otp_code, folder_id
+                   in_inbox, tracker_count, otp_code, folder_id, id, provider_msg_id
             FROM messages
             WHERE thread_id = ?1
-            ORDER BY date ASC
+            ORDER BY date ASC, rowid ASC
             "#,
         )
         .map_err(|e| e.to_string())?;
@@ -3204,6 +3932,8 @@ fn recompute_thread_aggregates(
         tracker_count: i64,
         otp_code: Option<String>,
         folder_id: String,
+        id: String,
+        provider_msg_id: Option<String>,
     }
 
     let rows = stmt
@@ -3224,6 +3954,8 @@ fn recompute_thread_aggregates(
                 tracker_count: r.get(12)?,
                 otp_code: r.get(13)?,
                 folder_id: r.get(14)?,
+                id: r.get(15)?,
+                provider_msg_id: r.get(16)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -3250,18 +3982,23 @@ fn recompute_thread_aggregates(
     let mut any_unread = false;
     let mut any_starred = false;
     let mut any_draft = false;
-    let mut any_sent = false;
+    let last_sent = msgs.iter().rev().find(|m| m.is_sent && !m.is_spam && !m.is_trash && !m.is_draft);
     let mut any_inbox = false;
     let mut total_trackers = 0_i64;
     let mut latest_otp: Option<String> = None;
+    let mut message_count = 0_i64;
+    let mut gmail_ids = HashSet::new();
 
     for m in &msgs {
         any_unread |= m.is_unread;
         any_starred |= m.is_starred;
         any_draft |= m.is_draft;
-        any_sent |= m.is_sent;
         any_inbox |= m.in_inbox;
-        total_trackers += m.tracker_count;
+        let gmail_key = m.provider_msg_id.as_deref().filter(|id| id.starts_with(GMAIL_IMAP_PREFIX));
+        if gmail_key.is_none_or(|id| gmail_ids.insert((id, m.is_spam, m.is_trash))) {
+            message_count += 1;
+            total_trackers += m.tracker_count;
+        }
         if m.otp_code.is_some() {
             latest_otp = m.otp_code.clone();
         }
@@ -3340,7 +4077,9 @@ fn recompute_thread_aggregates(
             otp_code = ?15,
             labels_json = ?16,
             folder_id = ?17,
-            is_archived = CASE WHEN ?8 THEN 0 WHEN EXISTS(SELECT 1 FROM folders f WHERE f.id=?17 AND f.role='archive') THEN 1 ELSE is_archived END
+            is_archived = CASE WHEN ?8 THEN 0 WHEN EXISTS(SELECT 1 FROM folders f WHERE f.id=?17 AND f.role='archive') THEN 1 ELSE is_archived END,
+            last_sent_message_id = ?19,
+            last_sent_date = ?20
         WHERE id = ?18
         "#,
         params![
@@ -3348,13 +4087,13 @@ fn recompute_thread_aggregates(
             last.snippet,
             participants_json,
             last.date,
-            msgs.len() as i64,
+            message_count,
             any_unread as i64,
             any_starred as i64,
             any_inbox as i64,
             all_trash as i64,
             all_spam as i64,
-            any_sent as i64,
+            last_sent.is_some() as i64,
             any_draft as i64,
             has_attachments as i64,
             total_trackers,
@@ -3362,6 +4101,8 @@ fn recompute_thread_aggregates(
             labels_json,
             last.folder_id,
             thread_id,
+            last_sent.map(|m| m.id.as_str()),
+            last_sent.map(|m| m.date),
         ],
     )
     .map_err(|e| e.to_string())?;
@@ -3431,6 +4172,80 @@ mod tests {
             })
             .expect("search en");
         assert!(!res_en.is_empty(), "expected English query 'Stripe' to match");
+    }
+
+    /// Opening a message uses a connection of its own. While a sync holds the write
+    /// connection and a slow list or count holds the list connection, the thread, its body,
+    /// the settings and an attachment's location must still come back at once, and they
+    /// must show what was just saved.
+    #[test]
+    fn opening_a_message_waits_neither_for_sync_nor_for_the_lists() {
+        let dir = crate::perf_tests::scratch();
+        let db = Database::open(dir.join("quick.sqlite")).unwrap();
+        let account = crate::perf_tests::add_account(&db, "quick");
+        let folder = format!("{account}:inbox");
+        let mut mail = crate::perf_tests::mail(&account, &folder, 1, "<p>first body</p>".into());
+        mail.attachments.push(AttachmentInfo {
+            id: "quick-attachment".into(),
+            message_id: mail.id.clone(),
+            filename: "notes.txt".into(),
+            mime_type: "text/plain".into(),
+            size: 5,
+            is_inline: false,
+            content_id: None,
+            local_path: Some("/synthetic/notes.txt".into()),
+            preview_data_url: None,
+        });
+        let message_id = mail.id.clone();
+        let thread = db.upsert_message(mail).unwrap();
+        let mut settings = db.get_settings().unwrap();
+        settings.block_remote_images = !settings.block_remote_images;
+        db.save_settings(&settings).unwrap();
+
+        let busy_sync = db.conn.lock().unwrap();
+        let busy_lists = db.read.lock().unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        let reader = {
+            let (db, thread, message_id) = (db.clone(), thread.clone(), message_id.clone());
+            std::thread::spawn(move || {
+                let view = db.get_thread_view(&thread, false).unwrap().unwrap();
+                let version = view.messages[0].body_version.unwrap();
+                let body = db.get_message_body(&message_id, version).unwrap().unwrap();
+                let saved = db.get_settings().unwrap();
+                let sender = db.message_sender(&message_id).unwrap();
+                let attachment = db.get_attachment_for_open("quick-attachment").unwrap().unwrap();
+                let verdict = db.get_security_analysis(&message_id).unwrap();
+                let images = db.list_allowed_image_senders().unwrap();
+                done.send((view, body, saved, sender, attachment, verdict, images)).unwrap();
+            })
+        };
+        let (view, body, saved, sender, attachment, verdict, images) = finished
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("opening a message waited for a busy connection");
+        reader.join().unwrap();
+        drop((busy_sync, busy_lists));
+
+        assert_eq!(view.messages.len(), 1);
+        assert_eq!(view.messages[0].attachments.len(), 1);
+        assert_eq!(body.html_body, "<p>first body</p>");
+        assert_eq!(saved.block_remote_images, settings.block_remote_images);
+        assert_eq!(sender.email, "news1@example.invalid");
+        assert_eq!(attachment.0.local_path.as_deref(), Some("/synthetic/notes.txt"));
+        assert!(verdict.is_some());
+        assert!(images.is_empty());
+
+        // A change made by sync is visible to the very next open.
+        let mut changed = crate::perf_tests::mail(&account, &folder, 1, "<p>second body</p>".into());
+        changed.attachments.clear();
+        db.upsert_message(changed).unwrap();
+        let view = db.get_thread_view(&thread, false).unwrap().unwrap();
+        let version = view.messages[0].body_version.unwrap();
+        assert_eq!(db.get_message_body(&message_id, version).unwrap().unwrap().html_body, "<p>second body</p>");
+        assert!(view.messages[0].attachments.is_empty());
+        db.allow_image_sender("news1@example.invalid").unwrap();
+        assert_eq!(db.list_allowed_image_senders().unwrap(), ["news1@example.invalid"]);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

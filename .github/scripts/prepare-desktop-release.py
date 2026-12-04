@@ -1,0 +1,108 @@
+"""Verify the signed platform attachments and assemble one GitHub Release."""
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+from release_notes import read_notes
+
+
+def one_asset(directory: Path, filename: str) -> Path:
+    matches = [path for path in directory.rglob(filename) if path.is_file()]
+    if len(matches) != 1:
+        raise ValueError(f"{directory.name}: expected one {filename}, found {len(matches)}")
+    return matches[0]
+
+
+def check_signature(asset: Path, version: str, pubkey: Path, scratch: Path) -> tuple[Path, str]:
+    signature_path = asset.with_name(asset.name + ".sig")
+    signature = signature_path.read_text(encoding="ascii").strip()
+    decoded = base64.b64decode(signature, validate=True)
+    lines = decoded.decode("utf-8").splitlines()
+    if len(lines) != 4 or not lines[2].startswith("trusted comment: "):
+        raise ValueError(f"{asset.name}: invalid Tauri signature")
+    fields = lines[2].removeprefix("trusted comment: ").split("\t")
+    versions = [field for field in fields if field.startswith("version:")]
+    filenames = [field for field in fields if field.startswith("file:")]
+    if versions != [f"version:{version}"] or filenames != [f"file:{asset.name}"]:
+        raise ValueError(f"{asset.name}: signature is for another version or file")
+
+    minisig = scratch / (asset.name + ".minisig")
+    minisig.write_bytes(decoded)
+    subprocess.run(
+        ["minisign", "-V", "-q", "-m", str(asset), "-p", str(pubkey), "-x", str(minisig)],
+        check=True,
+    )
+    return signature_path, signature
+
+
+def assemble(tag: str, repository: str, artifacts: Path, notes_path: Path, output: Path, key: str):
+    version = tag.removeprefix("v")
+    _, notes = read_notes(notes_path)
+    mac = artifacts / "release-macos-arm64"
+    windows = artifacts / "release-windows-x64"
+    linux = artifacts / "release-linux-x64"
+    dmg = one_asset(mac, f"Waft_{version}_aarch64.dmg")
+    mac_update = one_asset(mac, "Waft.app.tar.gz")
+    setup = one_asset(windows, f"Waft_{version}_x64-setup.exe")
+    deb = one_asset(linux, f"Waft_{version}_amd64.deb")
+    appimage = one_asset(linux, f"Waft_{version}_amd64.AppImage")
+
+    download = f"https://github.com/{repository}/releases/download/{tag}"
+    platform_assets = {"darwin-aarch64": mac_update, "windows-x86_64": setup}
+    manifest = {"version": version, "notes": notes, "platforms": {}}
+    attachments = [dmg, mac_update, setup, deb, appimage]
+
+    with tempfile.TemporaryDirectory(prefix="waft-verification-", dir=artifacts.parent) as folder:
+        scratch = Path(folder)
+        public_key = scratch / "updater.pub"
+        public_key.write_bytes(base64.b64decode(key.strip(), validate=True))
+        for target, asset in platform_assets.items():
+            signature_file, signature = check_signature(asset, version, public_key, scratch)
+            attachments.append(signature_file)
+            manifest["platforms"][target] = {
+                "url": f"{download}/{asset.name}",
+                "signature": signature,
+            }
+
+    output.mkdir()
+    sums = []
+    for path in attachments:
+        shutil.copy2(path, output / path.name)
+        digest = hashlib.sha256()
+        with (output / path.name).open("rb") as file:
+            for block in iter(lambda: file.read(1024 * 1024), b""):
+                digest.update(block)
+        sums.append(f"{digest.hexdigest()}  {path.name}\n")
+    (output / "SHA256SUMS.txt").write_text("".join(sums), encoding="ascii")
+    (output / "latest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--tag", required=True)
+    cli.add_argument("--repository", required=True)
+    cli.add_argument("--artifacts", type=Path, required=True)
+    cli.add_argument("--notes", type=Path, required=True)
+    cli.add_argument("--output", type=Path, required=True)
+    args = cli.parse_args()
+    if not re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", args.tag):
+        cli.error("expected a stable vMAJOR.MINOR.PATCH tag")
+    key = os.getenv("WAFT_UPDATER_PUBLIC_KEY", "").strip()
+    if not key:
+        cli.error("set WAFT_UPDATER_PUBLIC_KEY to the release updater public key")
+    try:
+        assemble(args.tag, args.repository, args.artifacts, args.notes, args.output, key)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        cli.exit(1, f"Release verification failed: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

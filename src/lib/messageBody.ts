@@ -1,11 +1,23 @@
+import { uiText } from "@/i18n";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "@/lib/tauri";
-import type { MessageBody, MessageDetail, SecurityAnalysis } from "@/types/mail";
+import type { AttachmentInfo, MessageBody, MessageDetail, SecurityAnalysis } from "@/types/mail";
 
 const maxBytes = 8 * 1024 * 1024;
 const cache = new Map<string, { body: MessageBody; bytes: number }>();
 const pending = new Map<string, Promise<MessageBody>>();
+const pendingImages = new Map<string, Promise<AttachmentInfo[]>>();
+const queuedImages = new Set<() => void>();
+const maxImageRequests = 2;
 let cachedBytes = 0;
+
+function startQueuedImages() {
+  for (const start of queuedImages) {
+    if (pendingImages.size >= maxImageRequests) break;
+    queuedImages.delete(start);
+    start();
+  }
+}
 
 function getBody(id: string, version: number): Promise<MessageBody> {
   const key = JSON.stringify([id, version]);
@@ -18,7 +30,7 @@ function getBody(id: string, version: number): Promise<MessageBody> {
   const inFlight = pending.get(key);
   if (inFlight) return inFlight;
   const request = api.getMessageBody(id, version).then((body) => {
-    if (!body) throw new Error("邮件内容已更新，请刷新后重试");
+    if (!body) throw new Error(uiText("邮件内容已更新，请刷新后重试"));
     const bytes = 2 * (body.htmlBody.length + body.textBody.length +
       Object.values(body.inlinePreviews).reduce((sum, value) => sum + value.length, 0));
     if (bytes <= maxBytes) {
@@ -55,25 +67,64 @@ export async function readMessageBody(message: MessageDetail): Promise<MessageDe
 export function useMessageBody(message: MessageDetail | null | undefined, open: boolean) {
   const id = message?.id;
   const version = message?.bodyVersion;
+  const inlineCandidates = open && id?.includes(":graph:") ? JSON.stringify(message?.attachments
+    .filter((attachment) => attachment.isInline && /^image\//i.test(attachment.mimeType))
+    .slice(0, 8).map((attachment) => [attachment.id, attachment.contentId ?? ""]) ?? []) : "";
   const [loaded, setLoaded] = useState<{
-    id: string; version: number; body?: MessageBody; error?: string;
+    id: string; version: number; body?: MessageBody; images?: AttachmentInfo[]; error?: string;
   }>();
   useEffect(() => {
-    if (!open || !id || version === undefined) return;
+    if (!open || !id || version === undefined) {
+      setLoaded(undefined);
+      return;
+    }
     let cancelled = false;
+    let startImages: (() => void) | undefined;
     void getBody(id, version).then(
-      (body) => { if (!cancelled) setLoaded({ id, version, body }); },
+      (body) => {
+        if (cancelled) return;
+        setLoaded({ id, version, body });
+        if (!inlineCandidates || !/\bcid:/i.test(body.htmlBody)) return;
+        const attachmentIds = (JSON.parse(inlineCandidates) as [string, string][])
+          .filter(([attachment, cid]) => !cid || !body.inlinePreviews[attachment])
+          .map(([attachment]) => attachment);
+        if (!attachmentIds.length) return;
+        const key = JSON.stringify([id, version, attachmentIds]);
+        startImages = () => {
+          let request = pendingImages.get(key);
+          if (!request) {
+            request = api.loadInlineImages(id, version, attachmentIds).finally(() => {
+              pendingImages.delete(key);
+              startQueuedImages();
+            });
+            pendingImages.set(key, request);
+          }
+          void request.then(
+            (images) => { if (!cancelled) setLoaded({ id, version, body, images }); },
+            () => { if (!cancelled) setLoaded({ id, version, body, images: [] }); },
+          );
+        };
+        if (pendingImages.has(key)) {
+          startImages();
+        } else {
+          queuedImages.add(startImages);
+          startQueuedImages();
+        }
+      },
       (error) => { if (!cancelled) setLoaded({ id, version, error: String(error) }); },
     );
-    return () => { cancelled = true; };
-  }, [id, version, open]);
-  const current = loaded?.id === id && loaded?.version === version ? loaded : undefined;
+    return () => {
+      cancelled = true;
+      if (startImages) queuedImages.delete(startImages);
+    };
+  }, [id, version, open, inlineCandidates]);
+  const current = open && loaded?.id === id && loaded?.version === version ? loaded : undefined;
   const hydrated = useMemo(() => {
     if (!message || !open) return null;
     if (version === undefined) return message;
     return current?.body ? mergeBody(message, current.body) : null;
   }, [message, current?.body, open, version]);
-  return { message: hydrated, error: current?.error };
+  return { message: hydrated, error: current?.error, inlineImages: current?.images };
 }
 
 export function useDefaultRemoteImages(message: MessageDetail | null, blockRemoteImages: boolean) {

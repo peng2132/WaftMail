@@ -1,3 +1,4 @@
+import { uiText } from "@/i18n";
 import DOMPurify from "dompurify";
 import type { MessageDetail } from "@/types/mail";
 
@@ -35,9 +36,9 @@ export function replyFields(
   );
   let replyNotice = "";
   if (mode !== "forward" && redirected) {
-    replyNotice = `原发件人是 ${msg.from.email}。这封邮件指定回复到 ${msg.replyTo!.map((p) => p.email).join("、")}。`;
+    replyNotice = uiText("原发件人是 {0}。这封邮件指定回复到 {1}。", msg.from.email, msg.replyTo!.map((p) => p.email).join("、"));
   } else if (mode !== "forward" && msg.replyTo == null) {
-    replyNotice = "这封旧邮件的回复地址尚未同步，请核对实际收件人。";
+    replyNotice = uiText("这封旧邮件的回复地址尚未同步，请核对实际收件人。");
   }
   const cc = all ? distinct(msg.cc.map((p) => p.email)) : [];
   const prefix = mode === "forward" ? "Fwd:" : "Re:";

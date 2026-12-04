@@ -1,15 +1,22 @@
 import { escapeText, latestReplyMessage, replyFields, type ReplyMode } from "@/lib/reply";
 import { readMessageBody } from "@/lib/messageBody";
 import { confirmMailAction } from "@/lib/mailConfirmation";
+import { destinationName, rememberMoveTarget, type MoveDestination } from "@/lib/moveTargets";
+import { jsonEqual } from "@/lib/jsonEqual";
+import { perfMark } from "@/lib/perf";
+import { effectiveTriageFilter } from "@/lib/triage";
 import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
 import { toast } from "sonner";
 import { api } from "@/lib/tauri";
+import { composeWindowTitle, type ComposeFinished } from "@/lib/composeWindow";
+import { uiDiagnostic, applyUiLanguage, getUiLanguage, uiText } from "@/i18n";
 import type {
   Account,
   AiConfig,
+  DecisionConfig,
   AppSettings,
-  ComposeRequest,
+  ComposeDraft,
   FocusArea,
   Folder,
   MessageDetail,
@@ -28,36 +35,22 @@ export type SettingsTab =
   | "accounts"
   | "reading"
   | "compose"
+  | "contacts"
   | "ai"
   | "translation"
   | "shortcuts"
   | "about"
   | "privacy";
 
-export interface ComposeDraftState {
-  open: boolean;
-  fullscreen: boolean;
-  session: string;
-  attachments: ComposeRequest["attachments"];
-  mode: "new" | "reply" | "replyAll" | "forward";
-  replyNotice?: string;
-  accountId: string;
-  to: string[];
-  cc: string[];
-  bcc: string[];
-  subject: string;
-  htmlBody: string;
-  inReplyTo?: string | null;
-  references?: string | null;
-  threadId?: string | null;
-  draftId?: string | null;
-}
-
 type SettingsChange = Partial<AppSettings> | ((saved: AppSettings) => Partial<AppSettings>);
 
 interface WaftmailState {
   presets: ProviderPreset[];
   accounts: Account[];
+  /** The account list has been read from disk at least once. */
+  accountsReady: boolean;
+  /** The account whose browser sign-in is under way, if any. */
+  reauthorizingId: string | null;
   folders: Folder[];
   threads: ThreadSummary[];
   listStatus: "loading" | "ready" | "error";
@@ -67,6 +60,10 @@ interface WaftmailState {
   selectedThreadId: string | null;
   activeDetail: ThreadDetail | null;
   selectedIds: string[];
+  /** Moving end of a Shift range; the list scrolls to keep it in view. */
+  selectionCursor: string | null;
+  /** Conversations the folder picker (V) is open for. */
+  movePicker: { threadIds: string[] } | null;
 
   // Navigation & layout
   viewMode: "inbox" | "flow";
@@ -90,12 +87,15 @@ interface WaftmailState {
   settingsOpen: boolean;
   settingsTab: SettingsTab;
   addAccountOpen: boolean;
-  compose: ComposeDraftState;
 
   // Settings & sync
   settings: AppSettings;
   resolvedTheme: "light" | "dark";
   aiConfig: AiConfig | null;
+  /** The optional decision model's settings; null until loaded. */
+  decisionConfig: DecisionConfig | null;
+  /** "reply" or a category id: narrows the inbox to what the decision model concluded. */
+  triageFilter: string | null;
   translationConfig: TranslationConfig | null;
   syncStatus: Record<string, SyncStatusPayload>;
   openReply: (source: MessageDetail | string, mode: ReplyMode) => Promise<void>;
@@ -110,12 +110,20 @@ interface WaftmailState {
   setViewMode: (mode: "inbox" | "flow") => void;
   toggleFilterUnread: () => Promise<void>;
   toggleFilterAttachment: () => Promise<void>;
+  setTriageFilter: (filter: string | null) => Promise<void>;
+  setDecisionConfig: (cfg: DecisionConfig) => void;
   toggleSidebar: () => void;
   setListWidth: (w: number) => void;
   setViewportWidth: (w: number) => void;
   toggleSelection: (threadId: string) => void;
+  /** Shift-click: select from the anchor to this thread. */
+  selectRange: (threadId: string) => void;
+  /** Shift+↑/↓: grow or shrink the range by one thread. */
+  extendSelection: (step: 1 | -1) => void;
   clearSelection: () => void;
   selectAllVisible: () => void;
+  openMovePicker: (threadIds: string[]) => void;
+  closeMovePicker: () => void;
 
   // Mutations
   mutateThreads: (
@@ -123,7 +131,13 @@ interface WaftmailState {
     action: ThreadAction,
     opts?: { targetFolderId?: string; snoozeUntil?: number; silent?: boolean }
   ) => Promise<boolean>;
+  /** Move with one undo that returns every conversation to where it was. */
+  moveThreads: (threadIds: string[], destination: MoveDestination) => Promise<boolean>;
+  /** Mark everything unread in the current folder view read, loaded or not. */
+  markFolderRead: () => Promise<void>;
   syncNow: (accountId?: string | null) => Promise<void>;
+  /** Signs an OAuth account in again in the browser; resolves whether it worked. */
+  reauthorizeAccount: (account: Account) => Promise<boolean>;
 
   // Focus & modals
   pushFocus: (area: FocusArea) => void;
@@ -133,10 +147,12 @@ interface WaftmailState {
   setAiConfig: (cfg: AiConfig) => void;
   setTranslationConfig: (cfg: TranslationConfig) => void;
   setAddAccountOpen: (open: boolean) => void;
-  openCompose: (partial?: Partial<ComposeDraftState>) => void;
-  closeCompose: () => void;
-  toggleComposeFullscreen: () => void;
-  sendCompose: (req: ComposeRequest) => Promise<void>;
+  /** Opens a window to write a message, or brings forward the one already editing this draft. */
+  openCompose: (partial?: Partial<ComposeDraft>) => void;
+  /** Main window: the follow-up after a compose window queued or saved its message. */
+  finishCompose: (result: ComposeFinished) => Promise<void>;
+  /** Compose window: loads just what writing a message needs. */
+  loadComposeContext: () => Promise<void>;
 
   // Settings
   updateSettings: (change: SettingsChange) => Promise<void>;
@@ -168,6 +184,7 @@ function cacheTheme(theme: AppSettings["theme"]) {
 }
 
 const DEFAULT_SETTINGS: AppSettings = {
+  language: getUiLanguage(),
   theme: typeof window !== "undefined" ? readCachedTheme() : "system",
   listDensity: "card",
   shortcutPreset: "modern",
@@ -175,11 +192,15 @@ const DEFAULT_SETTINGS: AppSettings = {
   blockRemoteImages: true,
   blockTrackers: true,
   darkenMessages: true,
-  sendDelaySeconds: 5,
+  sendDelaySeconds: 0,
   markReadOnOpen: true,
   archiveAfterReply: false,
   confirmBeforeTrash: false,
   textZoom: 1.0,
+  syncWindowDays: null,
+  newMailNotifications: true,
+  // As on the Rust side: off on Linux, where not every desktop shows tray icons.
+  closeToTray: typeof navigator === "undefined" || !/^Linux/i.test(navigator.platform),
 };
 
 function resolveThemeMode(theme: AppSettings["theme"]): "light" | "dark" {
@@ -203,15 +224,31 @@ function applyThemeClass(theme: AppSettings["theme"]): "light" | "dark" {
 
 let settingsLoad: Promise<void> | undefined;
 let settingsWrites = Promise.resolve();
+const syncRequests = new Set<string | null>();
 
 function showSettings(settings: AppSettings) {
   const resolvedTheme = applyThemeClass(settings.theme);
   cacheTheme(settings.theme);
-  useWaftmailStore.setState({ settings, resolvedTheme });
+  const language = applyUiLanguage(settings.language);
+  useWaftmailStore.setState({ settings: { ...settings, language }, resolvedTheme });
+}
+
+async function adoptSettings(settings: AppSettings) {
+  if (settings.language) {
+    showSettings(settings);
+    return;
+  }
+  // First run: keep the language the window opened in (the system one) and save it, so a
+  // later change of system language does not switch the app under the user.
+  const adopted = { ...settings, language: getUiLanguage() };
+  showSettings(adopted);
+  await api.saveSettings(adopted).catch(() => {
+    // Not saved: the next launch adopts the system language again.
+  });
 }
 
 function loadSettings() {
-  settingsLoad ??= api.getSettings().then(showSettings).catch((error) => {
+  settingsLoad ??= api.getSettings().then(adoptSettings).catch((error) => {
     settingsLoad = undefined;
     throw error;
   });
@@ -258,7 +295,11 @@ const UNDO_ACTION: Partial<Record<ThreadAction, ThreadAction>> = {
   snooze: "unsnooze",
 };
 
-export const NARROW_BREAKPOINT = 860;
+export const SIDEBAR_WIDTH = 220;
+export const MIN_LIST_WIDTH = 304;
+export const MIN_DETAIL_WIDTH = 440;
+// Switching earlier keeps the reader clear while the sidebar expands.
+export const NARROW_BREAKPOINT = SIDEBAR_WIDTH + MIN_LIST_WIDTH + MIN_DETAIL_WIDTH;
 export const DEFAULT_LIST_WIDTH = 368;
 
 const THREAD_PAGE_SIZE = 150;
@@ -305,8 +346,9 @@ const savedLayout = typeof window !== "undefined" ? readLayout() : {};
 // ---- Structural sharing ----
 // Every refresh returns freshly deserialized objects. Reusing the previous object when
 // nothing changed keeps memoized rows and the sanitized mail body from re-rendering.
+// `jsonEqual` gives the answer of comparing the two JSON texts without writing them out.
 function sameJson(a: unknown, b: unknown): boolean {
-  return a === b || JSON.stringify(a) === JSON.stringify(b);
+  return a === b || jsonEqual(a, b);
 }
 
 function shareList<T extends { id: string }>(prev: T[], next: T[]): T[] {
@@ -375,9 +417,9 @@ function prefetchNeighbours(threads: ThreadSummary[], threadId: string, spam: bo
   }, 160);
 }
 
-// A thread opened from search may live outside the current folder; keep it open across
-// refreshes instead of jumping back to the first row of the list.
-let detachedSelection: string | null = null;
+// Keep search results open across refreshes. An unread letter that just became read
+// stays open only in the list scope where the user selected it.
+let detachedSelection: { id: string; scope?: number } | null = null;
 
 function threadListQuery(state: WaftmailState) {
   return {
@@ -386,6 +428,7 @@ function threadListQuery(state: WaftmailState) {
     folderId: state.activeFolderId,
     onlyUnread: state.onlyUnread,
     hasAttachment: state.hasAttachment,
+    triage: effectiveTriageFilter(state.decisionConfig, state.activeFolderRole, state.triageFilter),
   };
 }
 
@@ -408,8 +451,48 @@ function changedThread(changes: SyncDataChange[], id: string, accountId?: string
 async function refreshAccounts() {
   const version = ++accountsVersion;
   const accounts = await api.listAccounts();
-  if (version === accountsVersion) {
-    useWaftmailStore.setState((s) => ({ accounts: shareList(s.accounts, accounts) }));
+  if (version !== accountsVersion) return;
+  const previous = useWaftmailStore.getState().accounts;
+  useWaftmailStore.setState((s) => ({ accounts: shareList(s.accounts, accounts), accountsReady: true }));
+  const gone = previous.filter((old) => !accounts.some((account) => account.id === old.id));
+  if (gone.length) forgetAccounts(gone, accounts);
+}
+
+/**
+ * Takes what the window still shows of removed accounts off the screen at once: their
+ * threads, the open letter, cached letters, sync messages and an account-only view.
+ */
+function forgetAccounts(gone: Account[], remaining: Account[]) {
+  const ids = new Set(gone.map((account) => account.id));
+  for (const [key, detail] of detailCache) {
+    if (ids.has(detail.summary.accountId)) detailCache.delete(key);
+  }
+  const state = useWaftmailStore.getState();
+  const selected = state.selectedThreadId;
+  const selectedGone =
+    selected !== null &&
+    ((state.activeDetail?.summary.id === selected && ids.has(state.activeDetail.summary.accountId)) ||
+      state.threads.some((thread) => thread.id === selected && ids.has(thread.accountId)));
+  if (selectedGone) {
+    detailVersion += 1;
+    detachedSelection = null;
+  }
+  const threads = state.threads.filter((thread) => !ids.has(thread.accountId));
+  useWaftmailStore.setState({
+    syncStatus: Object.fromEntries(
+      Object.entries(state.syncStatus).filter(([accountId]) => !ids.has(accountId))
+    ),
+    threads: threads.length === state.threads.length ? state.threads : threads,
+    selectedIds: state.selectedIds.filter((id) => threads.some((thread) => thread.id === id)),
+    flowIndex: Math.min(state.flowIndex, Math.max(0, threads.length - 1)),
+    ...(selectedGone ? { selectedThreadId: null, activeDetail: null } : {}),
+  });
+  if (state.activeAccountId !== null && ids.has(state.activeAccountId)) {
+    void state.selectAccount(null).catch(() => {});
+  }
+  // The samples leave as soon as the first real mailbox arrives.
+  if (gone.some((a) => a.provider === "demo") && remaining.some((a) => a.provider !== "demo")) {
+    toast.success(uiText("示例邮件已移除"));
   }
 }
 
@@ -418,6 +501,10 @@ async function refreshFolders(accountId: string | null) {
   const folders = await api.listFolders(accountId);
   if (version === foldersVersion && accountId === useWaftmailStore.getState().activeAccountId) {
     useWaftmailStore.setState((s) => ({ folders: shareList(s.folders, folders) }));
+    const { activeFolderId, selectFolder } = useWaftmailStore.getState();
+    if (activeFolderId && !folders.some((folder) => folder.id === activeFolderId && !folder.isHidden)) {
+      await selectFolder("inbox");
+    }
   }
 }
 
@@ -428,7 +515,7 @@ async function refreshOpenThread(id: string, spam: boolean) {
   if (request !== detailVersion || id !== state.selectedThreadId) return;
   if (!detail) {
     detailCache.delete(detailKey(id, spam));
-    if (id === detachedSelection) {
+    if (id === detachedSelection?.id) {
       // The detached thread is gone for good; fall back to the list.
       detachedSelection = null;
       useWaftmailStore.setState({ selectedThreadId: null, activeDetail: null });
@@ -474,9 +561,52 @@ function optimisticPatch(
   }
 }
 
+// Where Shift ranges start (the last thread picked by hand) and the selection that existed
+// before the current range, so a range can shrink again without dropping earlier picks.
+let selectionAnchor: string | null = null;
+let rangeBase: string[] = [];
+
+function resetRange() {
+  selectionAnchor = null;
+  rangeBase = [];
+}
+
+type ReturnStep = { action: ThreadAction; targetFolderId?: string; snoozeUntil?: number };
+
+/** The actions that put a moved conversation back where it was. */
+function returnTrip(t: ThreadSummary): ReturnStep[] {
+  if (t.isTrash) return [{ action: "trash" }];
+  if (t.isSpam) return [{ action: "spam" }];
+  if (t.snoozeUntil) return [{ action: "unarchive" }, { action: "snooze", snoozeUntil: t.snoozeUntil }];
+  if (t.inInbox) return [{ action: "unarchive" }];
+  if (t.isArchived || !t.folderId) return [{ action: "archive" }];
+  return [{ action: "move", targetFolderId: t.folderId }];
+}
+
+async function undoMove(trips: Array<{ id: string; steps: ReturnStep[] }>) {
+  const groups = new Map<string, { ids: string[]; steps: ReturnStep[] }>();
+  for (const trip of trips) {
+    const key = JSON.stringify(trip.steps);
+    const group = groups.get(key) ?? { ids: [], steps: trip.steps };
+    group.ids.push(trip.id);
+    groups.set(key, group);
+  }
+  for (const { ids, steps } of groups.values()) {
+    for (const step of steps) {
+      await useWaftmailStore.getState().mutateThreads(ids, step.action, {
+        targetFolderId: step.targetFolderId,
+        snoozeUntil: step.snoozeUntil,
+        silent: true,
+      });
+    }
+  }
+}
+
 export const useWaftmailStore = create<WaftmailState>((set, get) => ({
   presets: [],
   accounts: [],
+  accountsReady: false,
+  reauthorizingId: null,
   folders: [],
   threads: [],
   listStatus: "loading",
@@ -518,6 +648,8 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
   selectedThreadId: null,
   activeDetail: null,
   selectedIds: [],
+  selectionCursor: null,
+  movePicker: null,
 
   viewMode: "inbox",
   activeAccountId: null,
@@ -541,40 +673,30 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
   settingsOpen: false,
   settingsTab: "general",
   addAccountOpen: false,
-  compose: {
-    open: false,
-    fullscreen: false,
-    session: "",
-    attachments: [],
-    mode: "new",
-    accountId: "",
-    to: [],
-    cc: [],
-    bcc: [],
-    subject: "",
-    htmlBody: "",
-  },
 
   settings: DEFAULT_SETTINGS,
   resolvedTheme: resolveThemeMode(DEFAULT_SETTINGS.theme),
   aiConfig: null,
+  decisionConfig: null,
+  triageFilter: null,
   translationConfig: null,
   syncStatus: {},
 
   bootstrap: async () => {
     // The thread list does not depend on settings; fetch it alongside everything else.
     const threadsDone = get().refreshThreads().catch(() => {
-      toast.error("暂时无法加载邮件正文，请稍后重试");
+      toast.error(uiText("暂时无法加载邮件正文，请稍后重试"));
     });
-    const [presets, aiConfig, translationConfig] = await Promise.all([
+    const [presets, aiConfig, translationConfig, decisionConfig] = await Promise.all([
       api.listProviderPresets(),
       api.getAiConfig().catch(() => null),
       api.getTranslationConfig().catch(() => null),
-      loadSettings().catch(() => { toast.error("无法读取设置，请稍后重试"); }),
+      api.getDecisionConfig().catch(() => null),
+      loadSettings().catch(() => { toast.error(uiText("无法读取设置，请稍后重试")); }),
       refreshAccounts(),
       refreshFolders(null),
     ]);
-    set({ presets, aiConfig, translationConfig });
+    set({ presets, aiConfig, translationConfig, decisionConfig });
     await threadsDone;
   },
 
@@ -646,7 +768,8 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
     const keepSelected =
       selected !== null &&
       (threads.some((t) => t.id === selected) ||
-        selected === detachedSelection);
+        (selected === detachedSelection?.id &&
+          (detachedSelection.scope === undefined || detachedSelection.scope === scope)));
     const id = keepSelected
       ? selected
       : get().viewportWidth < NARROW_BREAKPOINT
@@ -674,12 +797,13 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
   },
 
   selectThread: async (threadId) => {
+    if (threadId) perfMark("waft:thread-open");
     const request = ++detailVersion;
     const spam = get().activeFolderRole === "spam";
     const current = get().activeDetail;
     detachedSelection =
       threadId && !get().threads.some((t) => t.id === threadId)
-        ? threadId
+        ? { id: threadId }
         : null;
     set({
       selectedThreadId: threadId,
@@ -695,7 +819,7 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
     try {
       detail = await api.getThreadDetail(threadId, spam);
     } catch (e) {
-      if (request === detailVersion) toast.error(String(e));
+      if (request === detailVersion) toast.error(uiDiagnostic(e));
       return;
     }
     if (request !== detailVersion || threadId !== get().selectedThreadId) {
@@ -709,6 +833,9 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
     prefetchNeighbours(get().threads, threadId, spam);
 
     if (detail?.summary.isUnread && get().settings.markReadOnOpen) {
+      if (get().onlyUnread && detachedSelection?.id !== threadId) {
+        detachedSelection = { id: threadId, scope: listScopeVersion };
+      }
       // Clear the unread dot right away; the write and the count refresh follow.
       set((s) => ({
         threads: s.threads.map((t) =>
@@ -729,7 +856,7 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
         // The backend announces the change, which refreshes folder and account counts.
         await api.mutateThreads({ threadIds: [threadId], action: "read" }, spam);
       } catch (e) {
-        toast.error(String(e));
+        toast.error(uiDiagnostic(e));
         void get().refreshAll().catch(() => {});
       }
     }
@@ -742,6 +869,7 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
       listLimit: THREAD_PAGE_SIZE,
       activeFolderId: folderId,
       selectedIds: [],
+      selectionCursor: null,
       selectedThreadId: null,
       activeDetail: null,
       viewMode: "inbox",
@@ -757,6 +885,7 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
       activeFolderRole: "inbox",
       activeFolderId: null,
       selectedIds: [],
+      selectionCursor: null,
       selectedThreadId: null,
       activeDetail: null,
     });
@@ -783,6 +912,23 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
     await get().refreshThreads();
   },
 
+  setTriageFilter: async (filter) => {
+    if (filter === get().triageFilter) return;
+    ++listScopeVersion;
+    set({ triageFilter: filter, listLimit: THREAD_PAGE_SIZE, selectedIds: [], selectionCursor: null });
+    await get().refreshThreads();
+  },
+
+  setDecisionConfig: (cfg) => {
+    const before = threadListQuery(get()).triage;
+    set({ decisionConfig: cfg });
+    // Turning the decision model off (or a filter's feature) lifts that filter at once.
+    if (threadListQuery(get()).triage !== before) {
+      ++listScopeVersion;
+      void get().refreshThreads().catch(() => {});
+    }
+  },
+
   toggleSidebar: () => {
     set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed }));
     writeLayout({ sidebarCollapsed: get().sidebarCollapsed });
@@ -805,18 +951,70 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
   toggleSelection: (threadId) => {
     set((s) => {
       const exists = s.selectedIds.includes(threadId);
-      return {
-        selectedIds: exists
-          ? s.selectedIds.filter((id) => id !== threadId)
-          : [...s.selectedIds, threadId],
-      };
+      const selectedIds = exists
+        ? s.selectedIds.filter((id) => id !== threadId)
+        : [...s.selectedIds, threadId];
+      selectionAnchor = threadId;
+      rangeBase = selectedIds;
+      return { selectedIds, selectionCursor: threadId };
     });
   },
 
-  clearSelection: () => set({ selectedIds: [] }),
+  selectRange: (threadId) => {
+    const s = get();
+    const ids = s.threads.map((t) => t.id);
+    const to = ids.indexOf(threadId);
+    if (to < 0) return;
+    if (!s.selectedIds.length || !selectionAnchor || !ids.includes(selectionAnchor)) {
+      // No hand-picked start: begin at the open thread and keep whatever is selected.
+      selectionAnchor =
+        s.selectedThreadId && ids.includes(s.selectedThreadId) ? s.selectedThreadId : threadId;
+      rangeBase = s.selectedIds;
+    }
+    const from = ids.indexOf(selectionAnchor);
+    const picked = new Set([
+      ...rangeBase,
+      ...ids.slice(Math.min(from, to), Math.max(from, to) + 1),
+    ]);
+    set({ selectedIds: ids.filter((id) => picked.has(id)), selectionCursor: threadId });
+  },
+
+  extendSelection: (step) => {
+    const s = get();
+    const ids = s.threads.map((t) => t.id);
+    if (!ids.length) return;
+    const valid = (id: string | null): id is string => id !== null && ids.includes(id);
+    const cursor =
+      s.selectedIds.length && valid(s.selectionCursor)
+        ? s.selectionCursor
+        : valid(s.selectedThreadId)
+          ? s.selectedThreadId
+          : null;
+    if (cursor === null) {
+      get().selectRange(ids[0]);
+      return;
+    }
+    const next = Math.min(ids.length - 1, Math.max(0, ids.indexOf(cursor) + step));
+    get().selectRange(ids[next]);
+  },
+
+  clearSelection: () => {
+    resetRange();
+    set({ selectedIds: [], selectionCursor: null });
+  },
 
   selectAllVisible: () => {
-    set((s) => ({ selectedIds: s.threads.map((t) => t.id) }));
+    const selectedIds = get().threads.map((t) => t.id);
+    rangeBase = selectedIds;
+    set({ selectedIds });
+  },
+
+  openMovePicker: (threadIds) => {
+    if (threadIds.length) set({ movePicker: { threadIds } });
+  },
+
+  closeMovePicker: () => {
+    if (get().movePicker) set({ movePicker: null });
   },
 
   mutateThreads: async (threadIds, action, opts) => {
@@ -825,14 +1023,14 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
       const selected = get().threads.filter((t) => threadIds.includes(t.id));
       const count = selected.reduce((sum, t) => sum + t.messageCount, 0);
       const confirmed = await confirmMailAction({
-        title: "将选中的会话移入垃圾邮件？",
-        reason: "此操作会移动选中会话中的邮件。",
+        title: uiText("将选中的会话移入垃圾邮件？"),
+        reason: uiText("此操作会移动选中会话中的邮件。"),
         rows: [
-          { label: "会话", value: String(threadIds.length) },
-          ...(selected.length === threadIds.length ? [{ label: "邮件", value: String(count) }] : []),
+          { label: uiText("会话"), value: String(threadIds.length) },
+          ...(selected.length === threadIds.length ? [{ label: uiText("邮件"), value: String(count) }] : []),
         ],
-        cancel: "返回邮件",
-        accept: "移动会话",
+        cancel: uiText("返回邮件"),
+        accept: uiText("移动会话"),
       });
       if (!confirmed) return false;
     }
@@ -840,7 +1038,7 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
       action === "trash" &&
       !opts?.silent &&
       get().settings.confirmBeforeTrash &&
-      !window.confirm(`确定将选中的 ${threadIds.length} 封邮件移至废纸篓吗？`)
+      !window.confirm(uiText("确定将选中的 {0} 封邮件移至废纸篓吗？", threadIds.length))
     ) {
       return false;
     }
@@ -848,7 +1046,7 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
     const origin = get();
     const originScope = listScopeVersion;
     const refreshAfterCommit = () => get().refreshAll().catch(() => {
-      toast.error("操作已保存，刷新邮箱失败");
+      toast.error(uiText("操作已保存，刷新邮箱失败"));
     });
     const commit = async () => {
       try {
@@ -860,7 +1058,7 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
         }, origin.activeFolderRole === "spam");
         return true;
       } catch (error) {
-        toast.error(`操作未完成：${String(error)}`);
+        toast.error(uiText("操作未完成：{0}", String(error)));
         return false;
       }
     };
@@ -901,8 +1099,10 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
       detailVersion += 1;
       detachedSelection = null;
     }
+    resetRange();
     set((s) => ({
       selectedIds: [],
+      selectionCursor: null,
       selectedThreadId: nextThreadId,
       threads: removing
         ? s.threads.filter((t) => !idSet.has(t.id))
@@ -961,10 +1161,13 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
 
     if (!opts?.silent) {
       const undo = UNDO_ACTION[action];
-      toast.success(ACTION_LABELS[action] || "操作已完成", {
+      const message = action === "snooze" && opts?.snoozeUntil
+        ? uiText("将于 {0} 回到收件箱", new Date(opts.snoozeUntil).toLocaleString(getUiLanguage(), { dateStyle: "medium", timeStyle: "short" }))
+        : uiText(ACTION_LABELS[action] || "操作已完成");
+      toast.success(message, {
         action: undo
           ? {
-              label: "撤销",
+              label: uiText("撤销"),
               onClick: () => {
                 void get().mutateThreads(threadIds, undo, { silent: true });
               },
@@ -975,12 +1178,143 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
     return true;
   },
 
+  moveThreads: async (threadIds, destination) => {
+    const state = get();
+    const known = new Map(state.threads.map((t) => [t.id, t] as const));
+    const open = state.activeDetail?.summary;
+    if (open && !known.has(open.id)) known.set(open.id, open);
+    const targets = threadIds
+      .map((id) => known.get(id))
+      .filter((t): t is ThreadSummary => t !== undefined);
+    const name = destinationName(destination);
+
+    const calls: Array<{ ids: string[]; action: ThreadAction; targetFolderId?: string }> = [];
+    if (destination.kind === "folder") {
+      const byFolder = new Map<string, string[]>();
+      for (const t of targets) {
+        const folderId = destination.folderIds[t.accountId];
+        if (!folderId || t.folderId === folderId) continue;
+        byFolder.set(folderId, [...(byFolder.get(folderId) ?? []), t.id]);
+      }
+      for (const [folderId, ids] of byFolder) {
+        calls.push({ ids, action: "move", targetFolderId: folderId });
+      }
+    } else {
+      const inbox = destination.kind === "inbox";
+      const ids = targets
+        .filter((t) => t.isTrash || t.isSpam || !(inbox ? t.inInbox : t.isArchived))
+        .map((t) => t.id);
+      if (ids.length) calls.push({ ids, action: inbox ? "unarchive" : "archive" });
+    }
+    if (!calls.length) {
+      toast(uiText("已在「{0}」中", name));
+      return false;
+    }
+
+    const moving = new Set(calls.flatMap((call) => call.ids));
+    const trips = targets
+      .filter((t) => moving.has(t.id))
+      .map((t) => ({ id: t.id, steps: returnTrip(t) }));
+    let moved = false;
+    for (const call of calls) {
+      if (
+        await get().mutateThreads(call.ids, call.action, {
+          targetFolderId: call.targetFolderId,
+          silent: true,
+        })
+      ) {
+        moved = true;
+      }
+    }
+    if (!moved) return false;
+    rememberMoveTarget(destination);
+    toast.success(uiText("已移到「{0}」", name), {
+      action: { label: uiText("撤销"), onClick: () => void undoMove(trips) },
+    });
+    return true;
+  },
+
+  markFolderRead: async () => {
+    const query = threadListQuery(get());
+    // Clear the dots at once; the stored state replaces this right after.
+    set((s) => ({
+      threads: s.threads.some((t) => t.isUnread)
+        ? s.threads.map((t) => (t.isUnread ? { ...t, isUnread: false } : t))
+        : s.threads,
+      activeDetail: s.activeDetail?.summary.isUnread
+        ? { ...s.activeDetail, summary: { ...s.activeDetail.summary, isUnread: false } }
+        : s.activeDetail,
+    }));
+    detailCache.clear();
+    let result: { threadCount: number; messageIds: string[] };
+    try {
+      result = await api.markFolderRead(query);
+    } catch (e) {
+      toast.error(uiText("操作未完成：{0}", uiDiagnostic(e)));
+      await get().refreshAll().catch(() => {});
+      return;
+    }
+    await get().refreshAll().catch(() => {});
+    if (!result.threadCount) {
+      toast(uiText("没有未读邮件"));
+      return;
+    }
+    const { messageIds } = result;
+    toast.success(uiText("已将 {0} 个会话标为已读", result.threadCount), {
+      action: {
+        label: uiText("撤销"),
+        onClick: () => {
+          detailCache.clear();
+          void api
+            .restoreUnread(messageIds)
+            .then(() => get().refreshAll())
+            .catch((e) => toast.error(uiDiagnostic(e)));
+        },
+      },
+    });
+  },
+
   syncNow: async (accountId = null) => {
+    if (syncRequests.has(null) || syncRequests.has(accountId) || (accountId === null && syncRequests.size > 0)) return;
+    syncRequests.add(accountId);
     try {
       const count = await api.syncAccount(accountId);
-      toast.success(count > 0 ? `已同步 ${count} 封新邮件` : "邮箱已是最新状态");
+      const unfinished = Object.values(get().syncStatus).some(
+        (status) => (accountId === null || accountId === status.accountId) && status.pendingOpsCount > 0,
+      );
+      if (count > 0 || !unfinished) {
+        toast.success(count > 0 ? uiText("已同步 {0} 封新邮件", count) : uiText("邮箱已是最新状态"));
+      }
     } catch (e) {
-      toast.error(String(e));
+      // Paused actions are not retried by syncing again; point to where they are resolved.
+      const paused = Object.values(get().syncStatus).some(
+        (status) => status.state === "error" && status.needsReview
+      );
+      toast.error(uiDiagnostic(e), paused ? {
+        action: {
+          label: uiText("去处理"),
+          onClick: () => get().setSettingsOpen(true, "accounts"),
+        },
+      } : undefined);
+    } finally {
+      syncRequests.delete(accountId);
+    }
+  },
+
+  reauthorizeAccount: async (account) => {
+    // One browser sign-in at a time: each waits on the same local callback.
+    if (get().reauthorizingId) return false;
+    set({ reauthorizingId: account.id });
+    try {
+      await api.startOAuthAccount(account.provider, undefined, account.id);
+      await get().refreshAll().catch(() => {});
+      toast.success(uiText("已重新授权 {0}", account.email));
+      return true;
+    } catch (error) {
+      toast.error(uiDiagnostic(error));
+      return false;
+    } finally {
+      set({ reauthorizingId: null });
     }
   },
 
@@ -1031,12 +1365,12 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
         ? await api.getThreadDetail(source, start.activeFolderRole === "spam")
         : null;
       const msg = typeof source === "string" ? latestReplyMessage(thread?.messages ?? []) : source;
-      if (!msg) throw new Error("找不到要回复或转发的原邮件");
+      if (!msg) throw new Error(uiText("找不到要回复或转发的原邮件"));
       const own = start.accounts.find((a) => a.id === msg.accountId)?.email ||
         thread?.summary.accountEmail || start.threads.find((t) => t.id === msg.threadId)?.accountEmail;
-      if (mode !== "forward" && !own) throw new Error("找不到原邮件的发件账号，请刷新后重试");
+      if (mode !== "forward" && !own) throw new Error(uiText("找不到原邮件的发件账号，请刷新后重试"));
       const original = mode === "forward" ? await readMessageBody(msg) : msg;
-      if (mode === "forward" && msg.attachments.length) loading = toast.loading("正在准备转发的原附件…");
+      if (mode === "forward" && msg.attachments.length) loading = toast.loading(uiText("正在准备转发的原附件…"));
       const attachments = mode === "forward" ? await api.prepareForwardAttachments(msg.id) : [];
       const current = get();
       if (intent !== composeIntent || start.viewMode !== current.viewMode ||
@@ -1044,7 +1378,7 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
           (start.viewMode === "flow" && start.threads[start.flowIndex]?.id !== current.threads[current.flowIndex]?.id)) return;
       current.openCompose({ ...replyFields(original, mode, own), attachments });
     } catch (e) {
-      toast.error(String(e));
+      toast.error(uiDiagnostic(e));
     } finally {
       if (loading !== undefined) toast.dismiss(loading);
     }
@@ -1052,14 +1386,6 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
 
   openCompose: (partial) => {
     ++composeIntent;
-    if (get().compose.open) {
-      window.dispatchEvent(
-        new CustomEvent("waftmail:close-compose", {
-          detail: { afterSave: () => get().openCompose(partial) },
-        })
-      );
-      return;
-    }
     const defaultAcc =
       partial?.accountId ||
       get().activeAccountId ||
@@ -1070,74 +1396,68 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
     const sigHtml = acc?.signature
       ? `<br/><br/><div style="color:#6e6e73;font-size:13px;">${escapeText(acc.signature).replace(/\n/g, "<br/>")}</div>`
       : "";
-    set({
-      compose: {
-        open: true,
-        fullscreen: false,
-        session: crypto.randomUUID(),
-        attachments: partial?.attachments ?? [],
-        mode: partial?.mode ?? (partial?.inReplyTo != null ? "reply" : "new"),
-        replyNotice: partial?.replyNotice,
-        accountId: defaultAcc,
-        to: partial?.to ?? [],
-        cc: partial?.cc ?? [],
-        bcc: partial?.bcc ?? [],
-        subject: partial?.subject ?? "",
-        htmlBody: partial?.htmlBody ?? sigHtml,
-        inReplyTo: partial?.inReplyTo ?? null,
-        references: partial?.references ?? null,
-        threadId: partial?.threadId ?? null,
-        draftId: partial?.draftId ?? "draft:" + crypto.randomUUID(),
-      },
-    });
-    get().pushFocus("compose");
+    const mode = partial?.mode ?? (partial?.inReplyTo != null ? "reply" : "new");
+    const draft: ComposeDraft = {
+      attachments: partial?.attachments ?? [],
+      mode,
+      replyNotice: partial?.replyNotice,
+      accountId: defaultAcc,
+      to: partial?.to ?? [],
+      cc: partial?.cc ?? [],
+      bcc: partial?.bcc ?? [],
+      subject: partial?.subject ?? "",
+      htmlBody: partial?.htmlBody ?? sigHtml,
+      inReplyTo: partial?.inReplyTo ?? null,
+      references: partial?.references ?? null,
+      threadId: partial?.threadId ?? null,
+      draftId: partial?.draftId ?? "draft:" + crypto.randomUUID(),
+    };
+    void api
+      .openComposeWindow(draft, draft.subject.trim() || composeWindowTitle(mode))
+      .catch((e) => toast.error(uiDiagnostic(e)));
   },
 
-  closeCompose: () => {
-    set((s) => ({ compose: { ...s.compose, open: false } }));
-    get().popFocus();
-  },
-
-  toggleComposeFullscreen: () => {
-    set((s) => ({
-      compose: { ...s.compose, fullscreen: !s.compose.fullscreen },
-    }));
-  },
-
-  sendCompose: async (req) => {
-    const { settings, compose } = get();
-    const delay = settings.sendDelaySeconds;
-    const isReply = compose.mode === "reply" || compose.mode === "replyAll";
-    const archiveThreadId =
-      settings.archiveAfterReply && isReply ? req.threadId : null;
-    const id = await api.queueDelivery(req, delay);
-    get().closeCompose();
-    if (archiveThreadId) {
-      await get().mutateThreads([archiveThreadId], "archive", { silent: true });
+  finishCompose: async (result) => {
+    if (result.kind === "saved") {
+      toast.success(uiText("已保存至草稿箱"));
+      return;
+    }
+    const { deliveryId: id, delaySeconds: delay, isReply, threadId } = result;
+    if (threadId && isReply && get().settings.archiveAfterReply) {
+      await get().mutateThreads([threadId], "archive", { silent: true });
     }
     if (delay > 0)
-      toast(`邮件将在 ${delay} 秒后发出`, {
+      toast(uiText("邮件将在 {0} 秒后发出", delay), {
         duration: delay * 1000,
         action: {
-          label: "撤销发送",
+          label: uiText("撤销发送"),
           onClick: async () => {
             try {
               const saved = await api.editLocalDraft(id);
               if (!saved) {
-                toast.info("邮件已进入投递流程");
+                toast.info(uiText("邮件已进入投递流程"));
                 return;
               }
               get().openCompose({ ...saved, draftId: id });
-              toast.info("已撤销发送，返回草稿编辑");
+              toast.info(uiText("已撤销发送，返回草稿编辑"));
             } catch (e) {
-              toast.error(String(e));
+              toast.error(uiDiagnostic(e));
             }
           },
         },
       });
     void get()
       .refreshAll()
-      .catch((e) => toast.error(String(e)));
+      .catch((e) => toast.error(uiDiagnostic(e)));
+  },
+
+  loadComposeContext: async () => {
+    const [aiConfig] = await Promise.all([
+      api.getAiConfig().catch(() => null),
+      loadSettings(),
+      refreshAccounts(),
+    ]);
+    set({ aiConfig });
   },
 
   updateSettings: (change) => {
@@ -1154,7 +1474,7 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
         showSettings(saved);
         throw error;
       }
-    }).catch(() => { toast.error("无法保存设置，请稍后重试"); });
+    }).catch(() => { toast.error(uiText("无法保存设置，请稍后重试")); });
     return settingsWrites;
   },
 
@@ -1170,7 +1490,7 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
     if (!current || flowActionPending) return;
     set({ flowActionPending: true });
     try {
-      if (await get().mutateThreads([current.id], action, { snoozeUntil, silent: true })) {
+      if (await get().mutateThreads([current.id], action, { snoozeUntil, silent: action !== "snooze" })) {
         set((s) => ({
           flowHandledToday: s.flowHandledToday + 1,
           flowIndex: Math.min(s.flowIndex, Math.max(0, s.threads.length - 1)),

@@ -114,6 +114,41 @@ pub fn delete_ai_api_key(provider: &str, base: &str) -> Result<(), String> {
     }
 }
 
+/// The decision model's key is kept apart from the AI model's, even when both happen to
+/// use the same service: either can be changed or removed without touching the other.
+fn decision_entry(provider: &str, base: &str) -> Result<Entry, String> {
+    use sha2::{Digest, Sha256};
+    let parsed = ai_endpoint(base)?;
+    let canonical = parsed.as_str().trim_end_matches('/');
+    let id = format!(
+        "decision:{:x}",
+        Sha256::digest(format!("{provider}\n{canonical}").as_bytes())
+    );
+    Entry::new(SERVICE_NAME, &id).map_err(|e| e.to_string())
+}
+
+pub fn save_decision_api_key(provider: &str, base: &str, api_key: &str) -> Result<(), String> {
+    decision_entry(provider, base)?
+        .set_password(api_key)
+        .map_err(|e| format!("Failed to store the decision model key in the system credential store: {e}"))
+}
+
+pub fn load_decision_api_key(provider: &str, base: &str) -> Option<String> {
+    decision_entry(provider, base)
+        .ok()?
+        .get_password()
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn delete_decision_api_key(provider: &str, base: &str) -> Result<(), String> {
+    match decision_entry(provider, base)?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(format!("Failed to delete the decision model key: {e}")),
+    }
+}
+
 fn translation_entry(provider: &str) -> Result<Entry, String> {
     Entry::new(SERVICE_NAME, &format!("translate:{provider}")).map_err(|e| e.to_string())
 }

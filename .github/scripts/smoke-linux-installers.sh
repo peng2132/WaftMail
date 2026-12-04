@@ -4,13 +4,14 @@ shopt -s nullglob
 
 debs=("$1"/deb/*.deb)
 appimages=("$1"/appimage/*.AppImage)
-if (( ${#debs[@]} != 1 || ${#appimages[@]} != 1 )); then
-  echo "::error::Expected one DEB package and one AppImage."
+visual_dir="${2:-}"
+deb_only="${3:-}"
+if (( ${#debs[@]} != 1 )) || { [[ "$deb_only" != "--deb-only" ]] && (( ${#appimages[@]} != 1 )); }; then
+  echo "::error::Expected one DEB package and, unless testing DEB only, one AppImage."
   exit 1
 fi
 
 deb="$(realpath "${debs[0]}")"
-appimage="$(realpath "${appimages[0]}")"
 package="$(dpkg-deb -f "$deb" Package)"
 test "$(dpkg-deb -f "$deb" Architecture)" = amd64
 if dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -qx 'install ok installed'; then
@@ -60,15 +61,24 @@ exit 1
 BASH
 }
 
-sudo apt-get install -y "$deb"
+sudo apt-get install -y --install-recommends "$deb"
 installed=true
 binary="$(dpkg-query -L "$package" | grep -E '^/usr/bin/[^/]+$')"
 test -x "$binary"
 check_startup "$binary" "$test_dir/deb"
+if [[ -n "$visual_dir" ]]; then
+  mkdir -p "$visual_dir"
+  XDG_CONFIG_HOME="$test_dir/deb/config" XDG_DATA_HOME="$test_dir/deb/data" XDG_CACHE_HOME="$test_dir/deb/cache" \
+    GDK_BACKEND=x11 WEBKIT_DISABLE_DMABUF_RENDERER=1 \
+    xvfb-run -a -s "-screen 0 1440x1000x24" dbus-run-session -- \
+    node "$(dirname "$0")/check-linux-window.mjs" "$binary" "$(realpath "$visual_dir")"
+fi
 sudo dpkg --remove "$package"
 installed=false
 test ! -e "$binary"
 
+if [[ "$deb_only" == "--deb-only" ]]; then exit 0; fi
+appimage="$(realpath "${appimages[0]}")"
 (
   cd "$test_dir"
   "$appimage" --appimage-extract >/dev/null

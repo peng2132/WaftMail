@@ -1,3 +1,4 @@
+import { uiDiagnostic, uiText } from "@/i18n";
 import { create } from "zustand";
 import { toast } from "sonner";
 import { api } from "@/lib/tauri";
@@ -32,17 +33,17 @@ export async function openMailLink(messageId: string, href: string, display: str
     const open = (confirmed: boolean) => api.openMailLink(messageId, url.href, display, confirmed);
     const reason = await open(false);
     if (!reason) return;
-    const rows = [{ label: "实际地址", value: url.href }];
+    const rows = [{ label: uiText("实际地址"), value: url.href }];
     if (url.host) {
       const preview = await api.previewMailLink(url.href).catch(() => null);
-      rows.unshift({ label: "目标网站", value: preview?.unknownDestination ? "最终网站未知" : preview?.host || url.host });
-      if (preview?.via) rows.push({ label: "中转网站", value: preview.via });
+      rows.unshift({ label: uiText("目标网站"), value: preview?.unknownDestination ? uiText("最终网站未知") : preview?.host || url.host });
+      if (preview?.via) rows.push({ label: uiText("中转网站"), value: preview.via });
     }
-    if (await confirmMailAction({ title: "打开这个链接？", reason, rows, cancel: "返回邮件", accept: "继续打开" })) {
+    if (await confirmMailAction({ title: uiText("打开这个链接？"), reason, rows, cancel: uiText("返回邮件"), accept: uiText("继续打开") })) {
       await open(true);
     }
   } catch (e) {
-    toast.error(String(e));
+    toast.error(uiDiagnostic(e));
   }
 }
 
@@ -51,12 +52,12 @@ export async function openMailAttachment(att: AttachmentInfo) {
   const reason = await open(false);
   if (reason) {
     const accepted = await confirmMailAction({
-      title: "用系统应用打开附件？", reason,
-      rows: [{ label: "文件名", value: att.filename }, { label: "文件类型", value: att.mimeType }],
-      cancel: "返回邮件", accept: "继续打开",
+      title: uiText("用系统应用打开附件？"), reason,
+      rows: [{ label: uiText("文件名"), value: att.filename }, { label: uiText("文件类型"), value: att.mimeType }],
+      cancel: uiText("返回邮件"), accept: uiText("继续打开"),
     });
     if (!accepted) return;
     await open(true);
   }
-  toast.success("已交给系统应用打开");
+  toast.success(uiText("已交给系统应用打开"));
 }
