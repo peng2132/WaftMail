@@ -1,3 +1,5 @@
+import type { UiLanguage } from "@/i18n/languages";
+
 export type ProviderKind =
   | "gmail"
   | "outlook"
@@ -48,11 +50,18 @@ export interface ServerConfig {
   imapHost: string;
   imapPort: number;
   imapTls: boolean;
+  pop3?: Pop3Config;
   smtpHost: string;
   smtpPort: number;
   smtpTls: string;
   needsImapId: boolean;
   oauthClientId?: string | null;
+}
+
+export interface Pop3Config {
+  host: string;
+  port: number;
+  security: "tls" | "starttls";
 }
 
 export interface Account {
@@ -82,6 +91,8 @@ export interface Folder {
   totalCount: number;
   isPinned: boolean;
   sortOrder: number;
+  isSystem: boolean;
+  isHidden: boolean;
 }
 
 export interface Participant {
@@ -162,6 +173,17 @@ export interface MessageDetail {
   localState?: string | null;
 }
 
+/** A copy saved in Downloads; `name` differs from the attachment when the name was taken. */
+export interface SavedFile {
+  path: string;
+  name: string;
+}
+
+export type UnsubscribeOutcome =
+  | { kind: "unsubscribed" }
+  | { kind: "openPage"; url: string; oneClickFailed: boolean }
+  | { kind: "composeMail"; to: string[]; subject: string; body: string };
+
 export interface MessageBody {
   htmlBody: string;
   textBody: string;
@@ -177,6 +199,12 @@ export interface ContactSuggestion {
   email: string;
   name: string;
   score: number;
+}
+
+export interface ContactImportSummary {
+  added: number;
+  duplicates: number;
+  invalid: number;
 }
 
 export interface SearchResultItem {
@@ -223,6 +251,23 @@ export interface ComposeRequest {
   attachments: ComposeAttachment[];
 }
 
+/** A message being written: what a compose window opens with. */
+export interface ComposeDraft {
+  attachments: ComposeAttachment[];
+  mode: "new" | "reply" | "replyAll" | "forward";
+  replyNotice?: string;
+  accountId: string;
+  to: string[];
+  cc: string[];
+  bcc: string[];
+  subject: string;
+  htmlBody: string;
+  inReplyTo?: string | null;
+  references?: string | null;
+  threadId?: string | null;
+  draftId?: string | null;
+}
+
 export interface SendResponse {
   outcome: "sent" | "uncertain" | "queued" | "failed";
   messageId?: string | null;
@@ -231,9 +276,14 @@ export interface SendResponse {
 
 export interface SyncStatusPayload {
   accountId: string;
-  state: "idle" | "syncing" | "error";
+  state: "idle" | "syncing" | "writing" | "retrying" | "error";
   detail: string;
   pendingOpsCount: number;
+  progress?: { folder: string; completed: number; total: number };
+  /** The detail describes paused actions that the user resolves in Settings > Accounts. */
+  needsReview?: boolean;
+  /** The account stopped syncing until the user signs in again or enters a new password. */
+  needsReauth?: boolean;
 }
 
 export interface SyncDataChange {
@@ -244,6 +294,8 @@ export interface SyncDataChange {
 }
 
 export interface AppSettings {
+  /** Empty when nothing is saved yet; the first run then adopts the system language. */
+  language: UiLanguage | "";
   theme: "system" | "light" | "dark";
   listDensity: "card" | "list";
   shortcutPreset: "modern" | "gmail";
@@ -251,10 +303,32 @@ export interface AppSettings {
   blockTrackers: boolean;
   darkenMessages: boolean;
   sendDelaySeconds: number;
+  newMailNotifications: boolean;
   markReadOnOpen: boolean;
   archiveAfterReply: boolean;
   confirmBeforeTrash: boolean;
   textZoom: number;
+  /** Only mail from this many most recent days is downloaded; `null` downloads all mail. */
+  syncWindowDays: number | null;
+  /** Closing the main window keeps Waft running in the tray (the Dock on macOS) instead of quitting. */
+  closeToTray: boolean;
+  /** Absent until the user changes an AI reply choice; the built-in choices apply until then. */
+  aiReply?: AiReplySettings | null;
+}
+
+/** A quick reply (what to say) or a tone (how to say it) offered when drafting with AI. */
+export interface AiReplyPreset {
+  id: string;
+  label: string;
+  prompt: string;
+}
+
+export interface AiReplySettings {
+  quickReplies: AiReplyPreset[];
+  tones: AiReplyPreset[];
+  defaultTone: string;
+  /** Followed in every AI reply, e.g. how to sign off. */
+  guidance: string;
 }
 
 export interface TestConnectionResult {
@@ -271,14 +345,33 @@ export interface AutoconfigResult {
   smtpHost: string;
   smtpPort: number;
   smtpTls: string;
+  /** "builtin" | "autoconfig" | "dns" | "mx" | "probe" | "pop3" | "heuristic" | "invalid-domain" */
   source: string;
+  /** The IMAP server answered with a valid certificate during detection. */
+  imapVerified: boolean;
+  smtpVerified: boolean;
+  /** The domain answers POP3 but offers no IMAP server. */
+  pop3Only: boolean;
+  pop3Host?: string | null;
+  pop3Port?: number | null;
+  pop3Security?: Pop3Config["security"] | null;
+  /** The sign-in option whose servers these are, when there is one. */
+  provider?: ProviderKind | null;
+  /** The server expects the IMAP ID command (NetEase, Tencent). */
+  needsImapId: boolean;
+  /**
+   * An IMAP server answered but cannot be used safely: "certificate" when its certificate
+   * cannot be trusted, "outdated" when it only offers obsolete encryption.
+   */
+  tlsProblem?: "certificate" | "outdated" | null;
+  /** Hosted by a service without IMAP access: "proton" | "tuta". */
+  unsupported?: string | null;
 }
 
 export type FocusArea =
   | "list"
   | "detail"
   | "flow"
-  | "compose"
   | "command"
   | "settings"
   | "addAccount";
@@ -328,7 +421,7 @@ export interface SecurityAnalysis {
   recommendation: string;
   findings: SecurityFinding[];
   domainHealth: DomainHealth;
-  aiReview?: { cacheKey: string; note: string };
+  aiReview?: { cacheKey: string; note: string; language?: string };
   analyzedAt: number;
 }
 
@@ -339,6 +432,46 @@ export interface AiConfig {
   model: string;
   autoAnalyzePhishing: boolean;
   hasApiKey: boolean;
+}
+
+/** The optional decision model: a separate service from the AI model, with its own switch. */
+export interface DecisionConfig {
+  enabled: boolean;
+  /** "jev" | "aliyun" | "tencent" | "custom" */
+  provider: string;
+  baseUrl: string;
+  model: string;
+  /** "systemone" (a decision model's own interface) or "chat" (a chat model standing in). */
+  protocol: string;
+  reply: boolean;
+  categories: boolean;
+  sendCheck: boolean;
+  phishing: boolean;
+  hasApiKey: boolean;
+}
+
+export interface SaveDecisionConfigRequest extends Omit<DecisionConfig, "hasApiKey"> {
+  /** Omitted or null keeps the stored key; an empty string removes it. */
+  apiKey?: string | null;
+}
+
+export interface PhishingSignals {
+  urgent: number;
+  credentials: number;
+  impersonation: number;
+}
+
+export interface MessageTriage {
+  source: string;
+  category?: string | null;
+  categoryP?: number | null;
+  replyP?: number | null;
+  phishing?: PhishingSignals | null;
+}
+
+export interface TriageCounts {
+  reply: number;
+  categories: Record<string, number>;
 }
 
 export interface SaveAiConfigRequest {
@@ -355,6 +488,9 @@ export interface AiReplyRequest {
   intent: string;
   tone: string;
   customInstruction: string;
+  intentPrompt?: string;
+  tonePrompt?: string;
+  guidance?: string;
 }
 
 export interface AiReplyResponse {
@@ -391,10 +527,11 @@ export type TranslationProvider =
   | "microsoft"
   | "custom_llm";
 
-export type AutoTranslateMode = "manual" | "suggest" | "always";
+export type AutoTranslateMode = "manual" | "always";
 
 export interface TranslationConfig {
   provider: TranslationProvider | string;
+  /** Empty (or "auto") follows the interface language until the user picks one. */
   targetLanguage: string;
   autoTranslate: AutoTranslateMode | string;
   deeplEndpoint: string;

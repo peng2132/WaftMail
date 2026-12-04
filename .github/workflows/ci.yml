@@ -24,7 +24,7 @@ jobs:
       matrix:
         include:
           - name: macOS (Apple silicon)
-            runner: macos-15
+            runner: macos-26
             target: aarch64-apple-darwin
           - name: Windows (x64)
             runner: windows-2025
@@ -48,15 +48,33 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev libdbus-1-dev gnome-keyring
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev libdbus-1-dev gnome-keyring xdg-utils xvfb xauth xdotool webkit2gtk-driver imagemagick
       - name: Install the pinned Rust toolchain
         run: rustc --version
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
+      - name: Verify interface translations
+        run: pnpm test:i18n
+      - name: Run interface unit tests
+        run: pnpm test:unit
       - name: Check types and build frontend
         run: pnpm build
+      - name: Verify main-window titlebar in Chromium
+        if: runner.os == 'macOS'
+        env:
+          WAFT_REQUIRE_BROWSER: "1"
+        run: node --test --test-name-pattern '^Chromium:' tests/browser/main-titlebar.test.mjs
       - name: Run Rust tests
         run: cargo test --locked --target ${{ matrix.target }} --manifest-path src-tauri/Cargo.toml
+      - name: Build and verify the macOS test disk image
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+          TAURI_BUNDLER_DMG_IGNORE_CI: 'true'
+        run: |
+          pnpm tauri build --debug --target aarch64-apple-darwin --bundles app,dmg --ci --no-sign -- --locked
+          bash .github/scripts/verify-macos-installer.sh src-tauri/target/aarch64-apple-darwin/debug/bundle/dmg/*.dmg
       - name: Test the Linux system credential store
         if: runner.os == 'Linux'
         shell: bash
@@ -69,17 +87,37 @@ jobs:
       - name: Build a Windows test installer
         if: runner.os == 'Windows'
         run: pnpm tauri build --debug --target x86_64-pc-windows-msvc --bundles nsis --ci --no-sign -- --locked
+      - name: Build and check the Linux DEB and WebKitGTK appearance
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          pnpm tauri build --debug --target x86_64-unknown-linux-gnu --bundles deb --ci -- --locked
+          bash .github/scripts/smoke-linux-installers.sh src-tauri/target/x86_64-unknown-linux-gnu/debug/bundle "$RUNNER_TEMP/waft-linux-appearance" --deb-only
       - name: Install, launch and uninstall on Windows
         if: runner.os == 'Windows'
         shell: pwsh
-        run: ./.github/scripts/smoke-windows-installer.ps1 -BundleDirectory src-tauri/target/x86_64-pc-windows-msvc/debug/bundle/nsis
+        run: ./.github/scripts/smoke-windows-installer.ps1 -BundleDirectory src-tauri/target/x86_64-pc-windows-msvc/debug/bundle/nsis -VisualDirectory (Join-Path $env:RUNNER_TEMP 'waft-windows-appearance')
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: runner.os == 'Windows'
         with:
           name: windows-x64-test-installer
           path: src-tauri/target/x86_64-pc-windows-msvc/debug/bundle/nsis/*-setup.exe
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'Windows' && (success() || failure())
+        with:
+          name: windows-x64-appearance
+          path: ${{ runner.temp }}/waft-windows-appearance/*.png
+          if-no-files-found: ignore
+          retention-days: 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'Linux' && (success() || failure())
+        with:
+          name: linux-x64-appearance
+          path: ${{ runner.temp }}/waft-linux-appearance/*.png
+          if-no-files-found: ignore
+          retention-days: 1
 
   verify:
     name: verify

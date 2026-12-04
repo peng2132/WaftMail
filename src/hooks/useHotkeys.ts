@@ -1,7 +1,8 @@
 import { latestReplyMessage } from "@/lib/reply";
 import { useMailConfirmation } from "@/lib/mailConfirmation";
+import { requestSnoozeChoices } from "@/lib/snooze";
 import { useEffect } from "react";
-import { useWaftmailStore } from "@/store/useWaftmailStore";
+import { NARROW_BREAKPOINT, useWaftmailStore } from "@/store/useWaftmailStore";
 
 function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -13,8 +14,9 @@ function isEditableElement(target: EventTarget | null): boolean {
   return role === "textbox" || role === "combobox";
 }
 
-export function useHotkeys() {
+export function useHotkeys(paused = false) {
   useEffect(() => {
+    if (paused) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (useMailConfirmation.getState().current) return;
       const state = useWaftmailStore.getState();
@@ -57,6 +59,11 @@ export function useHotkeys() {
       }
 
       if (e.key === "Escape") {
+        if (state.movePicker) {
+          e.preventDefault();
+          state.closeMovePicker();
+          return;
+        }
         if (state.commandOpen) {
           e.preventDefault();
           state.setCommandOpen(false);
@@ -72,11 +79,6 @@ export function useHotkeys() {
           state.setSettingsOpen(false);
           return;
         }
-        if (state.compose.open) {
-          e.preventDefault();
-          window.dispatchEvent(new Event("waftmail:close-compose"));
-          return;
-        }
         if (state.selectedIds.length > 0) {
           e.preventDefault();
           state.clearSelection();
@@ -89,13 +91,41 @@ export function useHotkeys() {
         state.commandOpen ||
         state.settingsOpen ||
         state.addAccountOpen ||
-        state.compose.open ||
+        state.movePicker ||
         isEditableElement(e.target)
       ) {
         return;
       }
 
+      // Selection keys only while the list is on screen: in the narrow layout an open
+      // thread covers it, and an unseen selection would turn E or ⌫ into a surprise.
+      const inList =
+        state.viewMode !== "flow" &&
+        topFocus !== "flow" &&
+        !(state.viewportWidth < NARROW_BREAKPOINT && state.selectedThreadId !== null);
+
+      // ⌘A / Ctrl+A: select every loaded conversation instead of the page text.
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === "a" &&
+        inList &&
+        state.threads.length > 0
+      ) {
+        e.preventDefault();
+        state.selectAllVisible();
+        return;
+      }
+
       if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+      // Shift+↑/↓ grows the selection without opening (and so marking read) each thread.
+      if (e.shiftKey && (e.key === "ArrowDown" || e.key === "ArrowUp") && inList) {
+        e.preventDefault();
+        state.extendSelection(e.key === "ArrowDown" ? 1 : -1);
+        return;
+      }
 
       const key = e.key.toLowerCase();
       const preset = state.settings.shortcutPreset; // "modern" | "gmail"
@@ -119,7 +149,8 @@ export function useHotkeys() {
           void state.stepFlow("archive");
         } else if (key === "l" || key === "b") {
           e.preventDefault();
-          void state.stepFlow("snooze", Date.now() + 3_600_000);
+          // Opens the snooze times with the last one picked ready: L then Enter.
+          if (!state.flowActionPending) requestSnoozeChoices("thread");
         } else if (e.key === "Backspace" || e.key === "Delete") {
           e.preventDefault();
           if (!state.flowActionPending) void state.mutateThreads([flowCurrent.id], "trash");
@@ -132,12 +163,18 @@ export function useHotkeys() {
         } else if (key === "t") {
           e.preventDefault();
           window.dispatchEvent(new Event("waftmail:toggle-translate"));
+        } else if (key === "i" && !e.shiftKey) {
+          e.preventDefault();
+          window.dispatchEvent(new Event("waftmail:ai-reply"));
         } else if (key === "u" || (preset === "gmail" && e.shiftKey && key === "i")) {
           e.preventDefault();
           void state.mutateThreads(
             [flowCurrent.id],
             flowCurrent.isUnread ? "read" : "unread"
           );
+        } else if (key === "v" && !e.shiftKey) {
+          e.preventDefault();
+          state.openMovePicker([flowCurrent.id]);
         }
         return;
       }
@@ -159,6 +196,13 @@ export function useHotkeys() {
         e.preventDefault();
         const prev = threads[Math.max(0, curIdx - 1)];
         if (prev) void state.selectThread(prev.id);
+        return;
+      }
+
+      // X: tick or untick the open conversation, building a selection from the keyboard.
+      if (key === "x" && !e.shiftKey && inList && state.selectedThreadId) {
+        e.preventDefault();
+        state.toggleSelection(state.selectedThreadId);
         return;
       }
 
@@ -193,11 +237,19 @@ export function useHotkeys() {
       } else if (key === "t") {
         e.preventDefault();
         window.dispatchEvent(new Event("waftmail:toggle-translate"));
+      } else if (
+        key === "i" &&
+        !e.shiftKey &&
+        state.activeDetail?.summary.id === state.selectedThreadId
+      ) {
+        e.preventDefault();
+        window.dispatchEvent(new Event("waftmail:ai-reply"));
       } else if (key === "l" || key === "b") {
         e.preventDefault();
-        void state.mutateThreads(targetIds, "snooze", {
-          snoozeUntil: Date.now() + 3 * 3_600_000,
-        });
+        requestSnoozeChoices(state.selectedIds.length > 0 ? "selection" : "thread");
+      } else if (key === "v" && !e.shiftKey) {
+        e.preventDefault();
+        state.openMovePicker(targetIds);
       } else if (
         (key === "r" || key === "f" || (preset === "gmail" && key === "a")) &&
         state.activeDetail?.summary.id === state.selectedThreadId &&
@@ -211,5 +263,5 @@ export function useHotkeys() {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [paused]);
 }

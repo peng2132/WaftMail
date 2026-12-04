@@ -1,0 +1,947 @@
+import { uiDiagnostic, uiText, useUiLanguage } from "@/i18n";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { AnimatePresence, MotionConfig, motion } from "motion/react";
+import * as Popover from "@radix-ui/react-popover";
+import * as Tooltip from "@radix-ui/react-tooltip";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { useEditor, useEditorState, EditorContent } from "@tiptap/react";
+import StarterKit from "@tiptap/starter-kit";
+import Underline from "@tiptap/extension-underline";
+import Link from "@tiptap/extension-link";
+import Placeholder from "@tiptap/extension-placeholder";
+import TextAlign from "@tiptap/extension-text-align";
+import { TextStyle } from "@tiptap/extension-text-style";
+import Color from "@tiptap/extension-color";
+import {
+  Send,
+  Bold,
+  Italic,
+  Underline as UnderlineIcon,
+  List,
+  ListOrdered,
+  Paperclip,
+  Sparkles,
+  Wand2,
+  Check,
+  RotateCcw,
+  ChevronDown,
+  Save,
+} from "lucide-react";
+import { Toaster, toast } from "sonner";
+import { useWaftmailSelect, useWaftmailStore } from "@/store/useWaftmailStore";
+import { PressButton } from "@/components/motion/PressButton";
+import { SEND_SHORTCUT } from "@/components/KeyCap";
+import { AccountIcon } from "@/components/ProviderIcon";
+import { RecipientField } from "@/components/RecipientField";
+import { incompleteAddress, withPendingAddresses } from "@/lib/recipientAddresses";
+import { MailConfirmation } from "@/components/MailConfirmation";
+import { EASE_APPLE, TRANSITION_FAST } from "@/lib/motion";
+import { confirmMailAction } from "@/lib/mailConfirmation";
+import { composeWindowTitle, reportComposeFinished, requestSettings } from "@/lib/composeWindow";
+import { concernsRecipients, sendWarnings } from "@/lib/sendChecks";
+import { modelFlagsMissingAttachment } from "@/lib/triage";
+import { api } from "@/lib/tauri";
+import type {
+  AiPolishResponse,
+  ComposeAttachment,
+  ComposeDraft,
+  ComposeRequest,
+} from "@/types/mail";
+import { cn } from "@/lib/cn";
+
+const AI_POLISH_ACTIONS = [
+  { id: "polish", label: "润色优化" },
+  { id: "organize", label: "整理结构" },
+  { id: "shorter", label: "更简洁" },
+  { id: "longer", label: "更详尽" },
+  { id: "formal", label: "更专业" },
+  { id: "friendly", label: "更友好" },
+  { id: "grammar", label: "纠错排版" },
+  { id: "translate_en", label: "译英文" },
+  { id: "translate_zh", label: "译中文" },
+] as const;
+
+function readAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(reader.error);
+    reader.onload = () => {
+      const result = String(reader.result || "");
+      resolve(result.includes(",") ? result.split(",")[1] : "");
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+function draftFingerprint(req: ComposeRequest): string {
+  return JSON.stringify([
+    req.accountId,
+    req.to,
+    req.cc,
+    req.bcc,
+    req.subject,
+    req.htmlBody,
+    req.attachments.map((a) => [
+      a.filename,
+      a.stagedId ?? a.dataBase64.length,
+    ]),
+  ]);
+}
+
+const IS_MAC = typeof navigator !== "undefined" && /Mac/.test(navigator.platform);
+
+/** The page of a compose window: loads the draft it was opened for, then shows the window. */
+export function ComposeWindowRoot() {
+  useUiLanguage();
+  const [draft, setDraft] = useState<ComposeDraft | null>();
+
+  useEffect(() => {
+    let cancelled = false;
+    void Promise.all([
+      api.composeWindowDraft(),
+      useWaftmailStore.getState().loadComposeContext().catch(() => {
+        toast.error(uiText("无法读取设置，请稍后重试"));
+      }),
+    ])
+      .then(([opened]) => !cancelled && setDraft(opened))
+      .catch(() => !cancelled && setDraft(null));
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
+    if (draft === undefined) return;
+    const win = getCurrentWindow();
+    // A window with nothing to edit has no purpose; one with a draft appears once drawn.
+    if (draft === null) void win.destroy();
+    else void win.show().then(() => win.setFocus()).catch(() => {});
+  }, [draft]);
+
+  return (
+    <MotionConfig reducedMotion="user">
+      <Tooltip.Provider>
+        {draft && <ComposeWindow draft={draft} />}
+        <MailConfirmation />
+        <Toaster
+          position="bottom-right"
+          richColors
+          closeButton
+          toastOptions={{ style: { borderRadius: "12px", fontSize: "12.5px" } }}
+        />
+      </Tooltip.Provider>
+    </MotionConfig>
+  );
+}
+
+function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
+  const { accounts, aiConfig, settings } = useWaftmailSelect("accounts", "aiConfig", "settings");
+
+  const [accountId, setAccountId] = useState(compose.accountId);
+  const [fromPickerOpen, setFromPickerOpen] = useState(false);
+  const [toList, setToList] = useState<string[]>(compose.to);
+  const [toInput, setToInput] = useState("");
+  const [ccList, setCcList] = useState<string[]>(compose.cc);
+  const [ccInput, setCcInput] = useState("");
+  const [showCc, setShowCc] = useState(compose.cc.length > 0);
+  const [bccList, setBccList] = useState<string[]>(compose.bcc);
+  const [bccInput, setBccInput] = useState("");
+  const [showBcc, setShowBcc] = useState(compose.bcc.length > 0);
+  const [subject, setSubject] = useState(compose.subject);
+  const [attachments, setAttachments] = useState<ComposeAttachment[]>(
+    compose.attachments
+  );
+  const [aiOpen, setAiOpen] = useState(false);
+  const [aiPrompt, setAiPrompt] = useState("");
+  const [aiBusy, setAiBusy] = useState(false);
+  const [aiPreview, setAiPreview] = useState<AiPolishResponse | null>(null);
+  const [savingDraft, setSavingDraft] = useState(false);
+  const [revision, setRevision] = useState(0);
+  const [readingFiles, setReadingFiles] = useState(0);
+  const attachmentInput = useRef<HTMLInputElement>(null);
+  // A second click on Send while the decision model is being asked does nothing.
+  const checkingDraft = useRef(false);
+
+  const editor = useEditor({
+    extensions: [
+      StarterKit.configure({ link: false, underline: false }),
+      Underline,
+      Link.configure({ openOnClick: false }),
+      TextStyle,
+      Color,
+      TextAlign.configure({ types: ["heading", "paragraph"] }),
+      Placeholder.configure({ placeholder: uiText("输入正文内容…（支持 {0} 发送）", SEND_SHORTCUT) }),
+    ],
+    content: compose.htmlBody || "",
+    onUpdate: () => setRevision((n) => n + 1),
+  });
+  // The toolbar lights up the formats that apply at the caret. They are read after every
+  // editor transaction, and the window is drawn again only when one of them changes.
+  const activeFormats = useEditorState({
+    editor,
+    selector: ({ editor: current }) => ({
+      bold: current?.isActive("bold") ?? false,
+      italic: current?.isActive("italic") ?? false,
+      underline: current?.isActive("underline") ?? false,
+      bulletList: current?.isActive("bulletList") ?? false,
+      orderedList: current?.isActive("orderedList") ?? false,
+    }),
+  });
+
+  // With recipients already filled in (a reply), the caret starts at the top of the body;
+  // otherwise the recipient field has focus. A new document's selection already sits at the
+  // start, so focusing the view is enough: it changes nothing while the editor settles in.
+  useEffect(() => {
+    if (!editor || compose.to.length === 0) return;
+    const frame = window.requestAnimationFrame(() => {
+      if (!editor.isDestroyed) editor.view.focus();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [editor, compose.to.length]);
+
+  // Writing the document out as HTML and text is the costly part of the request. A
+  // ProseMirror document is never changed in place: the same document object is the same
+  // text, so it is written out again only when the editor holds a different one, not on
+  // every keystroke in the address and subject fields. The request below is rebuilt exactly
+  // when it was before (its dependency list is unchanged) and then takes the body from here.
+  const editorDocument = editor?.state.doc;
+  const body = useMemo(
+    () => ({
+      htmlBody: editor?.getHTML() ?? compose.htmlBody,
+      textBody: editor?.getText() ?? "",
+    }),
+    [editor, editorDocument, compose.htmlBody]
+  );
+  const request = useMemo<ComposeRequest>(
+    () => ({
+      accountId,
+      to: withPendingAddresses(toList, toInput),
+      cc: withPendingAddresses(ccList, ccInput),
+      bcc: withPendingAddresses(bccList, bccInput),
+      subject,
+      htmlBody: body.htmlBody,
+      textBody: body.textBody,
+      inReplyTo: compose.inReplyTo,
+      references: compose.references,
+      threadId: compose.threadId,
+      draftId: compose.draftId,
+      attachments,
+    }),
+    [
+      accountId,
+      toList,
+      toInput,
+      ccList,
+      ccInput,
+      bccList,
+      bccInput,
+      subject,
+      attachments,
+      editor,
+      revision,
+      compose.htmlBody,
+      compose.inReplyTo,
+      compose.references,
+      compose.threadId,
+      compose.draftId,
+    ]
+  );
+  const latest = useRef(request);
+  latest.current = request;
+  // What the draft looked like when the window opened. Comparing content (not object
+  // identity) means opening and closing without typing never leaves a stray draft behind.
+  const initial = useRef<string | null>(null);
+  const timer = useRef<number | undefined>(undefined);
+  const saves = useRef<Promise<unknown>>(Promise.resolve());
+  const submitting = useRef(false);
+  const dirty = useRef(false);
+  const persist = (notify: boolean) => {
+    const value = latest.current;
+    saves.current = saves.current
+      .catch(() => undefined)
+      .then(() => api.saveDraft(value, notify));
+    return saves.current;
+  };
+
+  useEffect(() => {
+    if (!editor) return;
+    const fingerprint = draftFingerprint(request);
+    if (initial.current === null) initial.current = fingerprint;
+    if ((!dirty.current && initial.current === fingerprint) || submitting.current) return;
+    dirty.current = true;
+    // Each save ships the attachments along; give large ones a longer quiet period.
+    const attachmentChars = request.attachments.reduce(
+      (sum, a) => sum + a.dataBase64.length,
+      0
+    );
+    timer.current = window.setTimeout(
+      () => void persist(false).catch((e) => toast.error(uiDiagnostic(e))),
+      attachmentChars > 1_000_000 ? 1500 : 350
+    );
+    return () => window.clearTimeout(timer.current);
+  }, [request, editor]);
+
+  const filesInProgress = useRef(0);
+  filesInProgress.current = readingFiles;
+  const changed = () =>
+    dirty.current || (initial.current !== null && draftFingerprint(latest.current) !== initial.current);
+
+  // Closing the window (its close button, ⌘W, or an update restart) keeps what was written.
+  useEffect(() => {
+    const win = getCurrentWindow();
+    let stopped = false;
+    let unlisten: (() => void) | undefined;
+    void win
+      .onCloseRequested(async (event) => {
+        if (filesInProgress.current) {
+          event.preventDefault();
+          toast.info(uiText("附件正在读取，请稍后关闭窗口"));
+          return;
+        }
+        if (submitting.current) {
+          event.preventDefault();
+          return;
+        }
+        if (!changed()) return;
+        event.preventDefault();
+        submitting.current = true;
+        try {
+          window.clearTimeout(timer.current);
+          await persist(true);
+          await win.destroy();
+        } catch (e) {
+          toast.error(uiDiagnostic(e));
+        } finally {
+          submitting.current = false;
+        }
+      })
+      .then((off) => {
+        if (stopped) off();
+        else unlisten = off;
+      })
+      .catch(() => {});
+    return () => {
+      stopped = true;
+      unlisten?.();
+    };
+  }, []);
+
+  // Name the window after the message, as it reads in the Window menu and when switching windows.
+  useEffect(() => {
+    const title = subject.trim() || composeWindowTitle(compose.mode);
+    const timer = window.setTimeout(() => void getCurrentWindow().setTitle(title).catch(() => {}), 250);
+    return () => window.clearTimeout(timer);
+  }, [subject, compose.mode]);
+
+  const runAiPolish = async (action: string, customInstruction = aiPrompt) => {
+    if (!aiConfig?.enabled) {
+      toast.info(uiText("请先在「设置 → AI 助手」启用并配置模型"));
+      void requestSettings("ai");
+      return;
+    }
+    const draftText = editor?.getText().trim() || "";
+    if (!draftText && !customInstruction.trim()) {
+      toast.info(uiText("请先输入几句想法，或直接在下方输入 AI 协作指令"));
+      return;
+    }
+    setAiBusy(true);
+    try {
+      const res = await api.aiPolishDraft({
+        subject,
+        draftText,
+        action,
+        customInstruction: customInstruction.trim(),
+        tone: "professional",
+      });
+      setAiPreview(res);
+    } catch (e) {
+      toast.error(uiDiagnostic(e));
+    } finally {
+      setAiBusy(false);
+    }
+  };
+
+  const applyAiPreview = (mode: "replace" | "append") => {
+    if (!aiPreview || !editor) return;
+    if (aiPreview.revisedSubject && mode === "replace") {
+      setSubject(aiPreview.revisedSubject);
+    }
+    if (mode === "replace") {
+      editor.commands.setContent(aiPreview.revisedHtml);
+    } else {
+      const current = editor.getHTML();
+      editor.commands.setContent(`${current}${aiPreview.revisedHtml}`);
+    }
+    setAiPreview(null);
+    setAiPrompt("");
+    toast.success(mode === "replace" ? uiText("已应用 AI 优化结果") : uiText("已追加到正文末尾"));
+  };
+
+  const handleAttachFile = async (files: FileList | null) => {
+    if (!files) return;
+    for (const file of Array.from(files)) {
+      if (file.size > 20 * 1024 * 1024) {
+        toast.error(uiText("附件 {0} 超过 20 MB 限制", file.name));
+        continue;
+      }
+      setReadingFiles((n) => n + 1);
+      void readAsBase64(file)
+        .then(async (b64) => {
+          const base = {
+            filename: file.name,
+            mimeType: file.type || "application/octet-stream",
+          };
+          try {
+            // Hand the bytes over once. From here on the draft only carries a token, so
+            // autosave no longer ships the whole file on every pause in typing.
+            const staged = await api.stageAttachment(b64);
+            setAttachments((prev) => [
+              ...prev,
+              { ...base, dataBase64: "", stagedId: staged.stagedId, size: staged.size },
+            ]);
+          } catch {
+            // Staging is an optimisation; the attachment still travels inline without it.
+            setAttachments((prev) => [...prev, { ...base, dataBase64: b64 }]);
+          }
+        })
+        .catch(() => toast.error(uiText("附件读取失败，请重新选择")))
+        .finally(() => setReadingFiles((n) => n - 1));
+    }
+  };
+
+  const handleSend = async () => {
+    if (submitting.current || checkingDraft.current || readingFiles) return;
+    const incomplete = [...request.to, ...request.cc, ...request.bcc].find(incompleteAddress);
+    if (incomplete) {
+      toast.error(uiText("请核对收件地址「{0}」", incomplete));
+      return;
+    }
+    if (request.to.length + request.cc.length + request.bcc.length === 0) {
+      toast.error(uiText("请至少填写一位收件人"));
+      return;
+    }
+
+    const htmlBody = editor?.getHTML() || "";
+    const textBody = editor?.getText() || "";
+
+    // One confirmation at most, and only when something is worth a second look; a plain
+    // reply goes straight into the undo-send window.
+    const accountEmail = (id: string) => accounts.find((a) => a.id === id)?.email ?? id;
+    const warnings = sendWarnings({
+      opened: {
+        accountId: compose.accountId,
+        to: compose.to,
+        cc: compose.cc,
+        bcc: compose.bcc,
+        replyNotice: compose.replyNotice,
+        isReply: compose.mode === "reply" || compose.mode === "replyAll" || compose.inReplyTo != null,
+      },
+      sending: {
+        accountId: request.accountId,
+        to: request.to,
+        cc: request.cc,
+        bcc: request.bcc,
+        subject,
+        text: textBody,
+        attachmentCount: attachments.length,
+      },
+      accountEmail,
+    });
+
+    // The keyword check only knows a few words for "attached". With a decision model
+    // turned on, it is asked whether the draft speaks of an attachment at all. It answers
+    // within moments or not at all, and no answer never holds the message back.
+    const alreadyWarned = warnings.some((w) => w.kind === "missingAttachment");
+    if (attachments.length === 0 && !alreadyWarned && textBody.trim()) {
+      checkingDraft.current = true;
+      const probability = await api.decisionCheckDraft(subject, textBody).catch(() => null);
+      checkingDraft.current = false;
+      if (submitting.current) return;
+      if (latest.current !== request && draftFingerprint(latest.current) !== draftFingerprint(request)) {
+        toast.info(uiText("草稿已更改，请核对后重新发送。"));
+        return;
+      }
+      if (modelFlagsMissingAttachment(probability, attachments.length, alreadyWarned)) {
+        warnings.push({ kind: "missingAttachment" });
+      }
+    }
+
+    if (warnings.length) {
+      const recipients = concernsRecipients(warnings);
+      const rows = [
+        { label: uiText("发件账号"), value: accountEmail(request.accountId) },
+        { label: uiText("收件人"), value: request.to.join("\n") },
+        { label: uiText("抄送"), value: request.cc.join("\n") },
+        { label: uiText("密送"), value: request.bcc.join("\n") },
+      ].filter((row) => row.value);
+      const reason = warnings
+        .map((w) =>
+          w.kind === "replyNotice"
+            ? w.text
+            : w.kind === "accountChanged"
+            ? uiText("发件账号从 {0} 改成了 {1}。", w.from, w.to)
+            : w.kind === "lookalike"
+            ? uiText("{0} 和这封邮件里的 {1} 很像，请确认没有输错。", w.address, w.similarTo)
+            : w.kind === "missingAttachment"
+            ? uiText("正文提到了附件，但还没有添加文件。")
+            : uiText("邮件主题是空的。")
+        )
+        .join("\n");
+      const accepted = await confirmMailAction({
+        title: recipients ? uiText("确认回复收件人") : uiText("确认发送这封邮件？"),
+        reason,
+        rows,
+        cancel: uiText("返回编辑"),
+        accept: uiText("确认发送"),
+      });
+      if (!accepted) return;
+    }
+    submitting.current = true;
+    setSavingDraft(true);
+    window.clearTimeout(timer.current);
+    try {
+      await saves.current.catch(() => undefined);
+      const delaySeconds = settings.sendDelaySeconds;
+      const deliveryId = await api.queueDelivery(
+        { ...request, subject: subject.trim() || uiText("(无主题)"), htmlBody, textBody },
+        delaySeconds
+      );
+      // The main window offers the undo and archives the conversation if asked to.
+      await reportComposeFinished({
+        kind: "sent",
+        deliveryId,
+        delaySeconds,
+        isReply: compose.mode === "reply" || compose.mode === "replyAll",
+        threadId: request.threadId ?? null,
+      }).catch(() => {});
+      await getCurrentWindow().destroy();
+    } catch (e) {
+      toast.error(uiDiagnostic(e));
+      submitting.current = false;
+      setSavingDraft(false);
+    }
+  };
+
+  const handleSaveDraft = async () => {
+    if (submitting.current || readingFiles) return;
+    submitting.current = true;
+    setSavingDraft(true);
+    window.clearTimeout(timer.current);
+    try {
+      await persist(true);
+      await reportComposeFinished({ kind: "saved" }).catch(() => {});
+      await getCurrentWindow().destroy();
+    } catch (e) {
+      toast.error(uiDiagnostic(e));
+      submitting.current = false;
+      setSavingDraft(false);
+    }
+  };
+
+  const activeAccount = accounts.find((a) => a.id === accountId) ?? accounts[0];
+
+  return (
+    <div
+      onKeyDown={(e) => {
+        if (!e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229 && (e.metaKey || e.ctrlKey) && e.key === "Enter") {
+          e.preventDefault();
+          void handleSend();
+        }
+      }}
+      className="h-screen w-screen flex flex-col overflow-hidden bg-[var(--waftmail-surface-elevated)] text-[var(--waftmail-ink)]"
+    >
+      {/* Title bar: drag to move the window; the system close / minimise / zoom buttons sit on the left on Mac */}
+      <div
+        data-tauri-drag-region
+        className={cn(
+          "h-[52px] shrink-0 pr-4 flex items-center border-b border-[var(--waftmail-border-subtle)] bg-[var(--waftmail-list-bg)]",
+          IS_MAC ? "pl-[84px]" : "pl-4"
+        )}
+      >
+        <span className="pointer-events-none truncate text-[13px] font-semibold text-[var(--waftmail-ink)]">
+          {composeWindowTitle(compose.mode)}
+        </span>
+      </div>
+
+      {compose.replyNotice && <p className="px-4 pt-2 text-xs text-[var(--waftmail-amber)]">{compose.replyNotice}</p>}
+      {/* Addressing Rows */}
+      <div className="max-h-[48vh] shrink-0 overflow-y-auto waftmail-scroll px-4 py-1.5 divide-y divide-[var(--waftmail-border-subtle)] border-b border-[var(--waftmail-border-subtle)] text-[12.5px]">
+        <div className="flex items-center gap-2 py-1.5">
+          <span className="w-12 text-[var(--waftmail-ink-3)]">{uiText("发件人")}</span>
+          <Popover.Root open={fromPickerOpen} onOpenChange={setFromPickerOpen}>
+            <Popover.Trigger asChild>
+              <button
+                type="button"
+                className="flex-1 flex items-center justify-between gap-2 rounded-md px-1.5 py-0.5 -ml-1.5 text-left hover:bg-[var(--waftmail-wash)] transition-colors cursor-default"
+              >
+                <span className="flex items-center gap-2 min-w-0">
+                  {activeAccount && (
+                    <AccountIcon account={activeAccount} size={14} />
+                  )}
+                  <span className="truncate text-[var(--waftmail-ink)]">
+                    {activeAccount
+                      ? `${activeAccount.displayName} <${activeAccount.email}>`
+                      : uiText("选择发件账号")}
+                  </span>
+                </span>
+                <ChevronDown className="w-3.5 h-3.5 text-[var(--waftmail-ink-3)] shrink-0" />
+              </button>
+            </Popover.Trigger>
+            <Popover.Portal>
+              <Popover.Content
+                align="start"
+                sideOffset={4}
+                className="waftmail-popover-content z-[250] w-72 rounded-xl border border-[var(--waftmail-border-strong)] bg-[var(--waftmail-surface-elevated)] p-1 shadow-[var(--waftmail-modal-shadow)]"
+              >
+                {accounts.map((a) => (
+                  <button
+                    key={a.id}
+                    type="button"
+                    onClick={() => {
+                      setAccountId(a.id);
+                      setFromPickerOpen(false);
+                    }}
+                    className="w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--waftmail-wash)] cursor-default"
+                  >
+                    <AccountIcon account={a} size={15} />
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-[12px] font-medium text-[var(--waftmail-ink)]">
+                        {a.displayName}
+                      </div>
+                      <div className="truncate text-[11px] text-[var(--waftmail-ink-3)]">
+                        {a.email}
+                      </div>
+                    </div>
+                    {a.id === accountId && (
+                      <Check className="w-3.5 h-3.5 text-[var(--waftmail-accent)]" />
+                    )}
+                  </button>
+                ))}
+              </Popover.Content>
+            </Popover.Portal>
+          </Popover.Root>
+        </div>
+
+        <RecipientField label={uiText("收件人")} addresses={toList} input={toInput}
+          setAddresses={setToList} setInput={setToInput} autoFocus={compose.to.length === 0}>
+          <div className="flex items-center gap-2 shrink-0">
+            {!showCc && (
+              <button
+                type="button"
+                onClick={() => setShowCc(true)}
+                className="text-[11.5px] text-[var(--waftmail-ink-3)] hover:text-[var(--waftmail-ink)]"
+              >
+                {uiText("抄送")}
+              </button>
+            )}
+            {!showBcc && (
+              <button
+                type="button"
+                onClick={() => setShowBcc(true)}
+                className="text-[11.5px] text-[var(--waftmail-ink-3)] hover:text-[var(--waftmail-ink)]"
+              >
+                {uiText("密送")}
+              </button>
+            )}
+          </div>
+        </RecipientField>
+        {showCc && <RecipientField label={uiText("抄送")} addresses={ccList} input={ccInput}
+          setAddresses={setCcList} setInput={setCcInput} autoFocus={compose.cc.length === 0} />}
+        {showBcc && <RecipientField label={uiText("密送")} addresses={bccList} input={bccInput}
+          setAddresses={setBccList} setInput={setBccInput} autoFocus={compose.bcc.length === 0} />}
+
+        <div className="flex items-center gap-2 py-1.5">
+          <span className="w-12 text-[var(--waftmail-ink-3)]">{uiText("主题")}</span>
+          <input
+            value={subject}
+            onChange={(e) => setSubject(e.target.value)}
+            placeholder={uiText("邮件主题")}
+            className="flex-1 bg-transparent text-[13px] font-medium text-[var(--waftmail-ink)] outline-none"
+          />
+        </div>
+      </div>
+
+      {/* Body */}
+      <div className="flex-1 overflow-y-auto waftmail-scroll px-4 py-3 bg-[var(--waftmail-paper)]">
+        <EditorContent editor={editor} />
+      </div>
+
+      {/* Attachments Strip */}
+      <AnimatePresence initial={false}>
+        {attachments.length > 0 && (
+          <motion.div
+            initial={{ opacity: 0, height: 0 }}
+            animate={{ opacity: 1, height: "auto" }}
+            exit={{ opacity: 0, height: 0 }}
+            transition={{ duration: 0.15, ease: EASE_APPLE }}
+            className="overflow-hidden border-t border-[var(--waftmail-border-subtle)]"
+          >
+            <div className="px-4 py-1.5 flex flex-wrap gap-1.5">
+              {attachments.map((att, idx) => (
+                <span
+                  key={`${att.filename}-${idx}`}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--waftmail-border)] bg-[var(--waftmail-wash)] px-2 py-1 text-[11.5px]"
+                >
+                  <Paperclip className="w-3 h-3" />
+                  <span>{att.filename}</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setAttachments((prev) =>
+                        prev.filter((_, i) => i !== idx)
+                      )
+                    }
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Collapsible AI Co-Writing & Polishing Drawer */}
+      <AnimatePresence initial={false}>
+        {aiOpen && (
+          <motion.div
+            key="compose-ai-drawer"
+            initial={{ opacity: 0, height: 0 }}
+            animate={{ opacity: 1, height: "auto" }}
+            exit={{ opacity: 0, height: 0 }}
+            transition={{ duration: 0.16, ease: EASE_APPLE }}
+            className="overflow-hidden border-t border-[var(--waftmail-border-subtle)] bg-[var(--waftmail-list-bg)]"
+          >
+            <div className="px-3.5 py-2.5 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--waftmail-ink)]">
+                  <Sparkles className="w-3.5 h-3.5 text-[var(--waftmail-accent)]" />
+                  <span>{uiText("AI 协同整理与润色")}</span>
+                </div>
+                {!aiConfig?.enabled && (
+                  <button
+                    type="button"
+                    onClick={() => void requestSettings("ai")}
+                    className="text-[11px] font-medium text-[var(--waftmail-accent-text)] hover:underline cursor-default"
+                  >
+                    {uiText("配置 AI 模型 →")}
+                  </button>
+                )}
+              </div>
+
+              {/* Quick Polish Chips */}
+              <div className="flex flex-wrap gap-1">
+                {AI_POLISH_ACTIONS.map((act) => (
+                  <button
+                    key={act.id}
+                    type="button"
+                    disabled={aiBusy}
+                    onClick={() => void runAiPolish(act.id)}
+                    className="rounded-full border border-[var(--waftmail-border-subtle)] bg-[var(--waftmail-surface)] hover:bg-[var(--waftmail-wash-strong)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--waftmail-ink-2)] hover:text-[var(--waftmail-ink)] transition-colors press-scale cursor-default disabled:opacity-50"
+                  >
+                    {uiText(act.label)}
+                  </button>
+                ))}
+              </div>
+
+              {/* Custom Collaborative Instruction */}
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void runAiPolish("custom", aiPrompt);
+                }}
+                className="flex items-center gap-1.5 rounded-xl border border-[var(--waftmail-border)] bg-[var(--waftmail-paper)] px-2.5 py-1"
+              >
+                <Wand2 className="w-3.5 h-3.5 text-[var(--waftmail-ink-3)] shrink-0" />
+                <input
+                  value={aiPrompt}
+                  onChange={(e) => setAiPrompt(e.target.value)}
+                  disabled={aiBusy}
+                  placeholder={uiText("告诉 AI 怎么一起改写，例如：语气更委婉，加上周五前给答复…")}
+                  className="flex-1 bg-transparent text-[12px] text-[var(--waftmail-ink)] outline-none placeholder:text-[var(--waftmail-ink-3)]"
+                />
+                <PressButton
+                  type="submit"
+                  variant="primary"
+                  size="sm"
+                  disabled={aiBusy || !aiPrompt.trim()}
+                  className="h-6 rounded-lg px-2.5 text-[11px]"
+                >
+                  {aiBusy ? uiText("生成中…") : uiText("执行")}
+                </PressButton>
+              </form>
+
+              {/* AI Preview Diff/Suggestion Sheet */}
+              <AnimatePresence initial={false}>
+                {aiPreview && (
+                  <motion.div
+                    key="ai-preview"
+                    initial={{ opacity: 0, y: 4 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: 2 }}
+                    transition={TRANSITION_FAST}
+                    className="rounded-xl border border-[var(--waftmail-border-strong)] bg-[var(--waftmail-paper)] p-3 space-y-2 shadow-[var(--waftmail-shadow-sm)]"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="font-medium text-[var(--waftmail-accent-text)]">
+                        {aiPreview.changeSummary}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setAiPreview(null)}
+                        className="text-[var(--waftmail-ink-3)] hover:text-[var(--waftmail-ink)] cursor-default"
+                      >
+                        {uiText("关闭预览")}
+                      </button>
+                    </div>
+
+                    {aiPreview.revisedSubject && (
+                      <div className="text-[11.5px] font-medium text-[var(--waftmail-ink)] bg-[var(--waftmail-wash)] rounded-md px-2 py-1">
+                        {uiText("建议主题：{0}", aiPreview.revisedSubject)}
+                      </div>
+                    )}
+
+                    <div className="max-h-36 overflow-y-auto waftmail-scroll text-[12.5px] leading-relaxed text-[var(--waftmail-ink)] whitespace-pre-wrap waftmail-selectable">
+                      {aiPreview.revisedText}
+                    </div>
+
+                    <div className="flex items-center justify-end gap-1.5 pt-1">
+                      <PressButton
+                        size="sm"
+                        onClick={() => void runAiPolish("custom", aiPrompt || uiText("再换个说法润色"))}
+                        disabled={aiBusy}
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        <span>{uiText("换一版")}</span>
+                      </PressButton>
+                      <PressButton
+                        size="sm"
+                        variant="subtle"
+                        onClick={() => applyAiPreview("append")}
+                      >
+                        {uiText("追加到正文")}
+                      </PressButton>
+                      <PressButton
+                        size="sm"
+                        variant="primary"
+                        onClick={() => applyAiPreview("replace")}
+                      >
+                        <Check className="w-3 h-3" />
+                        <span>{uiText("采用替换")}</span>
+                      </PressButton>
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Formatting & Send Toolbar */}
+      <div className="px-3 py-2 border-t border-[var(--waftmail-border-subtle)] flex flex-wrap items-center gap-2 bg-[var(--waftmail-list-bg)]">
+        <div className="flex items-center gap-0.5 whitespace-nowrap">
+          <PressButton
+            size="icon"
+            tooltip={uiText("粗体")}
+            aria-pressed={activeFormats?.bold ?? false}
+            onClick={() => editor?.chain().focus().toggleBold().run()}
+            className="aria-pressed:bg-[var(--waftmail-wash-strong)]"
+          >
+            <Bold className="w-3.5 h-3.5" />
+          </PressButton>
+          <PressButton
+            size="icon"
+            tooltip={uiText("斜体")}
+            aria-pressed={activeFormats?.italic ?? false}
+            onClick={() => editor?.chain().focus().toggleItalic().run()}
+            className="aria-pressed:bg-[var(--waftmail-wash-strong)]"
+          >
+            <Italic className="w-3.5 h-3.5" />
+          </PressButton>
+          <PressButton
+            size="icon"
+            tooltip={uiText("下划线")}
+            aria-pressed={activeFormats?.underline ?? false}
+            onClick={() => editor?.chain().focus().toggleUnderline().run()}
+            className="aria-pressed:bg-[var(--waftmail-wash-strong)]"
+          >
+            <UnderlineIcon className="w-3.5 h-3.5" />
+          </PressButton>
+          <PressButton
+            size="icon"
+            tooltip={uiText("项目符号列表")}
+            aria-pressed={activeFormats?.bulletList ?? false}
+            onClick={() => editor?.chain().focus().toggleBulletList().run()}
+            className="aria-pressed:bg-[var(--waftmail-wash-strong)]"
+          >
+            <List className="w-3.5 h-3.5" />
+          </PressButton>
+          <PressButton
+            size="icon"
+            tooltip={uiText("编号列表")}
+            aria-pressed={activeFormats?.orderedList ?? false}
+            onClick={() =>
+              editor?.chain().focus().toggleOrderedList().run()
+            }
+            className="aria-pressed:bg-[var(--waftmail-wash-strong)]"
+          >
+            <ListOrdered className="w-3.5 h-3.5" />
+          </PressButton>
+
+          <PressButton size="icon" tooltip={uiText("添加附件")} onClick={() => attachmentInput.current?.click()}>
+            <Paperclip className="w-3.5 h-3.5" />
+          </PressButton>
+          <input
+            ref={attachmentInput}
+            type="file"
+            multiple
+            hidden
+            onChange={(event) => {
+              void handleAttachFile(event.currentTarget.files);
+              event.currentTarget.value = "";
+            }}
+          />
+
+          <div className="mx-1 h-3.5 w-px bg-[var(--waftmail-border)]" />
+
+          <PressButton
+            size="sm"
+            onClick={() => setAiOpen((v) => !v)}
+            className={cn(
+              "rounded-full px-2.5 text-[11.5px]",
+              aiOpen
+                ? "bg-[var(--waftmail-accent-soft)] text-[var(--waftmail-accent-text)]"
+                : "text-[var(--waftmail-ink-2)] hover:text-[var(--waftmail-ink)]"
+            )}
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>{uiText("AI 润色整理")}</span>
+          </PressButton>
+        </div>
+
+        <div className="ml-auto flex items-center gap-1.5 whitespace-nowrap">
+          <PressButton
+            variant="ghost"
+            size="sm"
+            tooltip={uiText("保存草稿")}
+            disabled={savingDraft || readingFiles > 0}
+            onClick={() => void handleSaveDraft()}
+            className="rounded-full text-[var(--waftmail-ink-2)]"
+          >
+            <Save className="w-3.5 h-3.5" />
+            <span>{savingDraft ? uiText("保存中…") : uiText("存草稿")}</span>
+          </PressButton>
+
+          <PressButton
+            variant="primary"
+            size="md"
+            onClick={() => void handleSend()}
+            className="rounded-full px-4"
+          >
+            <Send className="w-3.5 h-3.5" />
+            <span>{uiText("发送 ({0})", SEND_SHORTCUT)}</span>
+          </PressButton>
+        </div>
+      </div>
+    </div>
+  );
+}

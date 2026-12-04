@@ -1,3 +1,7 @@
+import { getUiLanguage, uiText } from "@/i18n";
+import type { UiLanguage } from "@/i18n/languages";
+import type { SaveTranslationConfigRequest, TranslationConfig } from "@/types/mail";
+
 export interface TranslationLanguageOption {
   code: string;
   label: string;
@@ -24,31 +28,55 @@ export const TRANSLATION_LANGUAGES: TranslationLanguageOption[] = [
   { code: "ca", label: "Català（加泰罗尼亚语）", shortLabel: "加泰" },
 ];
 
+/** The translation language that matches an interface language. */
+export function interfaceTranslationTarget(language: UiLanguage): string {
+  return language === "zh-Hant" ? "zh-TW" : language;
+}
+
+/** The chosen target, or the interface language while none is chosen (empty or "auto"). */
+export function resolveTranslationTarget(
+  target: string | null | undefined,
+  language: UiLanguage
+): string {
+  const chosen = target?.trim();
+  return chosen && chosen !== "auto" ? chosen : interfaceTranslationTarget(language);
+}
+
 export function languageLabel(code?: string | null): string {
-  if (!code) return "外语";
+  if (!code) return uiText("外语");
+  const locale = getUiLanguage();
+  if (locale !== "zh-CN") {
+    try {
+      // Name the Chinese targets by script ("Traditional Chinese"), not by region.
+      const tag = code === "zh-CN" ? "zh-Hans" : code === "zh-TW" ? "zh-Hant" : code;
+      return new Intl.DisplayNames([locale], { type: "language" }).of(tag) ?? code;
+    } catch {
+      return code;
+    }
+  }
   const lower = code.toLowerCase();
   const exact = TRANSLATION_LANGUAGES.find((l) => l.code.toLowerCase() === lower);
   if (exact) return exact.label;
-  if (lower.startsWith("zh-tw") || lower.startsWith("zh-hant")) return "繁體中文";
-  if (lower.startsWith("zh")) return "中文";
-  if (lower.startsWith("en")) return "英语";
-  if (lower.startsWith("ja")) return "日语";
-  if (lower.startsWith("ko")) return "韩语";
+  if (lower.startsWith("zh-tw") || lower.startsWith("zh-hant")) return uiText("繁體中文");
+  if (lower.startsWith("zh")) return uiText("中文");
+  if (lower.startsWith("en")) return uiText("英语");
+  if (lower.startsWith("ja")) return uiText("日语");
+  if (lower.startsWith("ko")) return uiText("韩语");
   return code;
 }
 
 export function providerLabel(provider?: string | null): string {
   switch (provider) {
     case "ai":
-      return "AI 助手";
+      return uiText("AI 助手");
     case "deepl":
       return "DeepL";
     case "microsoft":
-      return "微软翻译";
+      return uiText("微软翻译");
     case "custom_llm":
-      return "自定义 AI 翻译";
+      return uiText("自定义 AI 翻译");
     default:
-      return "Google 翻译";
+      return uiText("Google 翻译");
   }
 }
 
@@ -510,4 +538,22 @@ export function restoreDocumentTranslation(doc: Document): boolean {
   }
   translatedStateByDoc.delete(doc);
   return true;
+}
+
+/** A save request that keeps everything already configured, including the stored key. */
+export function translationConfigRequest(
+  config: TranslationConfig,
+  change: Partial<SaveTranslationConfigRequest> = {}
+): SaveTranslationConfigRequest {
+  return {
+    provider: config.provider,
+    targetLanguage: config.targetLanguage,
+    autoTranslate: config.autoTranslate,
+    deeplEndpoint: config.deeplEndpoint,
+    microsoftRegion: config.microsoftRegion || "global",
+    customBaseUrl: config.customBaseUrl,
+    customModel: config.customModel,
+    apiKey: null,
+    ...change,
+  };
 }

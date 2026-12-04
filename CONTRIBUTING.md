@@ -1,16 +1,20 @@
-# 贡献指南
+# Contributing to Waftmail
 
-欢迎报告问题、完善文档和提交代码。开发环境与运行方式见 [README](README.md)。邮箱、数据库和凭据相关改动遵循 [项目协作规则](AGENTS.md)。
+English · [简体中文](CONTRIBUTING.zh-CN.md)
 
-## 报告问题
+Bug reports, documentation improvements, and code contributions are welcome. See the [README](README.md) for setup and local development. For changes involving mail, the database, or credentials, follow the [project development rules (Chinese)](AGENTS.md).
 
-在 [Issues](https://github.com/peng2132/WaftMail/issues) 说明 WaftMail 版本、系统版本与架构、邮箱类型、重现步骤及预期结果。用示例地址和虚构邮件替换个人内容。安全问题通过 [私密渠道](SECURITY.md) 报告。
+## Reporting an issue
 
-## 提交 Pull Request
+Include the Waftmail version, operating system version and architecture, account type, steps to reproduce, and expected behavior. Use example addresses and synthetic messages in place of personal information. [GitHub Issues](https://github.com/peng2132/WaftMail/issues)
 
-1. 从最新的 `main` 建分支，或先 fork 仓库。每个 PR 围绕一个问题或功能。
-2. 根据 [测试要求](docs/testing.md) 运行受影响的检查，记录实际运行的平台、命令和结果。
-3. 在 PR 写明行为变化、验证结果及已知风险。界面改动附脱敏截图或录屏；数据迁移改动说明兼容性和恢复方式。
-4. 根据 CI 和审阅反馈调整改动。分支合并以 GitHub 上的 `verify` 检查和仓库规则为准。
+Report vulnerabilities privately through the channel described in the [Security Policy](SECURITY.md).
 
-贡献适用仓库的 [Apache License 2.0](LICENSE)。提交前确认有权贡献相关代码、素材和文档。
+## Opening a pull request
+
+1. Create a branch from the latest `main`, or fork the repository first. Keep each pull request focused on one issue or feature.
+2. Run the relevant checks and record the platforms tested, commands run, and results. [Testing requirements (Chinese)](docs/testing.md)
+3. Explain what changed, how you verified it, and any known risks. For interface changes, include a screenshot or recording with personal information removed. For data migrations, explain compatibility and how to recover data.
+4. Address CI failures and review feedback. Merging requires a passing `verify` check and compliance with the repository rules.
+
+Confirm that you have the right to contribute the code, assets, and documentation you submit. Contributions are covered by the [Apache License 2.0](LICENSE).

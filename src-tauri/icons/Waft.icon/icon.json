@@ -1,0 +1,23 @@
+{
+  "fill": {
+    "linear-gradient": [
+      "srgb:0.008,0.702,0.988,1.000",
+      "srgb:0.000,0.188,0.910,1.000"
+    ]
+  },
+  "groups": [
+    {
+      "layers": [
+        {
+          "glass": false,
+          "image-name": "Envelope.png",
+          "name": "Envelope"
+        }
+      ],
+      "specular": false
+    }
+  ],
+  "supported-platforms": {
+    "squares": "shared"
+  }
+}

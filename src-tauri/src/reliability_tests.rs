@@ -144,6 +144,221 @@ fn thread_cursor_preserves_order_and_filters_across_equal_dates() {
 }
 
 #[test]
+fn sent_rows_follow_the_last_outgoing_message_and_keep_the_conversation() {
+    let db = Database::open_in_memory().unwrap();
+    let account = account(&db);
+    let sent = db.upsert_folder(&account, "Sent", "Sent", "sent", None, 2).unwrap();
+    let inbox = db.upsert_folder(&account, "Inbox", "INBOX", "inbox", None, 1).unwrap();
+    let mut first = source(&account, &sent, 1, "outgoing-first");
+    first.is_sent = true;
+    first.is_unread = false;
+    first.in_inbox = false;
+    let first_id = db.upsert_message(first.clone()).unwrap();
+    let mut second = source(&account, &sent, 1, "outgoing-second");
+    second.remote_uid = Some(8);
+    second.id.push_str("-second");
+    second.is_sent = true;
+    second.is_unread = false;
+    second.date = 200;
+    second.in_inbox = false;
+    let second_id = db.upsert_message(second).unwrap();
+    let mut reply = source(&account, &inbox, 1, "incoming-reply");
+    reply.in_reply_to = first.rfc_message_id;
+    reply.date = 300;
+    assert_eq!(db.upsert_message(reply).unwrap(), first_id);
+
+    let list = |before| db.list_threads(Some(&account), "sent", None, false, false, 1, before).unwrap();
+    let page = list(None);
+    assert_eq!(page[0].id, second_id);
+    let cursor = ThreadCursor { last_date: page[0].last_date, id: page[0].id.clone() };
+    let next = list(Some(&cursor));
+    assert_eq!((next[0].id.as_str(), next[0].snippet.as_str(), next[0].last_date),
+        (first_id.as_str(), "outgoing-first", 100));
+    let unread = db.list_threads(Some(&account), "sent", None, true, false, 10, None).unwrap();
+    assert_eq!(unread.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), [first_id.as_str()]);
+    assert!(unread[0].is_unread);
+    assert_eq!(db.get_thread_detail(&first_id).unwrap().unwrap().messages.len(), 2);
+}
+
+#[test]
+fn gmail_imap_copies_share_a_display_row_without_losing_folder_uids() {
+    let db = Database::open_in_memory().unwrap();
+    let account = account(&db);
+    let inbox = db.upsert_folder(&account, "Inbox", "INBOX", "inbox", None, 1).unwrap();
+    let archive = db.upsert_folder(&account, "All Mail", "[Gmail]/All Mail", "archive", None, 2).unwrap();
+    let mut copy = source(&account, &archive, 1, "project-mail");
+    copy.provider_msg_id = Some("gmail-imap:18446744073709551615".into());
+    copy.in_inbox = false;
+    let thread = db.upsert_message(copy.clone()).unwrap();
+    let mut primary = source(&account, &inbox, 1, "project-mail");
+    primary.provider_msg_id = copy.provider_msg_id;
+    assert_eq!(db.upsert_message(primary.clone()).unwrap(), thread);
+
+    let result = db.get_thread_view(&thread, false).unwrap().unwrap();
+    assert_eq!(result.summary.message_count, 1);
+    assert_eq!(result.messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), [primary.id.as_str()]);
+    assert!(db.imap_flags(&inbox, 1).unwrap().contains_key(&7));
+    assert!(db.imap_flags(&archive, 1).unwrap().contains_key(&7));
+    let results = db.search_messages(&SearchRequest {
+        query: "project-mail".into(), account_id: Some(account),
+        only_unread: false, has_attachment: false, limit: Some(10),
+    }).unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].message_id, primary.id);
+}
+
+#[test]
+fn automatic_decisions_start_after_initial_sync_and_also_respect_the_enable_time() {
+    let dir = scratch();
+    let path = dir.join("decisions.sqlite");
+    let db = Database::open(&path).unwrap();
+    let account = crate::perf_tests::add_account(&db, "decisions");
+    let folder = db.upsert_folder(&account, "Inbox", "INBOX", "inbox", None, 1).unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    let enable_time = now - 2000;
+    let baseline = now - 1000;
+    for (uid, subject, date) in [(1, "old", now - 3000), (2, "initial", now - 1500), (3, "new", now - 500)] {
+        let mut mail = source(&account, &folder, 1, subject);
+        mail.id.push_str(subject);
+        mail.remote_uid = Some(uid);
+        mail.date = date;
+        db.upsert_message(mail).unwrap();
+    }
+    assert_eq!(db.triage_candidates(10, None).unwrap().len(), 3);
+    assert!(db.triage_candidates(10, Some(enable_time)).unwrap().is_empty());
+    raw.execute("UPDATE accounts SET decision_baseline_at=?1 WHERE id=?2", rusqlite::params![baseline, account]).unwrap();
+    let automatic = db.triage_candidates(10, Some(enable_time)).unwrap();
+    assert_eq!(automatic.iter().map(|mail| mail.subject.as_str()).collect::<Vec<_>>(), ["new"]);
+    assert!(db.triage_candidates(10, Some(now)).unwrap().is_empty());
+    drop((db, raw));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_version_seven_mailbox_keeps_older_sent_rows_and_forwarded_attachments() {
+    let dir = scratch();
+    let path = dir.join("sent-upgrade.sqlite");
+    let db = Database::open(&path).unwrap();
+    let account = account(&db);
+    let sent = db.upsert_folder(&account, "Sent", "Sent", "sent", None, 2).unwrap();
+    let mut message = source(&account, &sent, 1, "sent-archive");
+    message.is_sent = true;
+    message.in_inbox = false;
+    message.attachments.push(AttachmentInfo {
+        id: "unnamed-eml".into(), message_id: message.id.clone(), filename: "attachment.bin".into(),
+        mime_type: "message/rfc822".into(), size: 50, is_inline: false, content_id: None,
+        local_path: None, preview_data_url: None,
+    });
+    let thread = db.upsert_message(message).unwrap();
+    drop(db);
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch(
+        "DROP INDEX idx_threads_sent_account;
+         DROP INDEX idx_threads_sent_date;
+         ALTER TABLE threads DROP COLUMN last_sent_date;
+         ALTER TABLE threads DROP COLUMN last_sent_message_id;
+         ALTER TABLE accounts DROP COLUMN decision_baseline_at;
+         PRAGMA user_version=7;
+         CREATE TRIGGER interrupt_sent_upgrade BEFORE UPDATE OF is_sent ON threads
+         BEGIN SELECT RAISE(ABORT, 'interrupted sent upgrade'); END;",
+    ).unwrap();
+    assert!(Database::open(&path).is_err());
+    assert_eq!(
+        raw.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(),
+        7,
+    );
+    let added_columns: i64 = raw.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('threads')
+         WHERE name IN ('last_sent_message_id','last_sent_date')",
+        [],
+        |row| row.get(0),
+    ).unwrap();
+    assert_eq!(added_columns, 0);
+    raw.execute_batch("DROP TRIGGER interrupt_sent_upgrade;").unwrap();
+    drop(raw);
+    let db = Database::open(&path).unwrap();
+    let rows = db.list_threads(Some(&account), "sent", None, false, false, 10, None).unwrap();
+    assert_eq!(rows[0].id, thread);
+    assert_eq!(rows[0].subject, "sent-archive");
+    let detail = db.get_thread_detail(&thread).unwrap().unwrap();
+    assert_eq!(detail.messages[0].text_body, "sent-archive");
+    assert_eq!(db.get_attachment_for_open("unnamed-eml").unwrap().unwrap().0.filename, "message.eml");
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn upgrading_folders_preserves_mail_and_hidden_labels_survive_restart() {
+    let dir = scratch();
+    let path = dir.join("folder-upgrade.sqlite");
+    let db = Database::open(&path).unwrap();
+    let account = account(&db);
+    let system = db.upsert_folder(&account, "重要", "[Gmail]/Important", "label", None, 10).unwrap();
+    let label = db.upsert_folder(&account, "Old", "Old", "label", None, 10).unwrap();
+    let message = source(&account, &label, 7, "cached-message");
+    let message_id = message.id.clone();
+    db.upsert_message(message).unwrap();
+    drop(db);
+
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch(
+        "ALTER TABLE folders DROP COLUMN is_system;
+         ALTER TABLE folders DROP COLUMN is_hidden;
+         ALTER TABLE folders DROP COLUMN is_present;
+         UPDATE accounts SET provider='gmail' WHERE id='test-account';
+         PRAGMA user_version=8;
+         CREATE TRIGGER interrupt_folder_upgrade BEFORE UPDATE ON folders
+         BEGIN SELECT RAISE(ABORT, 'interrupted folder upgrade'); END;",
+    ).unwrap();
+    assert!(Database::open(&path).is_err());
+    let version = raw.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap();
+    assert_eq!(version, 8);
+    raw.execute("DROP TRIGGER interrupt_folder_upgrade", []).unwrap();
+    drop(raw);
+
+    let db = Database::open(&path).unwrap();
+    assert!(db.label_target(&system).unwrap().is_system);
+    assert!(db.set_folder_hidden(&label, true).is_err());
+    db.set_folder_hidden(&system, true).unwrap();
+    db.reconcile_imap_folders(&account, &["INBOX", "[Gmail]/Important"]).unwrap();
+    drop(db);
+
+    let db = Database::open(&path).unwrap();
+    let labels = db.list_folders(Some(&account)).unwrap();
+    assert!(labels.iter().any(|folder| folder.id == system && folder.is_hidden));
+    assert!(!labels.iter().any(|folder| folder.id == label));
+    assert!(db.remote_folder(&account, &label).unwrap().is_none());
+    assert!(db.get_message_for_security(&message_id).unwrap().is_some());
+    assert_eq!(db.upsert_folder(&account, "Old", "Old", "label", None, 10).unwrap(), label);
+    assert_eq!(db.remote_folder(&account, &label).unwrap().as_deref(), Some("Old"));
+    db.set_folder_hidden(&system, false).unwrap();
+    assert!(db.list_folders(Some(&account)).unwrap().iter().any(|folder| folder.id == system && !folder.is_hidden));
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn renamed_imap_folder_keeps_the_mail_and_queued_flag_change() {
+    let db = Database::open_in_memory().unwrap();
+    let account = account(&db);
+    let folder = db.upsert_folder(&account, "Old", "Projects/Old", "label", None, 10).unwrap();
+    let mail = source(&account, &folder, 17, "queued");
+    let mail_id = mail.id.clone();
+    let thread = db.upsert_message(mail).unwrap();
+    let op = db.mutate_threads(&ThreadMutationRequest {
+        thread_ids: vec![thread], action: "read".into(), target_folder_id: None, snooze_until: None,
+    }).unwrap().remove(0);
+    db.rename_imap_folders(&account, &[("Projects/Old".into(), "Projects/New".into(), "New".into())]).unwrap();
+    assert_eq!(db.imap_location(&mail_id).unwrap(), ("Projects/New".into(), 17, 7));
+    let queued = db.list_due_pending_ops(&account).unwrap().remove(0);
+    assert_eq!(queued.op_id, op.op_id);
+    let payload: crate::db::MutationOpPayload = serde_json::from_str(&queued.payload_json).unwrap();
+    assert_eq!(payload.remote_uids, [("Projects/New".into(), 7)]);
+    assert_eq!(payload.uid_validities, [("Projects/New".into(), 17)].into());
+}
+
+#[test]
 fn sync_changes_are_drained_once_and_include_folder_and_uid_removals() {
     let db = Database::open_in_memory().unwrap();
     let account = account(&db);
@@ -171,7 +386,7 @@ fn sync_changes_are_drained_once_and_include_folder_and_uid_removals() {
     assert!(checkpoint.account_changed && !checkpoint.folders_changed);
     assert!(checkpoint.thread_ids.unwrap().is_empty());
 
-    tracked.finish_imap_folder(&folder, 2, 1, &[], &[]).unwrap();
+    tracked.finish_imap_folder(&folder, 2, 1, &[], &[], &[]).unwrap();
     assert_eq!(tracked.take_sync_changes().unwrap().thread_ids.unwrap().into_iter().collect::<Vec<_>>(), [thread]);
     tracked.reconcile_provider_folders(&account, &[], ProviderKind::Gmail).unwrap();
     assert!(tracked.take_sync_changes().unwrap().folders_changed);
@@ -332,7 +547,7 @@ fn imap_folders_epochs_and_failed_upsert_keep_independent_messages() {
     let newer = db
         .upsert_message(source(&a, &inbox, 52, "replacement"))
         .unwrap();
-    db.finish_imap_folder(&inbox, 52, 8, &[], &[(7, (false, true, false))])
+    db.finish_imap_folder(&inbox, 52, 8, &[], &[(7, (false, true, false))], &[])
         .unwrap();
     assert!(db.get_thread_detail(&t1).unwrap().is_none());
     let now = db.get_thread_detail(&newer).unwrap().unwrap();
@@ -395,6 +610,94 @@ fn draft_reopen_undo_and_crash_recovery_preserve_addresses_and_attachments() {
 }
 
 #[test]
+fn new_settings_send_immediately_while_saved_undo_delays_are_retained() {
+    let db = Database::open_in_memory().unwrap();
+    let mut settings = db.get_settings().unwrap();
+    assert_eq!(settings.send_delay_seconds, 0);
+    assert!(settings.new_mail_notifications);
+    settings.send_delay_seconds = 10;
+    settings.new_mail_notifications = false;
+    db.save_settings(&settings).unwrap();
+    let saved = db.get_settings().unwrap();
+    assert_eq!(saved.send_delay_seconds, 10);
+    assert!(!saved.new_mail_notifications);
+    let mut legacy = serde_json::to_value(saved).unwrap();
+    legacy.as_object_mut().unwrap().remove("newMailNotifications");
+    let restored: crate::models::AppSettings = serde_json::from_value(legacy).unwrap();
+    assert_eq!(restored.send_delay_seconds, 10);
+    assert!(restored.new_mail_notifications);
+}
+
+#[test]
+fn incoming_notification_counts_only_new_unread_inbox_mail() {
+    let db = Database::open_in_memory().unwrap();
+    let account = account(&db);
+    let inbox = format!("{account}:inbox");
+    let initial = db.clone().track_new_inbox(None);
+    initial.upsert_message(source(&account, &inbox, 42, "initial")).unwrap();
+    assert_eq!(initial.take_new_inbox_count(), 0);
+
+    let tracked = db.track_sync_changes(&account).track_new_inbox(Some(200));
+    let input = |uid: i64, date: i64, subject: &str| {
+        let mut mail = source(&account, &inbox, 42, subject);
+        mail.remote_uid = Some(uid);
+        mail.id = format!("{account}:notification:{uid}");
+        mail.provider_msg_id = Some(format!("fixture:{uid}"));
+        mail.date = date;
+        mail
+    };
+    tracked.upsert_message(input(10, 199, "backfill")).unwrap();
+    let mut read = input(11, 201, "already-read");
+    read.is_unread = false;
+    tracked.upsert_message(read).unwrap();
+    let mut archived = input(12, 201, "archived");
+    archived.in_inbox = false;
+    tracked.upsert_message(archived).unwrap();
+    let mut junk = input(13, 201, "spam");
+    junk.is_spam = true;
+    tracked.upsert_message(junk).unwrap();
+    let new = input(14, 150, "new");
+    tracked.upsert_received_message(new.clone(), Some(201)).unwrap();
+    tracked.upsert_received_message(new, Some(201)).unwrap();
+    assert!(tracked.take_sync_changes().is_some());
+    assert_eq!(tracked.take_new_inbox_count(), 1);
+    assert_eq!(tracked.take_new_inbox_count(), 0);
+}
+
+#[test]
+fn contacts_csv_is_previewed_deduplicated_and_preserved_independently_of_mail() {
+    let db = Database::open_in_memory().unwrap();
+    let account = own_account(&db, "csv-test", ProviderKind::CustomImap, AuthMethod::Password).id;
+    let inbox = format!("{account}:inbox");
+    db.upsert_message(source(&account, &inbox, 42, "historical")).unwrap();
+    let csv = "\u{feff}First Name,Last Name,E-mail 1 - Value,E-mail 2 - Value\r\n\
+               \"小,张\",测试,Person@Example.test,alternate@example.test\r\n\
+               重复,,person@example.test,\r\n\
+               无效,,missing-domain,\r\n\
+               =1+2,,formula@example.test,\r\n";
+    let preview = db.preview_contact_import(csv).unwrap();
+    assert_eq!((preview.added, preview.duplicates, preview.invalid), (3, 1, 1));
+    assert!(db.suggest_contacts("person@").unwrap().is_empty());
+    let imported = db.import_contacts_csv(csv).unwrap();
+    assert_eq!(imported, preview);
+    assert_eq!(db.import_contacts_csv(csv).unwrap().added, 0);
+    let suggestion = db.suggest_contacts("person@").unwrap();
+    assert_eq!(suggestion.len(), 1);
+    assert_eq!(suggestion[0].name, "小,张 测试");
+    assert_eq!(suggestion[0].score, 0);
+    let export = String::from_utf8(db.export_contacts_csv().unwrap()).unwrap();
+    assert!(export.contains("historical@example.invalid"));
+    assert!(export.contains("'=1+2"));
+    let round_trip = Database::open_in_memory().unwrap();
+    assert_eq!(round_trip.import_contacts_csv(&export).unwrap().added, 4);
+    assert_eq!(round_trip.suggest_contacts("formula@").unwrap()[0].name, "=1+2");
+    db.delete_account(&account).unwrap();
+    assert_eq!(db.suggest_contacts("person@").unwrap().len(), 1);
+    assert!(!String::from_utf8(db.export_contacts_csv().unwrap()).unwrap().contains("historical@"));
+    assert!(db.import_contacts_csv("Notes\nnot a contact").is_err());
+}
+
+#[test]
 fn recipient_encodings_and_download_collision() {
     let q = req("test");
     let m = smtp::build_rfc5322_message("Sender", "sender@example.invalid", &q).unwrap();
@@ -427,6 +730,12 @@ fn recipient_encodings_and_download_collision() {
 async fn server(
     handler: impl Fn(&str, &str) -> (u16, Value) + Send + Sync + 'static,
 ) -> (String, tokio::task::JoinHandle<()>) {
+    provider_server(move |_, path, _, base| handler(path, base)).await
+}
+
+async fn provider_server(
+    handler: impl Fn(&str, &str, &[u8], &str) -> (u16, Value) + Send + Sync + 'static,
+) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let root = base.clone();
@@ -439,25 +748,181 @@ async fn server(
             tokio::spawn(async move {
                 let mut header = Vec::new();
                 let mut buf = [0; 1024];
-                while !header.windows(4).any(|x| x == b"\r\n\r\n") {
+                let header_end = loop {
+                    if let Some(end) = header.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                        break end + 4;
+                    }
                     let n = c.read(&mut buf).await.unwrap();
                     if n == 0 {
                         return;
                     }
                     header.extend_from_slice(&buf[..n]);
-                }
-                let request = String::from_utf8(header).unwrap();
-                let path = request.split_whitespace().nth(1).unwrap();
+                };
+                let request = std::str::from_utf8(&header[..header_end]).unwrap();
+                let mut command = request.split_whitespace();
+                let method = command.next().unwrap();
+                let path = command.next().unwrap();
                 assert!(request
                     .to_lowercase()
                     .contains("authorization: bearer fixture-token"));
-                let (status, data) = h(path, &root);
+                let content_length = request
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .map(|(_, value)| value.trim().parse::<usize>().unwrap())
+                    .unwrap_or(0);
+                // Closing a socket with an unread request body can reset the response on Windows.
+                let mut body = header[header_end..].to_vec();
+                let buffered = body.len();
+                if content_length > buffered {
+                    body.resize(content_length, 0);
+                    c.read_exact(&mut body[buffered..]).await.unwrap();
+                }
+                let (status, data) = h(method, path, &body[..content_length], &root);
                 let body = data.to_string();
                 c.write_all(format!("HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
             });
         }
     });
     (base, task)
+}
+
+#[tokio::test]
+async fn gmail_labels_use_stable_ids_and_refresh_removes_the_label_without_mail() {
+    let listed = Arc::new(Mutex::new(Some("Parent/Old".to_owned())));
+    let remote = listed.clone();
+    let (base, task) = provider_server(move |method, path, body, _| match (method, path) {
+        ("GET", "/labels") => {
+            let labels = remote.lock().unwrap().iter().map(|name| json!({
+                "id": "Label_child", "type": "user", "name": name,
+            })).collect::<Vec<_>>();
+            (200, json!({ "labels": labels }))
+        }
+        ("GET", "/labels/INBOX") => (200, json!({"id":"INBOX", "type":"system", "name":"INBOX"})),
+        ("GET", "/labels/Label_child") => (200, json!({"type":"user", "name":*remote.lock().unwrap()})),
+        ("PATCH", "/labels/Label_child") => {
+            let data: Value = serde_json::from_slice(body).unwrap();
+            assert_eq!(data, json!({"name":"Parent/New"}));
+            *remote.lock().unwrap() = Some("Parent/New".to_owned());
+            (200, data)
+        }
+        ("DELETE", "/labels/Label_child") => {
+            assert!(body.is_empty());
+            *remote.lock().unwrap() = None;
+            (200, json!({}))
+        }
+        ("GET", path) if path.starts_with("/history") => (200, json!({"historyId":"101"})),
+        _ => panic!("unexpected request {method} {path}"),
+    }).await;
+    let db = Database::open_in_memory().unwrap();
+    let a = account(&db);
+    db.set_sync_cursor(&a, "gmail_history", "100").unwrap();
+    let sync = || gmail::sync_gmail_at(&db, &a, "fixture-token", &base);
+    sync().await.unwrap();
+    let labels = || db.list_folders(Some(&a)).unwrap().into_iter().filter(|f| f.role == "label").collect::<Vec<_>>();
+    let original = labels().pop().unwrap();
+    let mut mail = source(&a, &format!("{a}:inbox"), 7, "labelled-mail");
+    mail.id = format!("{a}:gmail:fixture-mail");
+    let message_id = mail.id.clone();
+    mail.labels = vec!["Label_child".into()];
+    let thread = db.upsert_message(mail).unwrap();
+    assert_eq!(db.get_thread_detail(&thread).unwrap().unwrap().summary.labels, ["Label_child"]);
+    assert!(gmail::edit_label_at("fixture-token", "INBOX", None, &base).await.is_err());
+    assert_eq!(
+        gmail::edit_label_at("fixture-token", "Label_child", Some("New"), &base).await.unwrap(),
+        Some("Parent/New".into()),
+    );
+    sync().await.unwrap();
+    assert_eq!((labels()[0].id.as_str(), labels()[0].name.as_str()), (original.id.as_str(), "Parent/New"));
+    *listed.lock().unwrap() = Some("Parent/Web".into());
+    sync().await.unwrap();
+    assert_eq!(labels()[0].name, "Parent/Web");
+    assert!(gmail::edit_label_at("fixture-token", "Label_child", None, &base).await.unwrap().is_none());
+    sync().await.unwrap();
+    assert!(labels().is_empty());
+    assert!(db.get_message_for_security(&message_id).unwrap().is_some());
+    assert!(db.get_thread_detail(&thread).unwrap().unwrap().summary.labels.is_empty());
+    task.abort();
+}
+
+#[tokio::test]
+async fn graph_folder_edits_check_the_server_ids_of_system_folders() {
+    let (base, task) = provider_server(|method, path, body, _| match (method, path) {
+        ("GET", "/me/mailFolders/outbox?$select=id") => (200, json!({"id":"protected"})),
+        ("GET", path) if path.ends_with("?$select=id") => (404, json!({})),
+        ("PATCH", "/me/mailFolders/custom") => {
+            let data: Value = serde_json::from_slice(body).unwrap();
+            assert_eq!(data, json!({"displayName":"Project"}));
+            (200, data)
+        }
+        ("DELETE", "/me/mailFolders/custom") => (200, json!({})),
+        _ => panic!("unexpected request {method} {path}"),
+    }).await;
+    assert!(graph::edit_folder_at("fixture-token", "protected", None, &base).await.is_err());
+    assert_eq!(
+        graph::edit_folder_at("fixture-token", "custom", Some("Project"), &base).await.unwrap(),
+        Some("Project".into()),
+    );
+    assert!(graph::edit_folder_at("fixture-token", "custom", None, &base).await.unwrap().is_none());
+    task.abort();
+}
+
+#[tokio::test]
+async fn graph_inline_images_are_loaded_from_validated_attachment_metadata() {
+    let (base, task) = server(|path, _| match path {
+        "/me/messages/mail/attachments/inline" => (200, json!({
+            "contentId": "<fixture@example.invalid>", "contentType": "image/png", "contentBytes": "Zml4dHVyZQ=="
+        })),
+        "/me/messages/mail/attachments/other" => (200, json!({
+            "contentId": "other", "contentType": "text/html", "contentBytes": "Zml4dHVyZQ=="
+        })),
+        _ => (404, json!({})),
+    }).await;
+    let client = reqwest::Client::new();
+    let preview = graph::fetch_inline_image(&client, &base, "fixture-token", "mail", "inline").await.unwrap();
+    assert_eq!(preview, ("<fixture@example.invalid>".into(), "data:image/png;base64,Zml4dHVyZQ==".into()));
+    assert!(graph::fetch_inline_image(&client, &base, "fixture-token", "mail", "other").await.is_err());
+    task.abort();
+}
+
+#[test]
+fn outlook_inline_preview_survives_a_flag_refresh_but_is_versioned_with_the_attachment() {
+    let dir = scratch();
+    let path = dir.join("inline-preview.sqlite");
+    let db = Database::open(&path).unwrap();
+    let account = account(&db);
+    let folder = db.upsert_folder(&account, "Inbox", "INBOX", "inbox", None, 1).unwrap();
+    let mut input = source(&account, &folder, 1, "inline-preview");
+    input.id = format!("{account}:graph:mail");
+    input.remote_uid = None;
+    input.provider_msg_id = Some("mail".into());
+    let mut image = AttachmentInfo {
+        id: format!("{}:att:1", input.id), message_id: input.id.clone(), filename: "screen.png".into(),
+        mime_type: "image/png".into(), size: 7, is_inline: true, content_id: None, local_path: None, preview_data_url: None,
+    };
+    input.attachments.push(image.clone());
+    let thread = db.upsert_message(input.clone()).unwrap();
+    let version = db.get_thread_view(&thread, false).unwrap().unwrap().messages[0].body_version.unwrap();
+    image.content_id = Some("screen@example.invalid".into());
+    image.preview_data_url = Some("data:image/png;base64,Zml4dHVyZQ==".into());
+    assert!(db.cache_inline_preview(&image, version).unwrap());
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER detect_preview_rewrite BEFORE DELETE ON attachments
+         WHEN OLD.preview_data_url IS NOT NULL
+         BEGIN SELECT RAISE(ABORT,'flag change rewrote the cached preview'); END;",
+    ).unwrap();
+    input.is_unread = false;
+    db.upsert_message(input.clone()).unwrap();
+    raw.execute_batch("DROP TRIGGER detect_preview_rewrite;").unwrap();
+    assert_eq!(db.get_message_body(&input.id, version).unwrap().unwrap().inline_previews[&image.id],
+        image.preview_data_url.as_ref().unwrap().as_str());
+    input.attachments[0].size += 1;
+    db.upsert_message(input).unwrap();
+    assert!(!db.cache_inline_preview(&image, version).unwrap());
+    assert!(db.get_attachment_for_open(&image.id).unwrap().unwrap().0.preview_data_url.is_none());
+    drop((db, raw));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
@@ -483,9 +948,11 @@ async fn graph_reply_sends_only_after_confirmed_addresses_match_the_remote_draft
             (404, json!({}))
         }
     }).await;
-    let q = req("fixture");
+    let mut q = req("fixture");
+    q.html_body = "<p>synthetic reply body</p>".repeat(512);
     let send = || graph::send_graph_reply_at(&base, "fixture-token", "original", "Sender", "sender@example.invalid", &q);
-    assert_eq!(send().await.outcome, SendOutcome::Sent);
+    let accepted = send().await;
+    assert_eq!(accepted.outcome, SendOutcome::Sent, "{}", accepted.detail);
     matching.store(false, Ordering::SeqCst);
     assert_eq!(send().await.outcome, SendOutcome::Failed);
     assert_eq!(sent.load(Ordering::SeqCst), 1);
@@ -769,6 +1236,148 @@ fn normal_remote_images_are_enabled_by_default_and_saved_blocking_is_respected()
 }
 
 #[test]
+fn ai_reply_choices_are_optional_and_survive_a_save() {
+    // Settings written before AI reply choices existed still load, with the built-in choices.
+    let legacy = serde_json::to_value(AppSettings::default()).unwrap();
+    assert!(legacy.get("aiReply").is_none());
+    let mut settings: AppSettings = serde_json::from_value(legacy).unwrap();
+    assert_eq!(settings.ai_reply, None);
+
+    settings.ai_reply = Some(crate::models::AiReplySettings {
+        quick_replies: vec![crate::models::AiReplyPreset {
+            id: "custom-1".into(),
+            label: "约时间".into(),
+            prompt: "提出下周二或周三下午两个可选时间".into(),
+        }],
+        tones: vec![],
+        default_tone: "concise".into(),
+        guidance: "落款写：张三".into(),
+    });
+    let db = Database::open_in_memory().unwrap();
+    db.save_settings(&settings).unwrap();
+    assert_eq!(db.get_settings().unwrap().ai_reply, settings.ai_reply);
+}
+
+#[test]
+fn interface_language_defaults_for_legacy_settings_and_round_trips() {
+    let mut legacy = serde_json::to_value(AppSettings::default()).unwrap();
+    legacy.as_object_mut().unwrap().remove("language");
+    legacy["theme"] = json!("dark");
+    let mut settings: AppSettings = serde_json::from_value(legacy).unwrap();
+    assert_eq!(settings.language, "zh-CN");
+    assert_eq!(settings.theme, "dark");
+
+    let db = Database::open_in_memory().unwrap();
+    settings.language = "zh-Hant".into();
+    db.save_settings(&settings).unwrap();
+    let restored = db.get_settings().unwrap();
+    assert_eq!(restored.language, "zh-Hant");
+    assert_eq!(restored.theme, "dark");
+}
+
+#[test]
+fn first_run_leaves_the_interface_language_to_the_system_and_keeps_it_once_saved() {
+    let db = Database::open_in_memory().unwrap();
+    // Nothing saved yet: no language is imposed, so the window adopts the system one.
+    let fresh = db.get_settings().unwrap();
+    assert_eq!(fresh.language, "");
+    assert_eq!(fresh.theme, "system");
+
+    db.save_settings(&AppSettings { language: "ja".into(), ..fresh }).unwrap();
+    assert_eq!(db.get_settings().unwrap().language, "ja");
+
+    // Saved before the language existed: those windows were Simplified Chinese.
+    let legacy = json!({
+        "theme": "light", "listDensity": "card", "shortcutPreset": "modern",
+        "blockTrackers": true, "darkenMessages": true, "sendDelaySeconds": 5,
+        "markReadOnOpen": true, "archiveAfterReply": false, "confirmBeforeTrash": false,
+        "textZoom": 1.0
+    });
+    let dir = scratch();
+    let path = dir.join("legacy-settings.sqlite");
+    drop(Database::open(&path).unwrap());
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute(
+        "INSERT INTO kv_settings (key, value_json) VALUES ('app_settings', ?1)",
+        [legacy.to_string()],
+    )
+    .unwrap();
+    drop(raw);
+    let restored = Database::open(&path).unwrap().get_settings().unwrap();
+    assert_eq!(restored.language, "zh-CN");
+    assert_eq!(restored.theme, "light");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn translation_follows_the_interface_language_until_a_target_is_chosen() {
+    let db = Database::open_in_memory().unwrap();
+    let fresh = db.get_translation_config().unwrap();
+    assert_eq!(fresh.target_language, "");
+    assert_eq!(fresh.auto_translate, "manual");
+    assert_eq!(fresh.provider, "google");
+    for (ui, target) in [
+        ("zh-CN", "zh-CN"),
+        ("zh-Hant", "zh-TW"),
+        ("en", "en"),
+        ("ja", "ja"),
+        ("fr", "fr"),
+        ("es", "es"),
+        ("", "en"),
+    ] {
+        assert_eq!(fresh.effective_target_language(ui), target, "interface {ui:?}");
+    }
+    assert_eq!(effective_translation_target("auto", "ja"), "ja");
+    assert_eq!(effective_translation_target(" fr ", "ja"), "fr");
+
+    // A target the user picked stays put when the interface language changes.
+    let chosen = TranslationConfig {
+        target_language: "de".into(),
+        auto_translate: "always".into(),
+        ..fresh
+    };
+    db.save_translation_config(&chosen).unwrap();
+    let restored = db.get_translation_config().unwrap();
+    assert_eq!(restored.target_language, "de");
+    assert_eq!(restored.auto_translate, "always");
+    assert_eq!(restored.effective_target_language("en"), "de");
+
+    // A saved banner preference becomes manual without changing the target or provider.
+    db.save_translation_config(&TranslationConfig {
+        auto_translate: "suggest".into(),
+        ..chosen
+    }).unwrap();
+    let previous_banner = db.get_translation_config().unwrap();
+    assert_eq!(previous_banner.auto_translate, "manual");
+    assert_eq!(previous_banner.target_language, "de");
+    assert_eq!(previous_banner.provider, restored.provider);
+
+    // Configurations saved by older versions keep their explicit target and manual mode.
+    let old: TranslationConfig = serde_json::from_value(json!({
+        "provider": "deepl", "targetLanguage": "zh-CN", "autoTranslate": "manual",
+        "deeplEndpoint": "", "microsoftRegion": "global", "customBaseUrl": "",
+        "customModel": "", "hasApiKey": false
+    }))
+    .unwrap();
+    assert_eq!(old.target_language, "zh-CN");
+    assert_eq!(old.auto_translate, "manual");
+    assert_eq!(old.effective_target_language("en"), "zh-CN");
+
+    // A configuration without the newer fields still loads instead of resetting everything.
+    let partial: TranslationConfig =
+        serde_json::from_value(json!({ "provider": "microsoft", "hasApiKey": false })).unwrap();
+    assert_eq!(partial.provider, "microsoft");
+    assert_eq!(partial.target_language, "");
+    assert_eq!(partial.auto_translate, "manual");
+    assert_eq!(partial.microsoft_region, "global");
+
+    let request: SaveTranslationConfigRequest =
+        serde_json::from_value(json!({ "provider": "google" })).unwrap();
+    assert_eq!(request.target_language, "");
+    assert_eq!(request.auto_translate, "manual");
+}
+
+#[test]
 fn upgrading_mailboxes_restores_automatic_images_after_the_old_blocking_migration() {
     let dir = scratch();
     let settings = AppSettings {
@@ -805,6 +1414,165 @@ fn upgrading_mailboxes_restores_automatic_images_after_the_old_blocking_migratio
         let reopened = Database::open(&path).unwrap();
         assert!(reopened.get_settings().unwrap().block_remote_images);
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cached_otp_migration_updates_messages_and_thread_summaries_atomically() {
+    let dir = scratch();
+    let path = dir.join("legacy-otp.sqlite");
+    let db = Database::open(&path).unwrap();
+    let account = account(&db);
+    let inbox = format!("{account}:inbox");
+    let mut notice = source(&account, &inbox, 10, "Security change notice");
+    notice.text_body = "https://example.invalid/help/two-factor\n4711 Example Street".into();
+    let notice_thread = db.upsert_message(notice.clone()).unwrap();
+
+    let mut code = source(&account, &inbox, 11, "Your login code is 053192");
+    code.provider_thread_id = Some("login".into());
+    let login_thread = db.upsert_message(code).unwrap();
+    let mut follow_up = source(&account, &inbox, 12, "New login notice");
+    follow_up.provider_thread_id = Some("login".into());
+    follow_up.date = 200;
+    follow_up.text_body =
+        "Time: 2026-10-30 12:34:56 +0000. Two-factor authentication was used.".into();
+    assert_eq!(db.upsert_message(follow_up.clone()).unwrap(), login_thread);
+    let mut spam = source(&account, &inbox, 13, "Your login code is 948162");
+    spam.provider_thread_id = Some("login".into());
+    spam.date = 300;
+    spam.is_spam = true;
+    spam.in_inbox = false;
+    assert_eq!(db.upsert_message(spam).unwrap(), login_thread);
+
+    db.save_settings(&AppSettings {
+        block_remote_images: true,
+        ..AppSettings::default()
+    })
+    .unwrap();
+    drop(db);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let schema_version = conn
+        .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+        .unwrap();
+    for (message, thread, incorrect_code) in [
+        (&notice.id, &notice_thread, "4711"),
+        (&follow_up.id, &login_thread, "0000"),
+    ] {
+        conn.execute(
+            "UPDATE messages SET otp_code=?2 WHERE id=?1",
+            [message, incorrect_code],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE threads SET otp_code=?2 WHERE id=?1",
+            [thread, incorrect_code],
+        )
+        .unwrap();
+    }
+    conn.execute_batch(
+        "DELETE FROM kv_settings WHERE key = 'otp_ruleset_version';
+         CREATE TRIGGER fail_otp_upgrade BEFORE UPDATE OF otp_code ON threads
+         BEGIN SELECT RAISE(ABORT, 'interrupted OTP upgrade'); END;",
+    )
+    .unwrap();
+    assert!(Database::open(&path).is_err());
+    assert_eq!(
+        conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        schema_version,
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT otp_code FROM messages WHERE id=?1",
+            [&notice.id],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap(),
+        "4711",
+    );
+    assert!(!conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM kv_settings WHERE key = 'otp_ruleset_version')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap());
+    conn.execute_batch("DROP TRIGGER fail_otp_upgrade").unwrap();
+    drop(conn);
+
+    for _ in 0..2 {
+        let db = Database::open(&path).unwrap();
+        let detail = db.get_thread_detail(&notice_thread).unwrap().unwrap();
+        assert_eq!(detail.summary.otp_code, None);
+        assert_eq!(detail.messages[0].otp_code, None);
+        assert_eq!(detail.messages[0].text_body, notice.text_body);
+        let detail = db.get_thread_detail(&login_thread).unwrap().unwrap();
+        assert_eq!(detail.summary.otp_code.as_deref(), Some("053192"));
+        assert!(detail
+            .messages
+            .iter()
+            .any(|message| message.otp_code.as_deref() == Some("053192")));
+        let updated = detail
+            .messages
+            .iter()
+            .find(|message| message.id == follow_up.id)
+            .unwrap();
+        assert_eq!(updated.otp_code, None);
+        assert!(db.get_settings().unwrap().block_remote_images);
+    }
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(
+        conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        schema_version,
+    );
+    drop(conn);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn multilingual_otp_reappears_in_already_downloaded_mail_after_a_rules_upgrade() {
+    let dir = scratch();
+    let path = dir.join("localized-cached-otp.sqlite");
+    let db = crate::open_startup_database(&path).unwrap_or_else(|e| panic!("{}", e.detail));
+    let account = account(&db);
+    let inbox = format!("{account}:inbox");
+    let mut cached = Vec::new();
+    for (epoch, subject, text, expected) in [
+        (81, "メールアドレスの確認", "認証コードは０５２１９３です。", "052193"),
+        (82, "Validation de l’adresse e-mail", "Code de sécurité : 042816", "042816"),
+        (83, "Verificar el correo", "Código de verificación: 032971", "032971"),
+    ] {
+        let mut mail = source(&account, &inbox, epoch, subject);
+        mail.text_body = text.into();
+        let thread_id = db.upsert_message(mail.clone()).unwrap();
+        cached.push((mail.id, thread_id, expected));
+    }
+    drop(db);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    for (id, thread, _) in &cached {
+        conn.execute("UPDATE messages SET otp_code=NULL WHERE id=?1", [id]).unwrap();
+        conn.execute("UPDATE threads SET otp_code=NULL WHERE id=?1", [thread]).unwrap();
+    }
+    conn.execute(
+        "UPDATE kv_settings SET value_json='6' WHERE key='security_ruleset_version'",
+        [],
+    ).unwrap();
+    drop(conn);
+
+    let db = crate::open_startup_database(&path).unwrap_or_else(|e| panic!("{}", e.detail));
+    db.local_verdict(&cached[0].0).unwrap();
+    let mut cursor = String::new();
+    while let Some(next) = db.backfill_security_batch(&cursor).unwrap() {
+        cursor = next;
+    }
+    for (id, thread, expected) in cached {
+        let detail = db.get_thread_detail(&thread).unwrap().unwrap();
+        assert_eq!(detail.summary.otp_code.as_deref(), Some(expected));
+        let mail = detail.messages.iter().find(|mail| mail.id == id).unwrap();
+        assert_eq!(mail.otp_code.as_deref(), Some(expected));
+    }
+    drop(db);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1227,7 +1995,7 @@ fn risk_belongs_to_each_message_before_reading_and_survives_refresh() {
         let source = db.get_message_for_security(id).unwrap().unwrap();
         let before = db.local_verdict(id).unwrap();
         let commented = db.save_security_review(&source, None, Some(AiSecurityReview {
-            cache_key: "fixture".into(), note: "证据不足，需查看语境".into(),
+            cache_key: "fixture".into(), note: "证据不足，需查看语境".into(), language: "zh-CN".into(),
         })).unwrap();
         assert_eq!(commented.score, before.score);
         assert_eq!(commented.risk_level, before.risk_level);
@@ -1447,6 +2215,54 @@ fn individual_open_targets_are_checked_even_in_ordinary_mail() {
     assert!(link_open_warning(&mail, "联系团队").is_some());
     let mail = url::Url::parse("mailto:team@example.invalid").unwrap();
     assert!(link_open_warning(&mail, "team@example.invalid").is_none());
+}
+
+#[test]
+fn unsubscribe_uses_one_click_only_for_stored_ordinary_list_mail() {
+    use crate::commands::unsubscribe_plan;
+    use crate::mail::unsubscribe::Plan;
+    let db = Database::open_in_memory().unwrap();
+    let a = account(&db);
+    let inbox = format!("{a}:inbox");
+    let page = url::Url::parse("https://lists.example.com/u?t=fixture").unwrap();
+    let list = |subject: &str, uid: i64| {
+        let mut mail = source(&a, &inbox, 3, subject);
+        mail.id = format!("{a}:list:{uid}");
+        mail.remote_uid = Some(uid);
+        mail.provider_msg_id = Some(mail.id.clone());
+        mail.list_unsubscribe =
+            Some("<mailto:leave@lists.example.com>,\r\n <https://lists.example.com/u?t=fixture>".into());
+        mail.list_unsubscribe_post = Some("List-Unsubscribe=One-Click".into());
+        mail
+    };
+
+    let weekly = list("weekly", 1);
+    db.upsert_message(weekly.clone()).unwrap();
+    assert_eq!(db.local_verdict(&weekly.id).unwrap().risk_level, "safe");
+    assert_eq!(unsubscribe_plan(&db, &weekly.id).unwrap(), Plan::OneClick(page.clone()));
+
+    // The same headers on spam or on mail the risk checks flag only open the page.
+    let mut spam = list("offer", 2);
+    spam.is_spam = true;
+    spam.in_inbox = false;
+    db.upsert_message(spam.clone()).unwrap();
+    assert_eq!(unsubscribe_plan(&db, &spam.id).unwrap(), Plan::Page(page.clone()));
+    let sample = db.get_message_for_security("demo-msg-phishing").unwrap().unwrap();
+    let mut phishing = list("notice", 3);
+    phishing.subject = sample.subject;
+    phishing.from = sample.from;
+    phishing.html_body = sample.html_body;
+    phishing.text_body = sample.text_body;
+    db.upsert_message(phishing.clone()).unwrap();
+    assert_eq!(db.local_verdict(&phishing.id).unwrap().risk_level, "danger");
+    assert_eq!(unsubscribe_plan(&db, &phishing.id).unwrap(), Plan::Page(page));
+
+    let mut plain = list("plain", 4);
+    plain.list_unsubscribe = None;
+    plain.list_unsubscribe_post = None;
+    db.upsert_message(plain.clone()).unwrap();
+    assert!(unsubscribe_plan(&db, &plain.id).is_err());
+    assert!(unsubscribe_plan(&db, "missing").is_err());
 }
 
 #[tokio::test]
@@ -1737,6 +2553,7 @@ async fn same_mail_corpus_across_gmail_outlook_and_imap() {
         "",
         false,
         &dir,
+        |_| {},
     )
     .await
     .unwrap();
@@ -1805,4 +2622,984 @@ async fn same_mail_corpus_across_gmail_outlook_and_imap() {
         assert!(click_decisions.windows(2).all(|pair| pair[0] == pair[1]), "{subject}: {click_decisions:?}");
     }
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// A scripted IMAP server for a mailbox without an archive folder, modelled on QQ Mail.
+/// A created folder lands under `parent` when one is given, the way some providers file new
+/// folders. `exists` starts the server with that folder already there. Returns the client
+/// side and the commands the server received.
+fn archive_server(
+    parent: Option<&'static str>,
+    accept_create: bool,
+    exists: bool,
+) -> (crate::mail::imap::BoxedStream, tokio::task::JoinHandle<Vec<String>>) {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let (client, wire) = tokio::io::duplex(64 * 1024);
+    let task = tokio::spawn(async move {
+        let (read, mut write) = tokio::io::split(wire);
+        let mut lines = BufReader::new(read).lines();
+        let archive = parent.map_or("Archive".to_string(), |p| format!("{p}/Archive"));
+        let mut created = exists;
+        let mut commands = Vec::new();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let (tag, cmd) = line.split_once(' ').unwrap();
+            commands.push(cmd.to_owned());
+            let mut reply = String::new();
+            let mut status = "OK done";
+            if cmd.starts_with("LIST ") {
+                let names = [
+                    "INBOX",
+                    "Sent Messages",
+                    "Drafts",
+                    "Deleted Messages",
+                    "Junk",
+                    "&UXZO1mWHTvZZOQ-/&bNVfi1tYaGM-",
+                ];
+                for name in names.into_iter().chain(created.then_some(archive.as_str())) {
+                    reply += &format!("* LIST (\\HasNoChildren) \"/\" \"{name}\"\r\n");
+                }
+            } else if cmd.starts_with("CREATE ") {
+                if accept_create && !created {
+                    created = true;
+                } else {
+                    status = "NO [ALREADYEXISTS] not allowed";
+                }
+            } else if cmd == "CAPABILITY" {
+                reply.push_str("* CAPABILITY IMAP4rev1 MOVE UIDPLUS\r\n");
+            } else if cmd.starts_with("SELECT ") || cmd.starts_with("EXAMINE ") {
+                reply.push_str("* 0 EXISTS\r\n* OK [UIDVALIDITY 10] epoch\r\n* OK [UIDNEXT 9] next\r\n");
+            } else if cmd.starts_with("LOGOUT") {
+                reply.push_str("* BYE bye\r\n");
+            }
+            reply += &format!("{tag} {status}\r\n");
+            write.write_all(reply.as_bytes()).await.unwrap();
+            if cmd.starts_with("LOGOUT") {
+                break;
+            }
+        }
+        commands
+    });
+    (Box::new(client), task)
+}
+
+async fn archive_session(stream: crate::mail::imap::BoxedStream) -> crate::mail::imap::ImapSession {
+    async_imap::Client::new(stream)
+        .login("reader", "fixture")
+        .await
+        .map_err(|(err, _)| err)
+        .unwrap()
+}
+
+fn inbox_message(db: &Database, a: &str, uid: i64, subject: &str) -> String {
+    let mut message = source(a, &format!("{a}:inbox"), 10, subject);
+    message.id = format!("{a}:inbox:10:{uid}");
+    message.provider_msg_id = Some(message.id.clone());
+    message.rfc_message_id = format!("<{subject}-{uid}@example.invalid>");
+    message.remote_uid = Some(uid);
+    db.upsert_message(message).unwrap()
+}
+
+#[tokio::test]
+async fn ninety_nine_gmail_reads_batch_across_labels_and_keep_later_unread_ordered() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let db = Database::open_in_memory().unwrap();
+    let account = own_account(&db, "batch-gmail", ProviderKind::Gmail, AuthMethod::Password);
+    let folders: Vec<_> = ["INBOX", "A", "B"].into_iter().map(|name| {
+        db.upsert_catalog_folder(&account.id, name, name, "label", None, 1, None).unwrap()
+    }).collect();
+    let mut threads = Vec::new();
+    for uid in 1..=99 {
+        let mut first = None;
+        for folder in &folders {
+            let mut input = source(&account.id, folder, 10, &format!("message {uid}"));
+            input.id = format!("{folder}:{uid}");
+            input.remote_uid = Some(uid);
+            input.provider_msg_id = Some(format!("gmail-imap:{uid}"));
+            input.rfc_message_id = format!("<message-{uid}@example.invalid>");
+            first = Some(db.upsert_message(input).unwrap());
+        }
+        threads.push(first.unwrap());
+    }
+    let enqueue = |id, action: &str| db.mutate_threads(&ThreadMutationRequest {
+        thread_ids: id, action: action.into(), target_folder_id: None, snooze_until: None,
+    }).unwrap();
+    assert_eq!(enqueue(threads.clone(), "read").len(), 99);
+    enqueue(vec![threads[0].clone()], "unread");
+    let (client, server) = tokio::io::duplex(32_768);
+    let server = tokio::spawn(async move {
+        let (reader, mut writer) = tokio::io::split(server);
+        let mut reader = BufReader::new(reader);
+        let mut commands = Vec::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.unwrap() == 0 { break; }
+            let (tag, command) = line.trim().split_once(' ').unwrap();
+            if command.starts_with("SELECT ") {
+                writer.write_all(b"* 99 EXISTS\r\n* OK [UIDVALIDITY 10] valid\r\n").await.unwrap();
+            }
+            writer.write_all(format!("{tag} OK done\r\n").as_bytes()).await.unwrap();
+            commands.push(command.to_owned());
+        }
+        commands
+    });
+    let mut session = Some(archive_session(Box::new(client)).await);
+    let mut progress = Vec::new();
+    let secret = crate::credentials::AccountSecret {
+        password: Some("fixture".into()), access_token: None, refresh_token: None, expires_at: None, client_id: None,
+    };
+    crate::mail::sync::drain_pending_ops(&db, &account, &secret, &mut session, |count| progress.push(count)).await.unwrap();
+    drop(session);
+    let commands = server.await.unwrap();
+    let stores: Vec<_> = commands.iter().filter(|cmd| cmd.starts_with("UID STORE ")).collect();
+    assert_eq!(stores.len(), 6, "three batched reads followed by three writes for the newer unread");
+    assert!(stores[..3].iter().all(|cmd| cmd.split_whitespace().nth(2).unwrap().split(',').count() == 99
+        && cmd.ends_with(r"+FLAGS.SILENT (\Seen)")));
+    assert!(stores[3..].iter().all(|cmd| *cmd == r"UID STORE 1 -FLAGS.SILENT (\Seen)"));
+    assert_eq!(progress, [1, 0]);
+    assert_eq!(db.count_pending_ops(Some(&account.id)).unwrap(), 0);
+
+    let paused = enqueue(vec![threads[0].clone()], "read").remove(0);
+    db.mark_op_for_review(&paused.op_id, &format!("{}Fixture", crate::mail::sync::FLAG_RETRIES_EXHAUSTED)).unwrap();
+    let later = enqueue(vec![threads[0].clone()], "unread").remove(0);
+    assert!(db.list_due_pending_ops(&account.id).unwrap().is_empty());
+    assert_eq!(db.retry_review_flag(&paused.op_id).unwrap().as_deref(), Some(account.id.as_str()));
+    assert_eq!(db.list_due_pending_ops(&account.id).unwrap().into_iter().map(|op| op.op_id).collect::<Vec<_>>(),
+        [paused.op_id, later.op_id]);
+}
+
+#[tokio::test]
+async fn local_cleanup_rechecks_uid_and_preserves_drafts_and_pending_threads() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let db = Database::open_in_memory().unwrap();
+    let account = own_account(&db, "storage-fixture", ProviderKind::Gmail, AuthMethod::Password);
+    let folder = format!("{}:inbox", account.id);
+    let mut threads = Vec::new();
+    for uid in 1..=4 {
+        let mut input = source(&account.id, &folder, 10, &format!("storage fixture {uid}"));
+        input.id = format!("{folder}:{uid}");
+        input.remote_uid = Some(uid);
+        input.provider_msg_id = Some(format!("gmail-imap:{uid}"));
+        input.rfc_message_id = format!("<cache-{uid}@example.invalid>");
+        input.html_body = "<p>Cached body</p>".into();
+        input.text_body = "Cached body".into();
+        input.date = 1;
+        input.is_draft = uid == 3;
+        threads.push(db.upsert_message(input).unwrap());
+    }
+    db.finish_imap_folder(&folder, 10, 5, &[], &[], &[]).unwrap();
+    db.mutate_threads(&ThreadMutationRequest {
+        thread_ids: vec![threads[3].clone()], action: "read".into(), target_folder_id: None, snooze_until: None,
+    }).unwrap();
+    let cutoff = 1_700_000_000_000;
+    let locations = db.older_cache_locations(&account.id, cutoff).unwrap();
+    assert_eq!(locations.len(), 2, "draft and pending thread are protected before remote checking");
+    assert_eq!(db.older_cache_usage(&account.id, cutoff).unwrap().0, 2);
+    let (client, server) = tokio::io::duplex(4096);
+    let server = tokio::spawn(async move {
+        let mut server = BufReader::new(server);
+        loop {
+            let mut line = String::new();
+            if server.read_line(&mut line).await.unwrap() == 0 { break; }
+            let (tag, cmd) = line.trim().split_once(' ').unwrap();
+            let mut reply = String::new();
+            if cmd.starts_with("EXAMINE") {
+                reply.push_str("* 1 EXISTS\r\n* OK [UIDVALIDITY 10] good\r\n");
+            } else if cmd.starts_with("UID SEARCH BEFORE") {
+                // UID 2 disappeared remotely. Its local body must be preserved.
+                reply.push_str("* SEARCH 1\r\n");
+            } else if cmd == "UID FETCH 1 (UID BODY.PEEK[])" {
+                let body = "From: sender@example.invalid\r\nSubject: Storage fixture\r\n\r\nCached body\r\n";
+                reply.push_str(&format!("* 1 FETCH (UID 1 BODY[] {{{}}}\r\n{body})\r\n", body.len()));
+            }
+            reply.push_str(&format!("{tag} OK done\r\n"));
+            server.get_mut().write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+    let mut session = archive_session(Box::new(client)).await;
+    let verified = crate::mail::cache::verify_locations(&mut session, &locations, Some(cutoff)).await.unwrap();
+    assert_eq!(verified.len(), 1);
+    assert_eq!(db.evict_verified_bodies(&account.id, &verified).unwrap(), 1);
+    let id = &verified[0].id;
+    let version = |index: usize| db.get_thread_view(&threads[index], false).unwrap().unwrap().messages[0].body_version.unwrap();
+    assert!(db.get_message_body(id, version(0)).unwrap().is_none());
+    assert_eq!(db.get_message_body(&format!("{folder}:2"), version(1)).unwrap().unwrap().text_body, "Cached body");
+    assert_eq!(db.get_message_body(&format!("{folder}:3"), version(2)).unwrap().unwrap().text_body, "Cached body");
+    assert_eq!(db.get_message_body(&format!("{folder}:4"), version(3)).unwrap().unwrap().text_body, "Cached body");
+    let unchanged_version = version(0);
+    let bytes = crate::mail::imap::read_location_bytes(&mut session, "INBOX", 10, 1).await.unwrap();
+    drop(session);
+    server.await.unwrap();
+    assert!(String::from_utf8(bytes).unwrap().ends_with("Cached body\r\n"));
+    db.restore_evicted_body(&account.id, &verified[0], unchanged_version, "<p>Cached body</p>", "Cached body").unwrap();
+    assert_eq!(db.get_message_body(id, unchanged_version).unwrap().unwrap().text_body, "Cached body");
+    assert_eq!(db.count_pending_ops(Some(&account.id)).unwrap(), 1);
+}
+
+fn queue_archive(db: &Database, thread: &str) -> (PendingOp, crate::db::MutationOpPayload) {
+    let op = db
+        .mutate_threads(&ThreadMutationRequest {
+            thread_ids: vec![thread.into()],
+            action: "archive".into(),
+            target_folder_id: None,
+            snooze_until: None,
+        })
+        .unwrap()
+        .remove(0);
+    let payload = serde_json::from_str(&op.payload_json).unwrap();
+    (op, payload)
+}
+
+#[tokio::test]
+async fn archiving_without_a_server_archive_folder_creates_one_and_keeps_using_it() {
+    use crate::mail::imap;
+    let db = Database::open_in_memory().unwrap();
+    let a = account(&db);
+    let parent = "&UXZO1mWHTvZZOQ-";
+    let filed = format!("{parent}/Archive");
+
+    // First archive: the server has no archive folder, so one is created and used.
+    let (first, first_payload) = queue_archive(&db, &inbox_message(&db, &a, 7, "first"));
+    let (second, second_payload) = queue_archive(&db, &inbox_message(&db, &a, 8, "second"));
+    let (stream, server) = archive_server(Some(parent), true, false);
+    let mut session = archive_session(stream).await;
+    let mut moves = imap::ImapMoveContext::default();
+    for (op, payload) in [(&first, &first_payload), (&second, &second_payload)] {
+        let mut started = false;
+        imap::apply_imap_action(&mut session, &db, &a, &op.op_id, payload, None, &mut moves, &mut started)
+            .await
+            .unwrap();
+        db.complete_pending_op(&op.op_id).unwrap();
+    }
+    drop(session);
+    let commands = server.await.unwrap();
+    // The second operation in the same run reuses the folder instead of creating another.
+    assert_eq!(commands.iter().filter(|c| c.starts_with("CREATE ")).count(), 1, "{commands:?}");
+    assert!(commands.contains(&"CREATE \"Archive\"".to_string()), "{commands:?}");
+    assert!(commands.contains(&format!("SUBSCRIBE \"{filed}\"")), "{commands:?}");
+    assert!(commands.contains(&format!("UID MOVE 7 \"{filed}\"")), "{commands:?}");
+    assert!(commands.contains(&format!("UID MOVE 8 \"{filed}\"")), "{commands:?}");
+
+    // Later runs find the folder they created, and the folder sync shows it as the archive.
+    let (third, third_payload) = queue_archive(&db, &inbox_message(&db, &a, 9, "third"));
+    let (stream, server) = archive_server(Some(parent), false, true);
+    let mut session = archive_session(stream).await;
+    let mut moves = imap::ImapMoveContext::default();
+    let mut started = false;
+    imap::apply_imap_action(&mut session, &db, &a, &third.op_id, &third_payload, None, &mut moves, &mut started)
+        .await
+        .unwrap();
+    db.complete_pending_op(&third.op_id).unwrap();
+    let config = db.get_account(&a).unwrap().unwrap().server_config;
+    let dir = scratch();
+    imap::sync_imap_account(Some(session), &db, &a, "reader@example.invalid", &config, "", false, &dir, |_| {})
+        .await
+        .unwrap();
+    let commands = server.await.unwrap();
+    assert!(commands.iter().all(|c| !c.starts_with("CREATE ")), "{commands:?}");
+    assert!(commands.contains(&format!("UID MOVE 9 \"{filed}\"")), "{commands:?}");
+    let folder = db
+        .list_folders(Some(&a))
+        .unwrap()
+        .into_iter()
+        .find(|f| f.remote_name == filed)
+        .unwrap();
+    assert_eq!((folder.role.as_str(), folder.name.as_str()), ("archive", "归档"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn archive_folder_created_at_the_top_level_is_recognised_by_its_name() {
+    use crate::mail::imap;
+    let db = Database::open_in_memory().unwrap();
+    let a = account(&db);
+    let (op, payload) = queue_archive(&db, &inbox_message(&db, &a, 7, "first"));
+    let (stream, server) = archive_server(None, true, false);
+    let mut session = archive_session(stream).await;
+    let mut moves = imap::ImapMoveContext::default();
+    let mut started = false;
+    imap::apply_imap_action(&mut session, &db, &a, &op.op_id, &payload, None, &mut moves, &mut started)
+        .await
+        .unwrap();
+    drop(session);
+    let commands = server.await.unwrap();
+    assert!(commands.contains(&"CREATE \"Archive\"".to_string()), "{commands:?}");
+    assert!(commands.contains(&"SUBSCRIBE \"Archive\"".to_string()), "{commands:?}");
+    assert!(commands.contains(&"UID MOVE 7 \"Archive\"".to_string()), "{commands:?}");
+    // Its name already marks it as the archive; nothing extra is remembered for it.
+    assert_eq!(db.get_sync_cursor(&a, "imap_created_archive").unwrap(), None);
+}
+
+#[tokio::test]
+async fn archive_folder_creation_refused_pauses_for_the_user_without_moving_mail() {
+    use crate::mail::imap;
+    let db = Database::open_in_memory().unwrap();
+    let a = account(&db);
+    let (op, payload) = queue_archive(&db, &inbox_message(&db, &a, 7, "first"));
+    let (stream, server) = archive_server(None, false, false);
+    let mut session = archive_session(stream).await;
+    let mut moves = imap::ImapMoveContext::default();
+    let mut started = false;
+    let result =
+        imap::apply_imap_action(&mut session, &db, &a, &op.op_id, &payload, None, &mut moves, &mut started).await;
+    drop(session);
+    let commands = server.await.unwrap();
+    assert_eq!(result.unwrap_err(), imap::ARCHIVE_CREATE_FAILED);
+    assert!(!started);
+    assert!(commands.iter().all(|c| !c.contains("MOVE")), "{commands:?}");
+
+    // The window names the paused operation and its reason instead of offering a retry.
+    db.mark_op_for_review(&op.op_id, imap::ARCHIVE_CREATE_FAILED).unwrap();
+    let detail = |error: Option<&str>| {
+        crate::mail::sync::problem_detail(&db, &a, error.map(str::to_owned), 1)
+    };
+    let paused = (format!("有 1 项邮件操作需要你处理：{}", imap::ARCHIVE_CREATE_FAILED), true);
+    assert_eq!(detail(None), paused);
+    assert_eq!(detail(Some(imap::ARCHIVE_CREATE_FAILED)), paused);
+    assert_eq!(detail(Some("网络不可用")), paused);
+    db.dismiss_review_op(&op.op_id).unwrap();
+    assert_eq!(detail(None), ("有 1 项邮件操作等待提交".to_string(), false));
+}
+
+#[test]
+fn upgrading_retries_archives_paused_before_any_mail_moved() {
+    let dir = scratch();
+    let path = dir.join("paused-archive.sqlite");
+    let db = Database::open(&path).unwrap();
+    let a = account(&db);
+    let (unclear, _) = queue_archive(&db, &inbox_message(&db, &a, 7, "unclear"));
+    let (unknown, _) = queue_archive(&db, &inbox_message(&db, &a, 8, "unknown"));
+    db.mark_op_for_review(&unclear.op_id, crate::mail::imap::MOVE_TARGET_UNCLEAR).unwrap();
+    db.mark_op_for_review(&unknown.op_id, crate::mail::imap::MOVE_OUTCOME_UNKNOWN).unwrap();
+    drop(db);
+    rusqlite::Connection::open(&path).unwrap().pragma_update(None, "user_version", 5).unwrap();
+
+    let db = Database::open(&path).unwrap();
+    let due = db.list_due_pending_ops(&a).unwrap();
+    assert_eq!(due.iter().map(|op| op.op_id.as_str()).collect::<Vec<_>>(), [unclear.op_id.as_str()]);
+    let review = db.sync_review_items().unwrap();
+    assert_eq!(review.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), [unknown.op_id.as_str()]);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn own_account(db: &Database, id: &str, provider: ProviderKind, auth_method: AuthMethod) -> Account {
+    let account = Account {
+        id: id.into(),
+        email: format!("{id}@example.invalid"),
+        display_name: id.into(),
+        capabilities: crate::providers::presets::capabilities_for(&provider),
+        provider,
+        auth_method,
+        color: "#0090FF".into(),
+        signature: String::new(),
+        server_config: ServerConfig::default(),
+        needs_reauth: false,
+        last_synced_at: None,
+        unread_count: 0,
+        created_at: 1,
+    };
+    db.insert_account(&account).unwrap();
+    db.ensure_default_folders(id).unwrap();
+    account
+}
+
+/// Every stored row except the full-text index internals, table by table and sorted, so two
+/// snapshots are equal only when nothing was added, changed or removed.
+fn stored_rows(conn: &rusqlite::Connection) -> Vec<(String, Vec<String>)> {
+    let tables: Vec<String> = conn
+        .prepare(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'
+             AND name NOT LIKE 'message_search_%' ORDER BY name",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    tables
+        .into_iter()
+        .map(|table| {
+            let columns: Vec<String> = conn
+                .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            let row = columns
+                .iter()
+                .map(|c| format!("quote(\"{c}\")"))
+                .collect::<Vec<_>>()
+                .join("||char(31)||");
+            let mut rows: Vec<String> = conn
+                .prepare(&format!("SELECT {row} FROM \"{table}\""))
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            rows.sort();
+            (table, rows)
+        })
+        .collect()
+}
+
+/// Rows anywhere that still belong to `account`, or point at a message that is gone.
+fn leftovers(conn: &rusqlite::Connection, account: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let tables: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'message_search_%'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    for table in tables {
+        let columns: Vec<String> = conn
+            .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let mut checks = Vec::new();
+        if columns.iter().any(|c| c == "account_id") {
+            checks.push(format!("SELECT count(*) FROM \"{table}\" WHERE account_id='{account}'"));
+        }
+        if table == "accounts" {
+            checks.push(format!("SELECT count(*) FROM accounts WHERE id='{account}'"));
+        }
+        if columns.iter().any(|c| c == "message_id") {
+            checks.push(format!(
+                "SELECT count(*) FROM \"{table}\" WHERE message_id NOT IN (SELECT id FROM messages)"
+            ));
+        }
+        if columns.iter().any(|c| c == "thread_id") {
+            checks.push(format!(
+                "SELECT count(*) FROM \"{table}\" WHERE thread_id NOT IN (SELECT id FROM threads)"
+            ));
+        }
+        for check in checks {
+            let count: i64 = conn.query_row(&check, [], |r| r.get(0)).unwrap();
+            if count > 0 {
+                found.push(format!("{table}: {count} ({check})"));
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn adding_a_real_account_removes_every_trace_of_the_samples_and_nothing_else() {
+    let dir = scratch();
+    let path = dir.join("demo-removal.sqlite");
+    let db = Database::open(&path).unwrap();
+    let raw = rusqlite::Connection::open(&path).unwrap();
+
+    // The user's own mailbox, with mail, a translation, a queued action and an outbox entry.
+    let real = own_account(&db, "acc-real", ProviderKind::CustomImap, AuthMethod::Password).id;
+    let kept = inbox_message(&db, &real, 7, "own");
+    let mut sent = source(&real, &format!("{real}:sent"), 10, "reply");
+    sent.id = format!("{real}:sent:10:8");
+    sent.remote_uid = Some(8);
+    sent.provider_msg_id = Some(sent.id.clone());
+    sent.is_sent = true;
+    sent.in_inbox = false;
+    sent.to = vec![Participant { name: "Friend".into(), email: "friend@example.invalid".into() }];
+    db.upsert_message(sent).unwrap();
+    queue_archive(&db, &kept);
+    persist_draft(&db, req(&real), Some(i64::MAX)).unwrap();
+    let real_message: String = raw
+        .query_row("SELECT id FROM messages WHERE account_id=?1 LIMIT 1", [&real], |r| r.get(0))
+        .unwrap();
+    db.put_translation_cache("real-key", &real_message, "en", "google", None, &[Some("hi".into())])
+        .unwrap();
+    db.set_sync_cursor(&real, "probe", "1").unwrap();
+    while db.backfill_security_batch("").unwrap().is_some() {}
+    let before = stored_rows(&raw);
+
+    // The samples, plus everything a curious newcomer can leave behind in them.
+    crate::db::seed::populate_demo(&db).unwrap();
+    let demo = "demo-waftmail";
+    db.set_message_spam("demo-msg-newsletter", true).unwrap();
+    // Drafts are keyed by their own id; give the sample ones ids of their own.
+    persist_draft(&db, ComposeRequest { draft_id: Some("draft:demo-queued".into()), ..req(demo) }, Some(i64::MAX))
+        .unwrap();
+    persist_draft(&db, ComposeRequest { draft_id: Some("draft:demo-local".into()), ..req(demo) }, None)
+        .unwrap();
+    db.put_translation_cache("demo-key", "demo-msg-figma", "en", "google", None, &[Some("hi".into())])
+        .unwrap();
+    db.set_sync_cursor(demo, "probe", "1").unwrap();
+    raw.execute("INSERT INTO pending_body_refresh VALUES ('demo-msg-otp')", []).unwrap();
+    while db.backfill_security_batch("").unwrap().is_some() {}
+    assert!(!leftovers(&raw, demo).is_empty(), "the fixture must hold sample data");
+    assert!(!db.suggest_contacts("linear").unwrap().is_empty());
+
+    let attachments = dir.join("attachments");
+    assert!(crate::commands::retire_demo_mailbox(&db, &attachments).unwrap());
+
+    assert_eq!(leftovers(&raw, demo), Vec::<String>::new());
+    let search_rows: i64 = raw
+        .query_row("SELECT count(*) FROM message_search WHERE account_id=?1", [demo], |r| r.get(0))
+        .unwrap();
+    assert_eq!(search_rows, 0);
+    assert!(db.suggest_contacts("linear").unwrap().is_empty());
+    assert!(db.get_message_for_security("demo-msg-phishing").unwrap().is_none());
+    assert_eq!(
+        db.list_accounts().unwrap().iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+        [real.as_str()]
+    );
+    assert!(db.list_threads(None, "inbox", None, false, false, 50, None).unwrap()
+        .iter().all(|t| t.account_id == real));
+    // Byte for byte what the user's own mailbox held before the samples came and went.
+    assert_eq!(stored_rows(&raw), before);
+    assert!(!crate::commands::retire_demo_mailbox(&db, &attachments).unwrap());
+
+    drop((db, raw));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn startup_clears_leftover_samples_and_never_seeds_them_beside_real_mail() {
+    let dir = scratch();
+    let path = dir.join("startup.sqlite");
+    let attachments = dir.join("attachments");
+    let startup = |db: &Database| {
+        crate::commands::retire_demo_mailbox(db, &attachments).unwrap();
+        db.seed_demo_if_empty().unwrap();
+        db.ensure_demo_phishing_sample().unwrap();
+    };
+
+    // Someone who added an account before samples were removed automatically.
+    let db = Database::open(&path).unwrap();
+    assert!(db.seed_demo_if_empty().unwrap());
+    let real = own_account(&db, "acc-existing", ProviderKind::Qq, AuthMethod::Password).id;
+    inbox_message(&db, &real, 3, "mine");
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    let demo_attachment: String = raw
+        .query_row(
+            "SELECT a.id FROM attachments a JOIN messages m ON m.id=a.message_id
+             WHERE m.account_id='demo-waftmail' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let demo_dir = attachments.join(files::cache_key("demo-waftmail"));
+    let real_dir = attachments.join(files::cache_key(&real));
+    std::fs::create_dir_all(&demo_dir).unwrap();
+    std::fs::create_dir_all(&real_dir).unwrap();
+    std::fs::write(demo_dir.join("opened-sample.pdf"), b"sample").unwrap();
+    let loose = attachments.join("loose-sample.pdf");
+    std::fs::write(&loose, b"sample").unwrap();
+    db.update_attachment_local_path(&demo_attachment, &loose.to_string_lossy()).unwrap();
+    std::fs::write(real_dir.join("mine.pdf"), b"real").unwrap();
+    drop((db, raw));
+
+    let db = Database::open(&path).unwrap();
+    startup(&db);
+    assert_eq!(
+        db.list_accounts().unwrap().iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+        [real.as_str()]
+    );
+    assert!(db.get_message_for_security("demo-msg-phishing").unwrap().is_none());
+    assert!(!demo_dir.exists() && !loose.exists());
+    assert_eq!(std::fs::read(real_dir.join("mine.pdf")).unwrap(), b"real");
+    assert_eq!(db.list_threads(None, "inbox", None, false, false, 50, None).unwrap().len(), 1);
+    drop(db);
+
+    // The next launch stays free of samples.
+    let db = Database::open(&path).unwrap();
+    startup(&db);
+    assert_eq!(db.list_accounts().unwrap().len(), 1);
+    assert!(db.get_message_for_security("demo-msg-phishing").unwrap().is_none());
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn samples_are_seeded_only_while_no_real_account_exists() {
+    // A brand-new install still opens on the samples, phishing example included.
+    let fresh = Database::open_in_memory().unwrap();
+    assert!(!crate::commands::retire_demo_mailbox(&fresh, std::path::Path::new("missing")).unwrap());
+    assert!(fresh.seed_demo_if_empty().unwrap());
+    fresh.ensure_demo_phishing_sample().unwrap();
+    assert!(fresh.get_message_for_security("demo-msg-phishing").unwrap().is_some());
+    assert!(!crate::commands::retire_demo_mailbox(&fresh, std::path::Path::new("missing")).unwrap());
+    assert_eq!(fresh.demo_account_ids().unwrap(), ["demo-waftmail"]);
+
+    // Only a real account: nothing is seeded.
+    let own = Database::open_in_memory().unwrap();
+    own_account(&own, "acc-own", ProviderKind::Gmail, AuthMethod::Oauth);
+    assert!(!own.seed_demo_if_empty().unwrap());
+    own.ensure_demo_phishing_sample().unwrap();
+    assert!(own.demo_account_ids().unwrap().is_empty());
+    assert!(own.get_message_for_security("demo-msg-phishing").unwrap().is_none());
+
+    // An older install that has samples beside real mail but lacks the phishing example does
+    // not get it back.
+    let dir = scratch();
+    let path = dir.join("older.sqlite");
+    let older = Database::open(&path).unwrap();
+    older.seed_demo_if_empty().unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("DELETE FROM threads WHERE id IN (SELECT thread_id FROM messages WHERE id='demo-msg-phishing')", [])
+        .unwrap();
+    own_account(&older, "acc-older", ProviderKind::Icloud, AuthMethod::Password);
+    older.ensure_demo_phishing_sample().unwrap();
+    assert!(older.get_message_for_security("demo-msg-phishing").unwrap().is_none());
+    drop(older);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_new_password_is_checked_against_the_account_before_any_server_is_contacted() {
+    let db = Database::open_in_memory().unwrap();
+    db.seed_demo_if_empty().unwrap();
+    own_account(&db, "acc-qq", ProviderKind::Qq, AuthMethod::Password);
+    own_account(&db, "acc-gmail", ProviderKind::Gmail, AuthMethod::Password);
+    own_account(&db, "acc-outlook", ProviderKind::Outlook, AuthMethod::Oauth);
+    let target = |id: &str, password: &str| crate::commands::password_update_target(&db, id, password);
+
+    assert_eq!(target("acc-gone", "secret").unwrap_err(), "账号不存在");
+    assert_eq!(
+        target("acc-outlook", "secret").unwrap_err(),
+        "这个邮箱通过浏览器授权登录，请使用「重新授权」"
+    );
+    assert!(target("demo-waftmail", "secret").is_err());
+    assert_eq!(target("acc-qq", "  \t ").unwrap_err(), "请输入密码或授权码");
+    let (account, password) = target("acc-qq", "  abcd efgh  ").unwrap();
+    assert_eq!((account.id.as_str(), password.as_str()), ("acc-qq", "abcd efgh"));
+    assert_eq!(target("acc-gmail", " abcd efgh ijkl mnop ").unwrap().1, "abcdefghijklmnop");
+}
+
+#[test]
+fn saving_a_new_password_resumes_sync_only_once_it_is_stored() {
+    let db = Database::open_in_memory().unwrap();
+    let id = own_account(&db, "acc-pw", ProviderKind::Netease163, AuthMethod::Password).id;
+    db.set_account_reauth(&id, true).unwrap();
+    assert!(!db.can_sync_in_background(&id).unwrap());
+
+    // The credential store refuses: the account keeps waiting for a password.
+    let refused = crate::commands::store_account_password(&db, &id, "new".into(), |_, _| {
+        Err("Failed to store credential".into())
+    });
+    assert!(refused.is_err());
+    assert!(db.account_needs_reauth(&id).unwrap());
+
+    let mut stored = None;
+    let account = crate::commands::store_account_password(&db, &id, "new-code".into(), |account, secret| {
+        stored = Some((account.to_string(), secret.clone()));
+        Ok(())
+    })
+    .unwrap();
+    assert!(!account.needs_reauth);
+    assert!(db.can_sync_in_background(&id).unwrap());
+    assert!(db.sync_account_ids().unwrap().contains(&id));
+    let (account_id, secret) = stored.unwrap();
+    assert_eq!(account_id, id);
+    assert_eq!(secret.password.as_deref(), Some("new-code"));
+    assert!(secret.access_token.is_none() && secret.refresh_token.is_none());
+
+    // An account removed while the server was being asked gets no credential.
+    let mut saved = false;
+    let gone = crate::commands::store_account_password(&db, "acc-removed", "x".into(), |_, _| {
+        saved = true;
+        Ok(())
+    });
+    assert!(gone.is_err() && !saved);
+}
+
+#[tokio::test]
+async fn imap_login_distinguishes_transient_refusals_from_rejected_credentials() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    for (reply, rejected) in [
+        ("NO [AUTHENTICATIONFAILED] Invalid credentials", true),
+        ("NO [ALERT] Application-specific password required", true),
+        ("NO [EXPIRED] App password expired", true),
+        ("NO Incorrect password", true),
+        ("NO [UNAVAILABLE] Service temporarily busy", false),
+        ("NO [LIMIT] Invalid credentials check is temporarily unavailable", false),
+        ("NO Server temporarily busy, try again later", false),
+        ("NO [ALERT] Too many simultaneous connections (Failure)", false),
+        ("NO LOGIN failed", false),
+    ] {
+        let (client, server) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            let mut server = BufReader::new(server);
+            let mut line = String::new();
+            server.read_line(&mut line).await.unwrap();
+            let (tag, command) = line.split_once(' ').unwrap();
+            assert!(command.starts_with("LOGIN "));
+            server
+                .get_mut()
+                .write_all(format!("{tag} {reply}\r\n").as_bytes())
+                .await
+                .unwrap();
+        });
+        let error = async_imap::Client::new(client)
+            .login("reader@example.invalid", "fixture")
+            .await
+            .err()
+            .expect("the test server refused the login")
+            .0;
+        server.await.unwrap();
+        assert_eq!(crate::mail::imap::credentials_rejected(&error), rejected, "{reply}");
+    }
+}
+
+#[test]
+fn only_a_refused_password_stops_sync_and_asks_for_a_new_one() {
+    use crate::mail::imap::{credentials_rejected, login_rejected, LOGIN_REJECTED};
+    use async_imap::error::Error;
+
+    let refused = Error::No("code: None, info: Some(\"[AUTHENTICATIONFAILED] Invalid credentials\")".into());
+    assert!(credentials_rejected(&refused));
+    assert!(credentials_rejected(&Error::No("code: Some(Alert), info: Some(\"Application-specific password required\")".into())));
+    assert!(!credentials_rejected(&Error::No("code: None, info: Some(\"[UNAVAILABLE] Try later\")".into())));
+    assert!(!credentials_rejected(&Error::No("code: None, info: Some(\"[limit] Too many connections\")".into())));
+    assert!(!credentials_rejected(&Error::Bad("code: None, info: None".into())));
+    assert!(!credentials_rejected(&Error::ConnectionLost));
+    assert!(!credentials_rejected(&Error::Io(std::io::Error::other("reset"))));
+
+    let db = Database::open_in_memory().unwrap();
+    let password = own_account(&db, "acc-pw", ProviderKind::Yahoo, AuthMethod::Password);
+    let oauth = own_account(&db, "acc-oauth", ProviderKind::Gmail, AuthMethod::Oauth);
+    let rejection = format!("{LOGIN_REJECTED}: AUTHENTICATIONFAILED");
+    assert!(login_rejected(&rejection));
+
+    for error in ["IMAP 登录超时，请检查网络连接或授权码", "无法连接 IMAP 服务器 imap.example.invalid:993: reset"] {
+        assert!(!login_rejected(error));
+        crate::mail::sync::note_rejected_password(&db, &password, error);
+    }
+    crate::mail::sync::note_rejected_password(&db, &oauth, &rejection);
+    assert!(!db.account_needs_reauth(&password.id).unwrap());
+    assert!(!db.account_needs_reauth(&oauth.id).unwrap());
+
+    crate::mail::sync::note_rejected_password(&db, &password, &rejection);
+    assert!(db.can_sync_in_background(&password.id).unwrap());
+    crate::mail::sync::imap_password_accepted(&db, &password.id).unwrap();
+    assert_eq!(db.get_sync_cursor(&password.id, "imap_login_last_reply").unwrap().as_deref(), Some("AUTHENTICATIONFAILED"));
+    crate::mail::sync::note_rejected_password(&db, &password, &rejection);
+    assert!(db.can_sync_in_background(&password.id).unwrap());
+    crate::mail::sync::note_rejected_password(&db, &password, &rejection);
+    assert!(db.account_needs_reauth(&password.id).unwrap());
+    assert!(!db.can_sync_in_background(&password.id).unwrap());
+    assert!(!db.sync_account_ids().unwrap().contains(&password.id));
+    // A later successful login clears it before any folder reads.
+    crate::mail::sync::imap_password_accepted(&db, &password.id).unwrap();
+    assert!(!db.account_needs_reauth(&password.id).unwrap());
+    assert!(db.get_account(&password.id).unwrap().unwrap().last_synced_at.is_none());
+}
+
+#[test]
+fn marking_a_folder_read_covers_unloaded_mail_and_undo_restores_only_what_was_unread() {
+    let db = Database::open_in_memory().unwrap();
+    let a = account(&db);
+    let inbox = format!("{a}:inbox");
+    let project = db.upsert_folder(&a, "Project", "Project", "label", None, 10).unwrap();
+    let mail = |folder: &str, uid: i64, thread: &str, unread: bool| {
+        let mut m = source(&a, folder, 10, &format!("read-all-{uid}"));
+        m.id = format!("{a}:read-all:{uid}");
+        m.remote_uid = Some(uid);
+        m.provider_msg_id = Some(format!("read-all-{uid}"));
+        m.provider_thread_id = Some(thread.into());
+        m.is_unread = unread;
+        m.in_inbox = folder == inbox;
+        m.date = 1_000 + uid;
+        m
+    };
+    // More unread conversations than the list loads at once (150 per page).
+    for uid in 1..=155 {
+        db.upsert_message(mail(&inbox, uid, &format!("single-{uid}"), true)).unwrap();
+    }
+    let partly_read = mail(&inbox, 200, "mixed", false);
+    let unread_reply = mail(&inbox, 201, "mixed", true);
+    db.upsert_message(partly_read.clone()).unwrap();
+    db.upsert_message(unread_reply.clone()).unwrap();
+    db.upsert_message(mail(&project, 300, "project", true)).unwrap();
+    let mut junk = mail(&format!("{a}:spam"), 400, "junk", true);
+    junk.is_spam = true;
+    db.upsert_message(junk.clone()).unwrap();
+    let unread = |role: &str, folder: Option<&str>| {
+        db.list_threads(Some(&a), role, folder, true, false, 1_000, None).unwrap().len()
+    };
+    assert_eq!(unread("inbox", None), 156);
+
+    assert!(db.mark_scope_read(Some(&a), "label", None, false).is_err());
+    let (none, nothing) = db.mark_scope_read(Some(&a), "inbox", None, true).unwrap();
+    assert!(none.is_empty() && nothing.thread_count == 0 && nothing.message_ids.is_empty());
+
+    let (ops, result) = db.mark_scope_read(Some(&a), "inbox", None, false).unwrap();
+    assert_eq!(result.thread_count, 156);
+    assert_eq!(result.message_ids.len(), 156);
+    assert!(result.message_ids.contains(&unread_reply.id));
+    assert!(!result.message_ids.contains(&partly_read.id));
+    assert_eq!(ops.len(), 156);
+    for op in &ops {
+        let payload: crate::db::MutationOpPayload = serde_json::from_str(&op.payload_json).unwrap();
+        assert_eq!((op.account_id.as_str(), payload.action.as_str()), (a.as_str(), "read"));
+        assert!(!payload.remote_uids.is_empty());
+    }
+    assert_eq!(unread("inbox", None), 0);
+    // Other folders keep their unread mail.
+    assert_eq!(unread("label", Some(&project)), 1);
+    assert_eq!(unread("spam", None), 1);
+
+    let undo = db.restore_unread(&result.message_ids).unwrap();
+    assert_eq!(undo.len(), 156);
+    for op in &undo {
+        let payload: crate::db::MutationOpPayload = serde_json::from_str(&op.payload_json).unwrap();
+        assert_eq!(payload.action, "unread");
+        assert_eq!(payload.remote_uids.len(), 1, "only the message that was unread");
+        assert!(payload.message_id.is_some());
+    }
+    assert_eq!(unread("inbox", None), 156);
+    assert!(db.get_message_for_security(&unread_reply.id).unwrap().unwrap().is_unread);
+    assert!(!db.get_message_for_security(&partly_read.id).unwrap().unwrap().is_unread);
+    assert!(db.restore_unread(&result.message_ids).unwrap().is_empty());
+
+    let (_, label) = db.mark_scope_read(Some(&a), "label", Some(&project), false).unwrap();
+    assert_eq!(label.thread_count, 1);
+    assert_eq!(unread("label", Some(&project)), 0);
+    let (spam_ops, spam) = db.mark_scope_read(Some(&a), "spam", None, false).unwrap();
+    assert_eq!(spam.message_ids, [junk.id.clone()]);
+    assert_eq!(spam_ops.len(), 1);
+    assert_eq!(unread("spam", None), 0);
+    assert_eq!(unread("inbox", None), 156);
+}
+
+fn set_sync_window(db: &Database, days: Option<u32>) {
+    let mut settings = db.get_settings().unwrap();
+    settings.sync_window_days = days;
+    db.save_settings(&settings).unwrap();
+}
+
+#[tokio::test]
+async fn gmail_download_range_lists_recent_mail_and_a_longer_range_lists_again() {
+    const OLD_MS: i64 = 1_577_872_800_000; // 1 January 2020
+    let recent_ms = chrono::Utc::now().timestamp_millis() - 86_400_000;
+    let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = requests.clone();
+    let history_gone = Arc::new(AtomicBool::new(false));
+    let gone = history_gone.clone();
+    let (base, srv) = server(move |path, _| {
+        log.lock().unwrap().push(path.to_owned());
+        let id = path.split('?').next().unwrap().rsplit('/').next().unwrap().to_owned();
+        if path == "/labels" {
+            (200, json!({"labels": []}))
+        } else if path.starts_with("/profile") {
+            (200, json!({"historyId": "7"}))
+        } else if path.starts_with("/history") {
+            if gone.load(Ordering::SeqCst) {
+                (404, json!({}))
+            } else {
+                (200, json!({"historyId": "7"}))
+            }
+        } else if path.starts_with("/messages?") {
+            // Gmail applies the range itself; without one it lists everything.
+            let ids: &[&str] = if path.contains("q=after") { &["new1", "new2"] } else { &["old1", "new1", "new2"] };
+            (200, json!({"messages": ids.iter().map(|id| json!({"id": id})).collect::<Vec<_>>()}))
+        } else {
+            let date = if id.starts_with("old") { OLD_MS } else { recent_ms };
+            (200, json!({"id": id, "threadId": id, "labelIds": ["INBOX"], "internalDate": date.to_string(),
+                "payload": {"headers": [{"name": "Subject", "value": id}]}}))
+        }
+    })
+    .await;
+    let db = Database::open_in_memory().unwrap();
+    let a = account(&db);
+    let sync = || gmail::sync_gmail_at(&db, &a, "fixture-token", &base);
+    let listings = |requests: &Mutex<Vec<String>>| {
+        let seen: Vec<String> = requests.lock().unwrap().drain(..).filter(|p| p.starts_with("/messages?")).collect();
+        seen
+    };
+
+    set_sync_window(&db, Some(30));
+    assert_eq!(sync().await.unwrap(), 2);
+    let first = listings(&requests);
+    assert_eq!(first.len(), 1);
+    let since = first[0].split("q=after%3A").nth(1).unwrap().split('&').next().unwrap().parse::<i64>().unwrap();
+    let expected = (chrono::Utc::now().timestamp_millis() - 30 * 86_400_000) / 1000;
+    assert!((since - expected).abs() < 60, "{since} vs {expected}");
+    assert_eq!(db.remote_ids(&a, None, "gmail").unwrap().len(), 2);
+
+    // The same range follows the history and lists nothing again.
+    assert_eq!(sync().await.unwrap(), 0);
+    assert!(listings(&requests).is_empty());
+
+    // All mail: one new listing without a range brings in the older message.
+    set_sync_window(&db, None);
+    sync().await.unwrap();
+    let wider = listings(&requests);
+    assert_eq!(wider.len(), 1);
+    assert!(!wider[0].contains("q="));
+    assert_eq!(db.remote_ids(&a, None, "gmail").unwrap().len(), 3);
+
+    // Back to 30 days, then the history expires: the new listing is limited to the range,
+    // and the older message, which it does not include, is kept rather than removed.
+    set_sync_window(&db, Some(30));
+    assert_eq!(sync().await.unwrap(), 0);
+    assert!(listings(&requests).is_empty());
+    history_gone.store(true, Ordering::SeqCst);
+    sync().await.unwrap();
+    assert!(listings(&requests)[0].contains("q=after"));
+    assert_eq!(db.remote_ids(&a, None, "gmail").unwrap().len(), 3);
+    srv.abort();
+}
+
+#[tokio::test]
+async fn outlook_download_range_filters_the_delta_and_a_longer_range_starts_a_new_one() {
+    let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = requests.clone();
+    let (base, srv) = server(move |path, base| {
+        log.lock().unwrap().push(path.to_owned());
+        if path.contains("/messages/delta") {
+            let ids: &[&str] = if path.contains("$filter=") { &["new"] } else { &["old", "new"] };
+            let value: Vec<_> = ids.iter().map(|id| {
+                let received = if *id == "old" { "2020-01-01T10:00:00Z".to_owned() }
+                    else { (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339() };
+                json!({"id": id, "conversationId": id, "subject": id, "receivedDateTime": received,
+                    "body": {"contentType": "text", "content": "hello"}})
+            }).collect();
+            (200, json!({"value": value, "@odata.deltaLink": format!("{base}/done")}))
+        } else if path == "/done" {
+            (200, json!({"value": [], "@odata.deltaLink": format!("{base}/done")}))
+        } else {
+            (404, json!({}))
+        }
+    })
+    .await;
+    let db = Database::open_in_memory().unwrap();
+    let a = account(&db);
+    let folder = format!("{a}:inbox");
+    let sync = || graph::sync_graph_folder(&db, &a, "fixture-token", "inbox", &folder, "inbox", &base);
+    let deltas = || -> Vec<String> {
+        requests.lock().unwrap().drain(..).filter(|p| p.contains("/messages/delta")).collect()
+    };
+
+    set_sync_window(&db, Some(30));
+    assert_eq!(sync().await.unwrap(), 1);
+    let first = deltas();
+    assert_eq!(first.len(), 1);
+    assert!(first[0].contains("$filter=receivedDateTime+ge+"), "{}", first[0]);
+    assert!(db.get_message_for_security(&format!("{a}:graph:old")).unwrap().is_none());
+
+    // The saved delta link carries on; no new listing.
+    assert_eq!(sync().await.unwrap(), 0);
+    assert!(deltas().is_empty());
+
+    // All mail starts a new listing without the filter.
+    set_sync_window(&db, None);
+    assert_eq!(sync().await.unwrap(), 2);
+    assert!(!deltas()[0].contains("$filter="));
+    assert!(db.get_message_for_security(&format!("{a}:graph:old")).unwrap().is_some());
+
+    // A shorter range keeps following the existing link and keeps the older message.
+    set_sync_window(&db, Some(30));
+    assert_eq!(sync().await.unwrap(), 0);
+    assert!(deltas().is_empty());
+    assert!(db.get_message_for_security(&format!("{a}:graph:old")).unwrap().is_some());
+    srv.abort();
 }

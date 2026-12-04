@@ -1,15 +1,29 @@
 pub mod ai;
+#[cfg(target_os = "macos")]
+mod agent;
 pub mod commands;
+mod compose_window;
 pub mod credentials;
 pub mod db;
+pub mod decision;
+mod desktop_update;
+mod http;
 pub mod mail;
 pub mod models;
+#[cfg(test)]
+mod perf_tests;
+#[cfg(test)]
+mod decision_tests;
 pub mod privacy;
 pub mod providers;
 #[cfg(test)]
 mod reliability_tests;
 pub mod security;
 pub mod translate;
+mod tray;
+mod mail_notifications;
+#[cfg(target_os = "windows")]
+mod windows_appearance;
 
 use commands::AppState;
 use db::Database;
@@ -17,6 +31,40 @@ use std::path::Path;
 use tauri::{Emitter, Manager};
 
 pub(crate) static DELIVERY_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Gives every stored message that has no risk verdict yet its verdict (after an update
+/// changed the rules, that is the whole mailbox), 32 messages at a time.
+///
+/// `announce` makes the window read everything again. It used to run after every batch,
+/// which on a large mailbox meant hundreds of full refreshes in a row. It now runs after
+/// the first batch, then at most once per `pause`, and once more when the work is done, so
+/// the window ends up showing exactly the same verdicts.
+pub(crate) fn backfill_security(db: &Database, pause: std::time::Duration, mut announce: impl FnMut()) {
+    let mut cursor = String::new();
+    let mut announced_at: Option<std::time::Instant> = None;
+    let mut unannounced = false;
+    loop {
+        match db.backfill_security_batch(&cursor) {
+            Ok(Some(last)) => cursor = last,
+            Ok(None) => break,
+            Err(e) => {
+                tracing::error!("本地邮件风险检查失败: {e}");
+                break;
+            }
+        }
+        if announced_at.is_none_or(|at| at.elapsed() >= pause) {
+            announce();
+            announced_at = Some(std::time::Instant::now());
+            unannounced = false;
+        } else {
+            unannounced = true;
+        }
+        std::thread::yield_now();
+    }
+    if unannounced {
+        announce();
+    }
+}
 
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -47,19 +95,34 @@ fn get_startup_issue(app: tauri::AppHandle) -> Option<StartupIssue> {
 }
 
 pub fn apply_window_theme(app: &tauri::AppHandle, theme: &str) {
-    #[cfg(target_os = "macos")]
-    if let Some(window) = app.get_webview_window("main") {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
         let native_theme = match theme {
             "light" => Some(tauri::Theme::Light),
             "dark" => Some(tauri::Theme::Dark),
             _ => None,
         };
-        let _ = window.set_theme(native_theme);
+        for window in app.webview_windows().values() {
+            let _ = window.set_theme(native_theme);
+            #[cfg(target_os = "windows")]
+            windows_appearance::apply(
+                window,
+                native_theme.unwrap_or_else(|| window.theme().unwrap_or(tauri::Theme::Light)),
+            );
+        }
     }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = (app, theme);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let context = tauri::generate_context!();
+    #[cfg(target_os = "macos")]
+    if let Some(code) = agent::cli::run_if_requested(&context.config().identifier) {
+        std::process::exit(code);
+    }
+
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     tracing_subscriber::fmt()
@@ -69,9 +132,50 @@ pub fn run() {
         )
         .init();
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // A second launch (say from the Start menu while Waft sits in the tray) brings back the
+    // running window instead of opening the same mailbox twice. macOS does this itself.
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        tray::show_main(app);
+    }));
+    let builder = builder
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init());
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let builder = builder
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init());
+
+    let builder = builder.on_window_event(|window, event| match event {
+        tauri::WindowEvent::CloseRequested { api, .. } => {
+            if tray::hide_instead_of_closing(window) {
+                api.prevent_close();
+            }
+        }
+        #[cfg(target_os = "windows")]
+        tauri::WindowEvent::ThemeChanged(theme) => {
+            if let Some(window) = window.get_webview_window(window.label()) {
+                windows_appearance::apply(&window, *theme);
+            }
+        }
+        _ => {}
+    });
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    let context = {
+        let mut context = context;
+        for window in &mut context.config_mut().app.windows {
+            window.transparent = false;
+        }
+        context
+    };
+
+    builder
+        .manage(compose_window::ComposeWindows::default())
         .setup(|app| {
+            #[cfg(target_os = "windows")]
+            apply_window_theme(app.handle(), "system");
             let storage = app.path().app_data_dir()
                 .map_err(|e| StartupIssue {
                     stage: "查找本地邮件数据",
@@ -88,6 +192,15 @@ pub fn run() {
                 }
             };
             mail::files::set_staging_dir(data_dir.join("staged-attachments"));
+            providers::domain_icon::set_cache_dir(data_dir.join("domain-icons"));
+            // Sample mail is only for a mailbox with no real account. Once one exists, the
+            // samples go (also for those who added an account before this rule) and never
+            // come back; a brand-new install still starts with them.
+            if let Err(e) = commands::retire_demo_mailbox(&db, &data_dir.join("attachments")) {
+                tracing::error!("移除示例邮箱失败: {e}");
+            }
+            let _ = db.seed_demo_if_empty();
+            let _ = db.ensure_demo_phishing_sample();
             // Some time after launch, drop staged attachment files nothing refers to any more.
             let sweep_db = db.clone();
             tauri::async_runtime::spawn(async move {
@@ -103,6 +216,13 @@ pub fn run() {
             let delivery_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 loop {
+                    let activity = match desktop_update::begin_activity() {
+                        Ok(activity) => activity,
+                        Err(_) => {
+                            DELIVERY_CHANGED.notified().await;
+                            continue;
+                        }
+                    };
                     match delivery_db.claim_delivery(chrono::Utc::now().timestamp_millis()) {
                         Ok(Some((id, req))) => {
                             // Each message goes out on its own task: one slow server no
@@ -110,6 +230,7 @@ pub fn run() {
                             let db = delivery_db.clone();
                             let app = delivery_app.clone();
                             tauri::async_runtime::spawn(async move {
+                                let _activity = activity;
                                 let result = mail::sync::send_message_now(&db, &req)
                                     .await
                                     .unwrap_or_else(|detail| models::SendResponse {
@@ -124,50 +245,46 @@ pub fn run() {
                                 let _ = app.emit("waftmail://data-changed", ());
                             });
                         }
-                        Ok(None) => match delivery_db.next_delivery_at() {
-                            Ok(Some(due)) => {
-                                let delay = due
-                                    .saturating_sub(chrono::Utc::now().timestamp_millis())
-                                    .max(0) as u64;
-                                let _ = tokio::time::timeout(
-                                    std::time::Duration::from_millis(delay),
-                                    DELIVERY_CHANGED.notified(),
-                                )
-                                .await;
+                        Ok(None) => {
+                            drop(activity);
+                            match delivery_db.next_delivery_at() {
+                                Ok(Some(due)) => {
+                                    let delay = due
+                                        .saturating_sub(chrono::Utc::now().timestamp_millis())
+                                        .max(0) as u64;
+                                    let _ = tokio::time::timeout(
+                                        std::time::Duration::from_millis(delay),
+                                        DELIVERY_CHANGED.notified(),
+                                    )
+                                    .await;
+                                }
+                                Ok(None) => DELIVERY_CHANGED.notified().await,
+                                Err(e) => {
+                                    tracing::error!("读取下次投递时间失败: {e}");
+                                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                                }
                             }
-                            Ok(None) => DELIVERY_CHANGED.notified().await,
-                            Err(e) => {
-                                tracing::error!("读取下次投递时间失败: {e}");
-                                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-                            }
-                        },
+                        }
                         Err(e) => {
+                            drop(activity);
                             tracing::error!("读取发件箱失败: {e}");
                             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                         }
                     }
                 }
             });
-            let _ = db.seed_demo_if_empty();
-            let _ = db.ensure_demo_phishing_sample();
             let security_db = db.clone();
             let security_app = app.handle().clone();
             tauri::async_runtime::spawn_blocking(move || {
-                let mut cursor = String::new();
-                loop {
-                    match security_db.backfill_security_batch(&cursor) {
-                        Ok(Some(last)) => cursor = last,
-                        Ok(None) => break,
-                        Err(e) => { tracing::error!("本地邮件风险检查失败: {e}"); break; }
-                    }
+                backfill_security(&security_db, std::time::Duration::from_millis(1500), || {
                     let _ = security_app.emit("waftmail://data-changed", ());
-                    std::thread::yield_now();
-                }
+                });
             });
 
             if let Ok(settings) = db.get_settings() {
                 apply_window_theme(app.handle(), &settings.theme);
             }
+            tray::create(app.handle(), &db.get_settings().map(|s| s.language).unwrap_or_default());
 
             #[cfg(target_os = "macos")]
             if let Some(window) = app.get_webview_window("main") {
@@ -176,34 +293,79 @@ pub fn run() {
             }
 
             tauri::async_runtime::spawn(mail::sync::background_sync(app.handle().clone(), db.clone()));
+            // Mail that arrived while the decision model was off or unreachable is caught up
+            // on shortly after launch.
+            let (decision_app, decision_db) = (app.handle().clone(), db.clone());
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                decision::schedule(&decision_app, &decision_db);
+            });
 
             app.manage(AppState { db });
+            #[cfg(target_os = "macos")]
+            {
+                app.manage(agent::Bridge::default());
+                if let Err(error) = app.state::<agent::Bridge>().restore(app.handle(), &app.state::<AppState>().db) {
+                    tracing::warn!(%error, "Could not restore Agent access");
+                }
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             get_startup_issue,
+            #[cfg(target_os = "macos")]
+            agent::get_agent_access,
+            #[cfg(target_os = "macos")]
+            agent::save_agent_access,
+            compose_window::open_compose_window,
+            compose_window::compose_window_draft,
+            desktop_update::desktop_update_target,
+            desktop_update::reserve_desktop_update,
+            desktop_update::release_desktop_update,
+            desktop_update::restart_after_update,
+            commands::get_decision_config,
+            commands::save_decision_config,
+            commands::decision_backfill,
+            commands::test_decision_connection,
+            commands::decision_check_draft,
+            commands::get_message_triage,
+            commands::get_triage_counts,
             commands::list_provider_presets,
             commands::discover_email_autoconfig,
+            commands::get_domain_icon,
             commands::test_imap_connection,
             commands::add_password_account,
             commands::start_oauth_account,
             commands::list_accounts,
             commands::update_account_profile,
+            commands::update_account_password,
             commands::review_sync_ops,
             commands::dismiss_review_op,
+            commands::retry_review_flag,
             commands::account_removal_counts,
+            commands::local_storage_info,
+            commands::clear_local_storage,
             commands::remove_account,
             commands::list_folders,
             commands::update_folder_meta,
+            commands::rename_folder,
+            commands::delete_folder,
+            commands::set_folder_hidden,
             commands::list_threads,
             commands::get_thread_detail,
             commands::get_message_body,
+            commands::load_inline_images,
             commands::set_message_spam,
             commands::undo_message_spam,
             commands::mutate_threads,
+            commands::mark_folder_read,
+            commands::restore_unread,
             commands::sync_account,
             commands::search_messages,
             commands::suggest_contacts,
+            commands::preview_contact_import,
+            commands::import_contacts_csv,
+            commands::export_contacts_csv,
             commands::send_message,
             commands::allow_image_sender,
             commands::revoke_image_sender,
@@ -233,9 +395,25 @@ pub fn run() {
             commands::preview_mail_link,
             commands::prepare_forward_attachments,
             commands::save_attachment_to_downloads,
+            commands::unsubscribe_message,
             commands::export_message_eml,
             commands::get_message_raw_source,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Waft");
+        .build(context)
+        .expect("error while running Waft")
+        .run(|app, event| {
+            // macOS: clicking the Dock icon while the window is hidden brings it back.
+            #[cfg(target_os = "macos")]
+            match event {
+                tauri::RunEvent::Reopen { has_visible_windows: false, .. } => tray::show_main(app),
+                tauri::RunEvent::Exit => {
+                    if let Some(bridge) = app.try_state::<agent::Bridge>() {
+                        bridge.stop();
+                    }
+                }
+                _ => {}
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (app, event);
+        });
 }

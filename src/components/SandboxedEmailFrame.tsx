@@ -1,8 +1,12 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { uiDiagnostic, uiText, useUiLanguage } from "@/i18n";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   applyDarkLuminanceInversion,
-  transformHtmlForDarkMode,
+  transformHtmlForDarkModeCached,
 } from "@/lib/darkFormatter";
+import { createFrameCoalescer, frameOrTimeout, type FrameCoalescer } from "@/lib/frameCoalescer";
+import { jsonEqual } from "@/lib/jsonEqual";
+import { perfMeasureFromMark, perfMeasureSince, perfNow, perfTime } from "@/lib/perf";
 import {
   applyTranslatedRecord,
   collectAndWrapParagraphs,
@@ -14,6 +18,7 @@ import { toast } from "sonner";
 import { openMailLink } from "@/lib/mailConfirmation";
 import { api } from "@/lib/tauri";
 import { cn } from "@/lib/cn";
+import type { AttachmentInfo } from "@/types/mail";
 
 interface RenderedLink {
   href: string;
@@ -46,12 +51,13 @@ export interface EmailTranslationState {
   translatedCount?: number;
 }
 
-export function SandboxedEmailFrame({
+export const SandboxedEmailFrame = memo(function SandboxedEmailFrame({
   html,
   allowRemoteImages,
   darken,
   isDark,
   declaresDarkScheme,
+  inlineImages,
   textZoom,
   messageId,
   translationTarget,
@@ -65,6 +71,7 @@ export function SandboxedEmailFrame({
   darken: boolean;
   isDark: boolean;
   declaresDarkScheme: boolean;
+  inlineImages?: readonly AttachmentInfo[];
   textZoom: number;
   messageId?: string;
   translationTarget?: string | null;
@@ -73,6 +80,7 @@ export function SandboxedEmailFrame({
   translationProvider?: string;
   onTranslationUpdate?: (state: EmailTranslationState) => void;
 }) {
+  useUiLanguage();
   const containerRef = useRef<HTMLDivElement>(null);
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const roRef = useRef<ResizeObserver | null>(null);
@@ -121,27 +129,33 @@ export function SandboxedEmailFrame({
   // Height changes animate only after the first measurement, so a freshly opened mail
   // appears at its real size instead of visibly growing from the placeholder height.
   const [settled, setSettled] = useState(false);
+  const inlineImagesRef = useRef(inlineImages);
+  inlineImagesRef.current = inlineImages;
 
   const isDarkActive = darken && isDark;
   // When user disables "调暗邮件" while app is dark, render email on a true light paper card
-  const isLightPaperInDark = isDark && !darken && !declaresDarkScheme;
+  const isLightPaperInDark = isDark && !darken;
+  const colorScheme = isDark && !isLightPaperInDark ? "dark" : "light";
 
   const preparedHtml = useMemo(() => {
     if (isDarkActive) {
-      return transformHtmlForDarkMode(html, declaresDarkScheme);
+      return transformHtmlForDarkModeCached(html, declaresDarkScheme);
     }
     return html;
   }, [html, isDarkActive, declaresDarkScheme]);
 
+  const srcDocBuiltAt = useRef(0);
   // Never rebuild srcDoc when toggling quotes — keeps iframe zero-flash!
   const srcDoc = useMemo(() => {
+    srcDocBuiltAt.current = perfNow();
     const bodyBg = isLightPaperInDark ? "#ffffff" : "transparent";
     const bodyPadding = isLightPaperInDark ? "18px 20px" : "2px 0";
-    const textColor = isDarkActive ? "#eceef2" : "#18181c";
-    const linkColor = isDarkActive ? "#7cb3ff" : "#1d4ed8";
+    const textColor = colorScheme === "dark" ? "#eceef2" : "#18181c";
+    const linkColor = colorScheme === "dark" ? "#7cb3ff" : "#1d4ed8";
 
+    // A different scheme on the iframe and its document gives the transparent canvas an opaque backdrop.
     return `<!doctype html>
-<html>
+<html style="color-scheme: ${colorScheme} !important;">
 <head>
 <meta charset="utf-8">
 <meta name="referrer" content="no-referrer">
@@ -153,7 +167,6 @@ export function SandboxedEmailFrame({
     padding: ${bodyPadding};
     height: auto !important;
     min-height: 0 !important;
-    overflow: hidden;
     background: ${bodyBg};
     color: ${textColor};
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
@@ -162,6 +175,8 @@ export function SandboxedEmailFrame({
     word-wrap: break-word;
     -webkit-font-smoothing: auto;
   }
+  html { overflow-x: auto !important; overflow-y: hidden !important; }
+  body { overflow: visible !important; }
   font.waftmail-tr { font: inherit; color: inherit; }
   table { max-width: 100%; }
   img { max-width: 100%; border-radius: 6px; }
@@ -179,21 +194,40 @@ export function SandboxedEmailFrame({
   }, [
     preparedHtml,
     allowRemoteImages,
-    isDarkActive,
+    colorScheme,
     isLightPaperInDark,
     textZoom,
   ]);
 
+  const measureNow = useCallback((doc: Document) => {
+    if (!doc.body || doc !== iframeRef.current?.contentDocument) return;
+    perfTime("waft:mail-measure", () => {
+      const nextLinks = renderedLinks(doc);
+      setLinks((old) => jsonEqual(old, nextLinks) ? old : nextLinks);
+      // Measure body rather than documentElement so shrinking translated text contracts iframe cleanly
+      const rectHeight = doc.body.getBoundingClientRect().height;
+      const scaledScroll = doc.body.scrollHeight * scaleRef.current;
+      const next = Math.max(40, Math.ceil(Math.max(rectHeight, scaledScroll)) + 16);
+      setHeight((prev) => (Math.abs(prev - next) >= 2 ? next : prev));
+    });
+  }, []);
+
+  // Loading, timers, every image and the resize observer all ask for a measurement, often
+  // several within one frame, and each one lays the mail out and visits every link. The
+  // first request of a frame is measured at once, as before; the rest of that frame is
+  // answered by one measurement at the start of the next.
+  const measureQueue = useRef<FrameCoalescer<Document> | null>(null);
+  if (!measureQueue.current) {
+    measureQueue.current = createFrameCoalescer<Document>(
+      (doc) => measureNow(doc),
+      frameOrTimeout(window, 100)
+    );
+  }
   const measureHeight = useCallback((doc: Document) => {
     if (!doc.body || doc !== iframeRef.current?.contentDocument) return;
-    const nextLinks = renderedLinks(doc);
-    setLinks((old) => JSON.stringify(old) === JSON.stringify(nextLinks) ? old : nextLinks);
-    // Measure body rather than documentElement so shrinking translated text contracts iframe cleanly
-    const rectHeight = doc.body.getBoundingClientRect().height;
-    const scaledScroll = doc.body.scrollHeight * scaleRef.current;
-    const next = Math.max(40, Math.ceil(Math.max(rectHeight, scaledScroll)) + 16);
-    setHeight((prev) => (Math.abs(prev - next) >= 2 ? next : prev));
+    measureQueue.current?.request(doc);
   }, []);
+  useEffect(() => () => measureQueue.current?.cancel(), []);
 
   const recomputeScale = useCallback(
     (doc: Document) => {
@@ -209,16 +243,39 @@ export function SandboxedEmailFrame({
         doc.body.scrollWidth,
         doc.documentElement.scrollWidth
       );
-      const scale =
-        availWidth > 120 && naturalWidth > availWidth + 4
-          ? Math.max(0.55, availWidth / naturalWidth)
-          : 1;
+      const fit = availWidth > 120 && naturalWidth > availWidth + 4 ? availWidth / naturalWidth : 1;
+      // Once fitting would make the whole message too small, keep its text at full size.
+      const scale = fit >= 0.55 ? fit : 1;
       scaleRef.current = scale;
       doc.documentElement.style.zoom = String(scale);
       measureHeight(doc);
     },
     [measureHeight]
   );
+
+  const fillInlineImages = useCallback((doc: Document) => {
+    const images = inlineImagesRef.current;
+    if (!images?.length) return;
+    const key = (value: string) => value.trim().replace(/^<|>$/g, "").toLowerCase();
+    const byCid = new Map<string, string>();
+    for (const { contentId, previewDataUrl } of images) {
+      if (contentId && previewDataUrl && /^data:image\/(?:png|jpeg|gif|webp|avif);base64,/i.test(previewDataUrl)) {
+        byCid.set(key(contentId), previewDataUrl);
+      }
+    }
+    for (const img of doc.querySelectorAll<HTMLImageElement>("img[src]")) {
+      const src = img.getAttribute("src") ?? "";
+      const data = /^cid:/i.test(src) ? byCid.get(key(src.slice(4))) : undefined;
+      if (!data) continue;
+      img.addEventListener("load", () => recomputeScale(doc), { once: true });
+      img.src = data;
+    }
+  }, [recomputeScale]);
+
+  useEffect(() => {
+    const doc = iframeRef.current?.contentDocument;
+    if (doc) fillInlineImages(doc);
+  }, [inlineImages, fillInlineImages]);
 
   const runLiveTranslation = useCallback(
     async (
@@ -305,7 +362,7 @@ export function SandboxedEmailFrame({
         onTranslationUpdateRef.current?.({
           status: "failed",
           providerLabel: resolvedLabel,
-          error: firstError || "翻译失败，请重试",
+          error: firstError || uiText("翻译失败，请重试"),
         });
       } else {
         onTranslationUpdateRef.current?.({
@@ -329,7 +386,7 @@ export function SandboxedEmailFrame({
       doc.documentElement.dataset.waftmailBound = "1";
 
       if (isDarkActive) {
-        applyDarkLuminanceInversion(doc, declaresDarkScheme);
+        perfTime("waft:dark-layer2", () => applyDarkLuminanceInversion(doc, declaresDarkScheme));
       }
 
       doc.documentElement.classList.toggle(
@@ -339,7 +396,10 @@ export function SandboxedEmailFrame({
 
       recomputeScale(doc);
 
+      fillInlineImages(doc);
       const imgs = Array.from(doc.querySelectorAll("img"));
+      // Link hit areas live outside the iframe, so horizontal scrolling moves them too.
+      doc.addEventListener("scroll", () => measureHeight(doc), { passive: true });
       for (const img of imgs) {
         if (!img.complete) {
           img.addEventListener("load", () => measureHeight(doc), { once: true });
@@ -379,12 +439,15 @@ export function SandboxedEmailFrame({
   }, [
     isDarkActive,
     declaresDarkScheme,
+    fillInlineImages,
     measureHeight,
     recomputeScale,
     runLiveTranslation,
   ]);
 
   useEffect(() => {
+    // A measurement still waiting for its frame belongs to the mail shown until now.
+    measureQueue.current?.flush();
     quotesExpandedRef.current = false;
     setLinks([]);
     menuLink.current = null;
@@ -450,17 +513,18 @@ export function SandboxedEmailFrame({
       <div className="relative isolate">
       <iframe
         ref={iframeRef}
-        title="email-body"
+        title={uiText("邮件正文")}
         srcDoc={srcDoc}
         onLoad={() => {
           const doc = iframeRef.current?.contentDocument;
           if (!doc) return;
+          perfMeasureSince("waft:mail-frame-load", srcDocBuiltAt.current);
+          perfMeasureFromMark("waft:thread-open-to-body", "waft:thread-open");
           if (!attachDocument()) return;
           recomputeScale(doc);
         }}
         sandbox="allow-same-origin"
-        scrolling="no"
-        style={{ height: `${height}px` }}
+        style={{ height: `${height}px`, colorScheme }}
         className={cn(
           "w-full border-0 block opacity-100",
           settled &&
@@ -502,20 +566,20 @@ export function SandboxedEmailFrame({
         <ContextMenu.Portal>
           <ContextMenu.Content className="waftmail-dropdown-menu z-[230] min-w-32 rounded-xl p-1.5 text-sm">
             <ContextMenu.Item className="rounded-md px-2 py-1 outline-none focus:bg-[var(--waftmail-wash)]"
-              onSelect={() => { if (menuLink.current) activate(menuLink.current); }}>打开链接</ContextMenu.Item>
+              onSelect={() => { if (menuLink.current) activate(menuLink.current); }}>{uiText("打开链接")}</ContextMenu.Item>
             <ContextMenu.Item className="rounded-md px-2 py-1 outline-none focus:bg-[var(--waftmail-wash)]"
               onSelect={() => {
                 if (menuLink.current) void navigator.clipboard.writeText(menuLink.current.href)
-                  .then(() => toast.success("链接地址已复制")).catch((e) => toast.error(String(e)));
-              }}>复制链接地址</ContextMenu.Item>
+                  .then(() => toast.success(uiText("链接地址已复制"))).catch((e) => toast.error(uiDiagnostic(e)));
+              }}>{uiText("复制链接地址")}</ContextMenu.Item>
           </ContextMenu.Content>
         </ContextMenu.Portal>
       </ContextMenu.Root>
       </div>
       {activeHref && preview && (
         <div id={previewId} role="status" dir="ltr" className="pointer-events-none fixed bottom-3 right-3 z-[220] max-w-[min(75vw,40rem)] break-all rounded-md border border-[var(--waftmail-border)] bg-[var(--waftmail-surface)] px-3 py-1.5 text-xs text-[var(--waftmail-ink)] shadow">
-          {preview.via && <span>经 {preview.via} · </span>}
-          {preview.unknownDestination ? "最终网站未知" : <><strong>{preview.site}</strong>{preview.host !== preview.site && `（${preview.host}）`}</>}
+          {preview.via && <span>{uiText("经 {0} ·", preview.via)} </span>}
+          {preview.unknownDestination ? uiText("最终网站未知") : <><strong>{preview.site}</strong>{preview.host !== preview.site && `（${preview.host}）`}</>}
         </div>
       )}
       {hasQuoteMarker && (
@@ -524,9 +588,9 @@ export function SandboxedEmailFrame({
           onClick={() => setQuotesExpanded((v) => !v)}
           className="mt-2 inline-flex items-center gap-1 rounded-full border border-[var(--waftmail-border)] bg-[var(--waftmail-wash)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--waftmail-ink-2)] hover:bg-[var(--waftmail-wash-strong)] press-scale cursor-default"
         >
-          <span>{quotesExpanded ? "收起引用内容" : "··· 展开历史引用"}</span>
+          <span>{quotesExpanded ? uiText("收起引用内容") : uiText("··· 展开历史引用")}</span>
         </button>
       )}
     </div>
   );
-}
+});

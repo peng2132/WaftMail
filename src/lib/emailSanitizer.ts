@@ -1,5 +1,7 @@
 import DOMPurify from "dompurify";
 import trackerRules from "./trackerRules.json";
+import { perfTime } from "./perf.ts";
+import { createSanitizeCache, sanitizeInputs } from "./sanitizeCache.ts";
 import type { AttachmentInfo } from "@/types/mail";
 
 export interface SanitizedEmailResult {
@@ -39,6 +41,36 @@ const BLOCKED_IMAGE_SVG =
       '<path d="M70 40l6-6 4 4 4-3 6 5" fill="none" stroke="rgba(128,128,128,0.5)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>' +
       "</svg>"
   );
+
+// A forwarded-header separator starts the history, including the siblings beneath it.
+function wrapReplyHistory(doc: DocumentFragment): boolean {
+  const headingLabels = [
+    /^(from|von|de|da|发件人|寄件者|差出人)$/i,
+    /^(sent|date|gesendet|enviado|envoyé|inviato|发送时间|寄件日期|送信日時)$/i,
+    /^(to|an|para|à|a|收件人|收件者|宛先)$/i,
+    /^(subject|betreff|asunto|objet|oggetto|主题|主旨|件名)$/i,
+  ];
+  let start = doc.querySelector("#divRplyFwdMsg");
+  if (!start) {
+    start = Array.from(doc.querySelectorAll('div[style*="border-top" i]')).find((node) => {
+      if (!node.querySelector("br")) return false;
+      const labels = Array.from(node.querySelectorAll("b,strong"), (label) =>
+        (label.textContent ?? "").trim().replace(/[:：]$/, "").trim()
+      );
+      return headingLabels.every((pattern) => labels.some((label) => pattern.test(label)));
+    }) ?? null;
+  }
+  if (!start) return false;
+  while (start.parentElement?.tagName === "DIV" && start.parentElement.childElementCount === 1 &&
+      !Array.from(start.parentElement.childNodes).some((node) => node.nodeType === 3 && node.textContent?.trim())) {
+    start = start.parentElement;
+  }
+  const quote = document.createElement("div");
+  quote.className = "waftmail-quote-block";
+  start.before(quote);
+  while (quote.nextSibling) quote.append(quote.nextSibling);
+  return true;
+}
 
 export function sanitizeEmailHtml(
   rawHtml: string,
@@ -165,13 +197,12 @@ export function sanitizeEmailHtml(
   const quoteSelectors = [
     ".gmail_quote",
     "blockquote[type='cite']",
-    "#divRplyFwdMsg",
     "#appendonsend",
     ".yahoo_quoted",
     "div[data-marker='__QUOTED_TEXT__']",
     ".moz-cite-prefix",
   ];
-  let hasQuotes = false;
+  let hasQuotes = wrapReplyHistory(doc);
   for (const sel of quoteSelectors) {
     const found = doc.querySelector(sel);
     if (found) {
@@ -204,6 +235,15 @@ const sanitizedByMessage = new WeakMap<
   Map<string, SanitizedEmailResult>
 >();
 
+// A body loaded on demand is merged into a new message object every time its block mounts
+// or the thread refreshes, so the object above is never the same one twice. Those mails are
+// also remembered by what they contain.
+const sanitizedByContent = createSanitizeCache<SanitizedEmailResult>({
+  maxEntries: 32,
+  maxChars: 6_000_000,
+  resultChars: (result) => result.html.length,
+});
+
 /**
  * Sanitizing is the most expensive step of showing a mail. The result only depends on the
  * message and two switches, so remember it per message object: refreshes that bring back
@@ -211,6 +251,8 @@ const sanitizedByMessage = new WeakMap<
  */
 export function sanitizeMessageHtml(
   message: {
+    id: string;
+    bodyVersion?: number;
     htmlBody: string;
     textBody: string;
     attachments: AttachmentInfo[];
@@ -225,10 +267,23 @@ export function sanitizeMessageHtml(
   }
   let result = perMessage.get(key);
   if (!result) {
-    result = sanitizeEmailHtml(message.htmlBody || message.textBody, {
-      ...options,
-      attachments: message.attachments,
-    });
+    const sanitize = () =>
+      perfTime("waft:sanitize", () =>
+        sanitizeEmailHtml(message.htmlBody || message.textBody, {
+          ...options,
+          attachments: message.attachments,
+        })
+      );
+    if (message.bodyVersion === undefined) {
+      result = sanitize();
+    } else {
+      const inputs = sanitizeInputs(message, options);
+      result = sanitizedByContent.lookup(inputs);
+      if (!result) {
+        result = sanitize();
+        sanitizedByContent.store(inputs, result);
+      }
+    }
     perMessage.set(key, result);
   }
   return result;

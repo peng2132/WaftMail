@@ -10,8 +10,10 @@ use strsim::damerau_levenshtein;
 use unicode_security::{skeleton, RestrictionLevel, RestrictionLevelDetection};
 use url::Url;
 
+mod phrases;
+
 /// Bump whenever scoring rules change so cached verdicts from older rules are discarded.
-pub const SECURITY_RULESET_VERSION: u32 = 6;
+pub const SECURITY_RULESET_VERSION: u32 = 7;
 
 #[derive(Clone, Copy)]
 struct BrandEntry {
@@ -318,6 +320,8 @@ const LURE_AFFIXES: &[&str] = &[
     "center", "centre", "team", "official", "online", "customer", "care", "mail", "email",
     "webmail", "cloud", "store", "shop", "app", "apps", "web", "portal", "admin", "info", "cn",
     "com", "net", "org", "www", "my", "mobile", "prime", "drive", "find", "findmy", "bank", "card",
+    "connexion", "securite", "assistance", "compte", "paiement",
+    "sesion", "cuenta", "seguridad", "verificar", "soporte", "pago", "facturacion",
 ];
 
 /// Words that turn a brand mention in a display name into an explicit "I am this brand" claim.
@@ -326,10 +330,13 @@ const NAME_SERVICE_WORDS_ASCII: &[&str] = &[
     "payment", "payments", "verify", "verification", "alert", "alerts", "notification",
     "notifications", "help", "helpdesk", "customer", "care", "center", "centre", "admin",
     "official", "id", "pay", "store", "cloud", "mail", "noreply",
+    "assistance", "sécurité", "paiement", "facturation", "soporte", "seguridad", "pagos", "facturación",
 ];
 const NAME_SERVICE_WORDS_CJK: &[&str] = &[
     "客服", "安全", "中心", "官方", "团队", "通知", "账单", "支持", "服务", "账户", "帐户", "账号",
-    "帐号", "支付", "验证", "认证", "提醒", "系统", "管理员",
+    "帐号", "支付", "验证", "认证", "提醒", "系统", "管理员", "團隊", "帳單", "服務",
+    "帳戶", "帳號", "驗證", "認證", "系統", "管理員", "サポート", "セキュリティ",
+    "アカウント", "お支払い", "認証",
 ];
 
 /// Click-tracking and link-rewriting services. A visible URL that differs from one of these
@@ -830,9 +837,9 @@ fn display_name_claim(name_lower: &str, ascii_domain: &str) -> Option<(BrandEntr
         .filter(|t| !t.is_empty())
         .collect();
     let first_word = ascii_tokens.iter().copied().find(|t| *t != "the");
-    let has_service_word = ascii_tokens
-        .iter()
-        .any(|t| NAME_SERVICE_WORDS_ASCII.contains(t))
+    let has_service_word = name_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|t| NAME_SERVICE_WORDS_ASCII.contains(&t))
         || NAME_SERVICE_WORDS_CJK.iter().any(|w| name_lower.contains(w));
 
     let mut weak: Option<BrandEntry> = None;
@@ -944,35 +951,11 @@ fn inspect_body(html: &str, plain: &str) -> (String, Vec<ExtractedLink>) {
 }
 
 fn is_safety_advisory(text: &str) -> bool {
-    let lower = text.to_lowercase();
+    let lower = text.to_lowercase().replace('’', "'");
     lower.lines().any(|line| {
-        let warning = [
-            "请勿回复",
-            "请勿点击",
-            "不要点击",
-            "不要回复",
-            "do not click",
-            "do not reply",
-            "never click",
-        ]
-        .iter()
-        .any(|phrase| line.contains(phrase));
-        let context = [
-            "以下",
-            "下面",
-            "示例",
-            "钓鱼",
-            "可疑邮件",
-            "安全提醒",
-            "example",
-            "quoted",
-            "below",
-            "suspicious",
-            "phishing",
-        ]
-        .iter()
-        .any(|phrase| line.contains(phrase));
-        line.contains("phishing example") || (warning && context)
+        line.contains("phishing example")
+            || (phrases::matches(line, phrases::ADVISORY_ACTION)
+                && phrases::matches(line, phrases::ADVISORY_CONTEXT))
     })
 }
 
@@ -1012,6 +995,34 @@ fn is_non_public_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
+/// Addresses an automatic request from this computer may reach. Besides the intranet ranges
+/// above, this excludes multicast, documentation, benchmarking and reserved space, and IPv4
+/// addresses wrapped in IPv6.
+pub(crate) fn is_public_address(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    if is_non_public_ip(ip) || ip.is_multicast() {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_broadcast()
+                || v4.is_documentation()
+                || o[0] == 0
+                || o[0] >= 240
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 198 && (o[1] & 0xFE) == 18))
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            v6.to_ipv4().is_none()
+                && s[0] != 0x2002
+                && !(s[0] == 0x0064 && s[1] == 0xff9b)
+                && !(s[0] == 0x2001 && s[1] == 0x0db8)
+        }
+    }
+}
+
 fn host_org(host: &str) -> String {
     if is_ip_host(host) {
         host.to_ascii_lowercase()
@@ -1025,7 +1036,8 @@ fn looks_like_signin_url(display_url_lower: &str) -> bool {
     [
         "login", "signin", "sign-in", "logon", "verify", "verif", "account", "secure", "auth",
         "password", "passwd", "billing", "payment", "wallet", "appleid", "unlock", "recover",
-        "confirm",
+        "confirm", "connexion", "securite", "compte", "paiement", "sesion", "sesi%c3%b3n",
+        "cuenta", "seguridad", "pago", "ログイン", "アカウント", "登入", "登录",
     ]
     .iter()
     .any(|w| display_url_lower.contains(w))
@@ -1093,33 +1105,9 @@ fn sensitive_link(label: &str) -> bool {
     if displayed_url(&text).is_some() {
         return looks_like_signin_url(&text);
     }
-    [
-        "sign in",
-        "signin",
-        "sign-in",
-        "log in",
-        "login",
-        "account",
-        "password",
-        "billing",
-        "payment",
-        "pay",
-        "wallet",
-        "credit card",
-        "bank details",
-        "verify identity",
-        "登录",
-        "登入",
-        "付款",
-        "支付",
-        "账单",
-        "驗證",
-        "验证",
-        "密码",
-        "收款",
-    ]
-    .iter()
-    .any(|word| contains_keyword_with_boundary(&text, word))
+    phrases::SENSITIVE_LINKS
+        .iter()
+        .any(|word| contains_keyword_with_boundary(&text, word))
 }
 
 #[derive(serde::Serialize)]
@@ -1752,10 +1740,12 @@ pub fn analyze_with_context(
     }
 
     // 6. Social engineering urgency / credential harvest lure patterns
-    let combined_text = format!("{} {}", msg.subject, body_text).to_lowercase();
-    let requests_payment_change = ["请变更收款账户", "请改用新的收款账户", "请将款项汇入新账户",
-        "please use our new bank account", "please update our bank details"]
-        .iter().any(|request| combined_text.contains(request));
+    let combined_text = format!("{} {}", msg.subject, body_text)
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let requests_payment_change = phrases::matches(&combined_text, phrases::PAYMENT_CHANGE);
     if requests_payment_change && !sender_org.is_empty() {
         if let Some(reply) = msg.reply_to.iter().flatten().find(|p| {
             let domain = split_email(&p.email).1;
@@ -1767,33 +1757,8 @@ pub fn analyze_with_context(
                 detail: format!("邮件从 {} 发出，要求变更收款账户，回复将发往 {}。请用已有联系方式核实。", msg.from.email, reply.email) });
         }
     }
-    let has_urgency = [
-        "24小时",
-        "24 小时",
-        "永久冻结",
-        "永久锁定",
-        "立即验证",
-        "立即确认",
-        "suspended",
-        "verify immediately",
-        "account will be locked",
-        "account is on hold",
-        "urgent action",
-    ]
-    .iter()
-    .any(|p| combined_text.contains(p));
-    let asks_credentials = [
-        "密码",
-        "银行卡",
-        "验证码",
-        "付款方式",
-        "身份证",
-        "password",
-        "credit card",
-        "billing info",
-    ]
-    .iter()
-    .any(|p| combined_text.contains(p));
+    let has_urgency = phrases::matches(&combined_text, phrases::URGENT);
+    let asks_credentials = phrases::matches(&combined_text, phrases::CREDENTIALS);
 
     if has_urgency && asks_credentials {
         score += 22;
@@ -1809,11 +1774,11 @@ pub fn analyze_with_context(
     // A blank credential field plus a request to supply the fields is stronger than mentions
     // of passwords in an invoice or a security-awareness message.
     if has_urgency
-        && ["provide the below", "provide the following", "请填写以下", "请提供以下"]
-            .iter().any(|phrase| combined_text.contains(phrase))
+        && phrases::matches(&combined_text, phrases::FORM_REQUEST)
         && body_text.lines().any(|line| {
-            matches!(line.trim().to_lowercase().as_str(),
-                "password:" | "confirm password:" | "密码：" | "密码:" | "验证码：" | "验证码:")
+            line.trim_end().strip_suffix([':', '：']).is_some_and(|field| {
+                phrases::CREDENTIAL_FIELDS.contains(&field.trim().to_lowercase().as_str())
+            })
         })
     {
         score += 43;
@@ -2368,6 +2333,68 @@ pub(crate) mod tests {
         let msg = sample_msg(name, email, subject, html, text);
         let domain = email.rsplit_once('@').map(|(_, d)| d).unwrap_or("");
         analyze_deterministic(&msg, healthy(domain))
+    }
+
+    #[test]
+    fn multilingual_phishing_checks_credential_forms_and_sensitive_links() {
+        for (language, form, normal_otp, sign_in, help_link, advisory) in [
+            ("zh-CN", "账户将被永久冻结，请填写以下信息。\n密码：",
+                "您的登录验证码是 052193。请勿向他人透露验证码。", "立即登录", "阅读帮助",
+                "安全提醒：请勿点击以下钓鱼示例中的链接。"),
+            ("zh-Hant", "帳戶即將永久凍結，請填寫以下資料。\n密碼：",
+                "您的登入驗證碼為 052193。請勿將驗證碼告訴他人。", "確認付款方式", "閱讀說明",
+                "安全提醒：請勿點擊以下可疑郵件中的連結。"),
+            ("en", "Your account will be locked. Provide the following information.\nPassword:",
+                "Your sign-in code is 052193. Never share this code.", "Sign in", "Read the help page",
+                "Do not click any links in the phishing example below."),
+            ("ja", "アカウントが停止されます。以下の情報を入力してください。\nパスワード：",
+                "認証コードは052193です。このコードを他人と共有しないでください。", "ログインする", "ヘルプを読む",
+                "以下のフィッシングメールのリンクはクリックしないでください。"),
+            ("fr", "Votre compte sera suspendu. Veuillez renseigner les informations suivantes.\nMot de passe :",
+                "Votre code de connexion est le 052193. Ne partagez jamais ce code.", "Se connecter", "Lire l’aide",
+                "Ne cliquez pas sur les liens dans l’exemple d’hameçonnage ci-dessous."),
+            ("es", "Tu cuenta se suspenderá. Completa los siguientes datos.\nContraseña:",
+                "Tu código de inicio de sesión es 052193. No compartas este código.", "Iniciar sesión", "Leer la ayuda",
+                "No hagas clic en los enlaces del correo sospechoso de abajo."),
+        ] {
+            let origin = "notice@sender.example.invalid";
+            let result = run("Service desk", origin, "Notice", "", form);
+            assert_eq!(result.risk_level, "danger", "{language}: {:?}", result.findings);
+            assert!(result.findings.iter().any(|f| f.id == "credential-fields"), "{language}");
+            let regular = run("Service desk", origin, "Notice", "", normal_otp);
+            assert_eq!(regular.risk_level, "safe", "{language}: {:?}", regular.findings);
+            let evidence = format!("{advisory}\n\n{}", form.lines().map(|line| format!("> {line}")).collect::<Vec<_>>().join("\n"));
+            assert_eq!(run("Service desk", origin, "Notice", "", &evidence).risk_level, "safe", "{language}");
+
+            let target = Url::parse("http://destination.example.invalid/info").unwrap();
+            assert!(link_open_warning(&target, sign_in).is_some(), "{language}");
+            assert!(link_open_warning(&target, help_link).is_none(), "{language}");
+        }
+    }
+
+    #[test]
+    fn multilingual_payment_changes_with_a_different_reply_domain_raise_a_warning() {
+        for (language, text) in [
+            ("zh-CN", "请改用新的收款账户。"),
+            ("zh-Hant", "請改用新的收款帳戶。"),
+            ("en", "Please use our new bank account."),
+            ("ja", "新しい口座にお振り込みください。"),
+            ("fr", "Veuillez utiliser notre nouveau compte bancaire."),
+            ("es", "Por favor, utilice nuestra nueva cuenta bancaria."),
+        ] {
+            let mut msg = sample_msg("Vendor", "billing@example.invalid", "Invoice", "", text);
+            let finding = |mail: &MessageDetail| {
+                analyze_deterministic(mail, healthy("example.invalid")).findings
+                    .into_iter()
+                    .any(|finding| finding.id == "payment-reply-change")
+            };
+            assert!(!finding(&msg), "{language}");
+            msg.reply_to = Some(vec![crate::models::Participant {
+                name: "Billing".into(),
+                email: "reply@unrelated.invalid".into(),
+            }]);
+            assert!(finding(&msg), "{language}");
+        }
     }
 
     /// Real-world legitimate senders that must never be shown as caution / danger.

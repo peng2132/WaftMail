@@ -7,6 +7,10 @@
  * iframe to catch any residual low-contrast foreground text (< 4.5:1).
  */
 
+import { createAncestorResolver, createAncestorWalker, cssMayUseHas } from "./ancestorMemo.ts";
+import { createLruCache } from "./lru.ts";
+import { perfTime } from "./perf.ts";
+
 export interface Rgba {
   r: number; // 0..255
   g: number; // 0..255
@@ -510,19 +514,81 @@ export function transformHtmlForDarkMode(
   return doc.body.innerHTML;
 }
 
+// Layer 1 only depends on the HTML it is given, and the same mail is prepared again every
+// time it is reopened or its block mounts. Keep the latest results, bounded by total text.
+const darkHtmlCache = createLruCache<string, string>({
+  maxEntries: 24,
+  maxWeight: 6_000_000,
+  weigh: (darkHtml, rawHtml) => rawHtml.length + darkHtml.length,
+});
+
+/** `transformHtmlForDarkMode`, remembering what it returned for recently shown mail. */
+export function transformHtmlForDarkModeCached(
+  rawHtml: string,
+  declaresDarkScheme: boolean
+): string {
+  if (declaresDarkScheme || !rawHtml) return rawHtml;
+  const kept = darkHtmlCache.get(rawHtml);
+  if (kept !== undefined) return kept;
+  const darkHtml = perfTime("waft:dark-layer1", () =>
+    transformHtmlForDarkMode(rawHtml, declaresDarkScheme)
+  );
+  darkHtmlCache.set(rawHtml, darkHtml);
+  return darkHtml;
+}
+
+function styleSheetsMayUseHas(doc: Document): boolean {
+  for (const sheet of doc.querySelectorAll("style")) {
+    if (cssMayUseHas(sheet.textContent ?? "")) return true;
+  }
+  return false;
+}
+
 /**
  * Layer 2 post-load computed-style contrast audit inside the sandboxed iframe.
+ *
+ * `plainAncestorWalk` is for tests: it makes every element walk its whole ancestor chain,
+ * as mail using `:has()` does, so the result can be compared with the remembered lookup.
  */
 export function applyDarkLuminanceInversion(
   doc: Document,
-  declaresDarkScheme: boolean
+  declaresDarkScheme: boolean,
+  options: { plainAncestorWalk?: boolean } = {}
 ): void {
-  if (declaresDarkScheme) return;
   const win = doc.defaultView;
   if (!win || !doc.body) return;
 
-  doc.body.style.backgroundColor = "transparent";
-  doc.body.style.color = "#eceef2";
+  if (!declaresDarkScheme) {
+    doc.body.style.backgroundColor = "transparent";
+    doc.body.style.color = "#eceef2";
+  }
+  const rootBackground = declaresDarkScheme
+    ? parseCssColor(win.getComputedStyle(doc.documentElement).backgroundColor)
+    : null;
+  const canvas = rootBackground ? compositeOver(rootBackground, DEFAULT_DARK_CANVAS) : DEFAULT_DARK_CANVAS;
+
+  // The background an element without its own sits on: the nearest ancestor, below the
+  // document element, whose computed background is opaque enough.
+  //
+  // Elements are visited in document order, so when one is reached every ancestor has
+  // already had its turn, and an ancestor is only asked while its own descendants are being
+  // visited. Writing a style on a descendant does not change the computed background of the
+  // element above it: an element is styled from itself, its ancestors and their siblings.
+  // Each ancestor is therefore asked once and its answer reused, instead of walking the
+  // whole chain again for every descendant. `:has()` is the one selector that lets a
+  // descendant restyle an ancestor; a mail whose style sheets could use it keeps the plain
+  // walk.
+  const ancestors = {
+    parentOf: (el: Element) => el.parentElement,
+    isBoundary: (el: Element) => el === doc.documentElement,
+    valueOf: (el: Element): Rgba | null => {
+      const pbg = parseCssColor(win.getComputedStyle(el).backgroundColor);
+      return pbg && pbg.a > 0.25 ? compositeOver(pbg, canvas) : null;
+    },
+  };
+  const nearestOpaqueBackground = options.plainAncestorWalk || styleSheetsMayUseHas(doc)
+    ? createAncestorWalker(ancestors)
+    : createAncestorResolver(ancestors);
 
   const elements = Array.from(doc.body.querySelectorAll("*")).slice(0, 4000);
   for (const el of elements) {
@@ -532,36 +598,29 @@ export function applyDarkLuminanceInversion(
 
     const style = win.getComputedStyle(htmlEl);
     const bg = parseCssColor(style.backgroundColor);
-    let effBg = DEFAULT_DARK_CANVAS;
+    let effBg = canvas;
 
     if (bg && bg.a > 0.15) {
-      const darkened = darkenLightBackground(bg);
+      const darkened = declaresDarkScheme ? bg : darkenLightBackground(bg);
       if (darkened.r !== bg.r || darkened.g !== bg.g || darkened.b !== bg.b) {
         htmlEl.style.setProperty("background-color", formatCssColor(darkened), "important");
       }
-      effBg = compositeOver(darkened, DEFAULT_DARK_CANVAS);
+      effBg = compositeOver(darkened, canvas);
     } else {
       // Check nearest opaque ancestor background so white text on dark badges stays untouched
-      let parent = htmlEl.parentElement;
-      while (parent && parent !== doc.documentElement) {
-        const pbg = parseCssColor(win.getComputedStyle(parent).backgroundColor);
-        if (pbg && pbg.a > 0.25) {
-          effBg = compositeOver(pbg, DEFAULT_DARK_CANVAS);
-          break;
-        }
-        parent = parent.parentElement;
-      }
+      const inherited = nearestOpaqueBackground(htmlEl.parentElement);
+      if (inherited) effBg = inherited;
     }
 
     const fg = parseCssColor(style.color);
-    if (fg && fg.a > 0.15) {
+    if (fg && fg.a > 0.15 && (!declaresDarkScheme || contrastRatio(compositeOver(fg, effBg), effBg) < 4.5)) {
       const lifted = liftForegroundForBackground(fg, effBg);
       if (lifted.r !== fg.r || lifted.g !== fg.g || lifted.b !== fg.b) {
         htmlEl.style.setProperty("color", formatCssColor(lifted), "important");
       }
     }
 
-    const border = parseCssColor(style.borderTopColor);
+    const border = declaresDarkScheme ? null : parseCssColor(style.borderTopColor);
     if (border && border.a > 0.12 && relativeLuminance(border) > 0.55) {
       htmlEl.style.setProperty("border-color", "rgba(255, 255, 255, 0.14)", "important");
     }
