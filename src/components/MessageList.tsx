@@ -836,7 +836,7 @@ export const MessageList = memo(function MessageList() {
     <section data-tour="list" className="@container/message-list h-full flex flex-col border-r border-[var(--waftmail-border)] bg-[var(--waftmail-list-bg)] min-w-0">
       {/* Integrated 52px Draggable Header */}
       <div
-        data-tauri-drag-region
+        data-tauri-drag-region="deep"
         className="h-[52px] px-3 flex items-center justify-between gap-1.5 shrink-0 @min-[400px]/message-list:px-3.5"
       >
         <div className="flex items-baseline gap-1.5 min-w-0">

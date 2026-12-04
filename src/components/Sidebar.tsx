@@ -44,6 +44,9 @@ import { confirmMailAction } from "@/lib/mailConfirmation";
 import type { Account, Folder } from "@/types/mail";
 import { toast } from "sonner";
 
+// Center the collapsed controls under the macOS traffic lights and keep the green button inside the rail.
+const COLLAPSED_SIDEBAR_WIDTH = /^Mac/i.test(navigator.platform) ? 92 : 64;
+
 // Two groups: what still needs you above the line, where mail is kept below it. Only the
 // inbox (unread) and drafts (unfinished) carry a number; anywhere else it would be noise.
 const SYSTEM_FOLDERS = [
@@ -243,7 +246,7 @@ export function Sidebar({ updater }: { updater: DesktopUpdater }) {
     <motion.aside
       data-tour="sidebar"
       initial={false}
-      animate={{ width: sidebarCollapsed ? 64 : SIDEBAR_WIDTH }}
+      animate={{ width: sidebarCollapsed ? COLLAPSED_SIDEBAR_WIDTH : SIDEBAR_WIDTH }}
       transition={SPRING_GENTLE}
       className="shrink-0 h-full flex flex-col border-r border-[var(--waftmail-border)] bg-[var(--waftmail-sidebar)] overflow-hidden select-none"
     >

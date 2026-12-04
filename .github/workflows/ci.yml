@@ -59,6 +59,11 @@ jobs:
         run: pnpm test:unit
       - name: Check types and build frontend
         run: pnpm build
+      - name: Verify main-window titlebar in Chromium
+        if: runner.os == 'macOS'
+        env:
+          WAFT_REQUIRE_BROWSER: "1"
+        run: node --test --test-name-pattern '^Chromium:' tests/browser/main-titlebar.test.mjs
       - name: Run Rust tests
         run: cargo test --locked --target ${{ matrix.target }} --manifest-path src-tauri/Cargo.toml
       - name: Build and verify the macOS test disk image

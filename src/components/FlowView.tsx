@@ -352,7 +352,7 @@ export function FlowView() {
       {/* Draggable Calm 52px Header with Bottom Progress Hairline */}
       <div className="relative shrink-0">
         <div
-          data-tauri-drag-region
+          data-tauri-drag-region="deep"
           className="h-[52px] px-8 flex items-center justify-between text-[12px] text-[var(--waftmail-ink-3)]"
         >
           <span className="font-medium text-[var(--waftmail-ink-2)] flex items-center gap-1">
