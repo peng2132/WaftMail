@@ -7,7 +7,8 @@ import { App } from "@/App";
 import { applyUiLanguage } from "@/i18n";
 import { applyWindowsAppearance } from "@/lib/windowsAppearance";
 import { moveOptions } from "@/lib/moveTargets";
-import type { AccountProfileFields } from "@/lib/tauri";
+import type { AccountProfileFields, NotificationPermissionState } from "@/lib/tauri";
+import { useFirstRun } from "@/lib/firstRun";
 import { useWaftmailStore } from "@/store/useWaftmailStore";
 import type { Account, AppSettings, Folder, MailTodo, ThreadDetail, WebDavCredentialRow, WebDavCredentialStatus, WebDavPreview, WebDavSetup, WebDavStatus } from "@/types/mail";
 import { open as openComposer, paste, pasteImage, stagedImages } from "./mail-interactions";
@@ -131,6 +132,14 @@ export function deliverBackgroundTodos() {
   if (settings.autoExtractTodos) addTodos(actions.map((_, index) => sampleTodo(index)));
 }
 
+let permission: NotificationPermissionState = "denied";
+export const notificationActions: string[] = [];
+export function returnFromNotificationSettings(state: NotificationPermissionState) {
+  permission = state;
+  window.dispatchEvent(new Event("focus"));
+}
+export const startWelcomeTour = () => useFirstRun.setState({ phase: "waiting", askForAccount: false });
+
 export function mount() {
   applyWindowsAppearance(document.documentElement, navigator.platform);
   if (/^Linux/i.test(navigator.platform)) {
@@ -154,6 +163,10 @@ export function mount() {
     };
     switch (command) {
       case "plugin:opener|open_url": externalUrls.push(args.url!); return null;
+      case "notification_permission": return permission;
+      case "request_notification_permission":
+        notificationActions.push("request"); permission = "denied"; return permission;
+      case "open_notification_settings": notificationActions.push("settings"); return null;
       case "get_settings": return settings;
       case "save_settings": settings = args.settings!; return null;
       case "list_accounts": return [...accounts];
@@ -168,6 +181,7 @@ export function mount() {
       case "mutate_threads":
         mutations.push(args.req);
         if (args.req?.action === "trash") args.req.threadIds.forEach((id) => removed.add(id));
+        if (args.req?.action === "unarchive") args.req.threadIds.forEach((id) => removed.delete(id));
         return null;
       case "webdav_status": return webdav;
       case "preview_webdav_sync":

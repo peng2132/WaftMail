@@ -1,0 +1,15 @@
+{
+  // The site is static: a Worker with assets only, no script.
+  "name": "waftmail",
+  "compatibility_date": "2026-10-01",
+  "assets": {
+    "directory": "./dist",
+    // Unknown paths get dist/404.html with a 404 status.
+    "not_found_handling": "404-page"
+  },
+  // Cloudflare creates the DNS records and certificates for these on deploy.
+  "routes": [
+    { "pattern": "waftmail.app", "custom_domain": true },
+    { "pattern": "www.waftmail.app", "custom_domain": true }
+  ]
+}

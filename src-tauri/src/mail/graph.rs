@@ -106,7 +106,12 @@ pub(crate) async fn sync_graph_folders_at(
             visible_labels.push(folder.local.clone());
         }
         match sync_graph_folder(db, account_id, access_token, &folder.id, &folder.local, folder.role, base).await {
-            Ok(count) => total += count,
+            Ok(count) => {
+                total += count;
+                if folder.role == "inbox" {
+                    db.finish_inbox_notifications(account_id);
+                }
+            }
             Err(error) if first_sync_error.is_none() => first_sync_error = Some(error),
             Err(_) => {}
         }

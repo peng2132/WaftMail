@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Waft · 让邮件轻一点</title>
+    <meta
+      name="description"
+      content="Waft 是一个极速、安静的桌面邮箱客户端。把多个邮箱放在一起，查邮件、读会话、回信都顺手。支持 macOS、Windows 和 Linux，开源。"
+    />
+    <meta name="theme-color" content="#0a2fd6" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="Waft · 让邮件轻一点" />
+    <meta property="og:description" content="极速、安静的现代邮箱客户端。" />
+    <meta property="og:url" content="https://waftmail.app/" />
+    <meta property="og:image" content="https://waftmail.app/og-banner.webp" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="canonical" href="https://waftmail.app/" />
+    <link rel="icon" type="image/png" href="./favicon.png" />
+    <link rel="apple-touch-icon" href="./icon-128.png" />
+    <script>
+      // Decide the language before first paint so the page does not flash the other one.
+      (function () {
+        var saved = null;
+        try { saved = localStorage.getItem("waft-lang"); } catch (e) {}
+        var lang = saved || ((navigator.language || "zh").toLowerCase().indexOf("zh") === 0 ? "zh" : "en");
+        document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+        document.documentElement.classList.add("js");
+      })();
+    </script>
+  </head>
+  <body>
+    <canvas id="sky" aria-hidden="true"></canvas>
+
+    <a class="skip" href="#main" data-i18n="skip">跳到正文</a>
+
+    <header class="nav">
+      <a class="brand" href="#top" aria-label="Waft">
+        <img src="./icon-128.png" width="30" height="30" alt="" />
+        <span lang="en">Waft</span>
+      </a>
+      <nav class="nav-links" aria-label="页面导航" data-i18n-attr="aria-label:nav.label">
+        <a href="#daily" data-i18n="nav.daily">日常</a>
+        <a href="#privacy" data-i18n="nav.privacy">隐私</a>
+        <a href="#download" data-i18n="nav.download">下载</a>
+        <a href="https://github.com/peng2132/WaftMail" rel="noopener" lang="en">GitHub</a>
+        <button class="lang" type="button" data-lang-toggle aria-label="Switch to English">
+          <span data-lang-label>EN</span>
+        </button>
+      </nav>
+    </header>
+
+    <main id="main">
+      <!-- 1. Above the clouds -->
+      <section class="hero" id="top">
+        <div class="hero-copy" data-calm>
+          <p class="kicker rise" style="--i: 0">
+            <span lang="en">Waft Mail</span>
+            <i aria-hidden="true"></i>
+            <span data-i18n="hero.kicker">桌面邮箱客户端</span>
+          </p>
+          <h1 class="hero-title">
+            <span class="heavy rise" style="--i: 1" data-i18n="hero.title.a">让邮件</span>
+            <span class="light rise" style="--i: 2" data-i18n="hero.title.b">轻一点</span>
+          </h1>
+          <p class="lede rise" style="--i: 3" data-i18n="hero.lede">
+            Waft 是一个极速、安静的桌面邮箱客户端。把多个邮箱放在一起，查邮件、读会话、回信都顺手。
+          </p>
+          <div class="hero-cta rise" style="--i: 4">
+            <a class="btn btn-paper" href="https://github.com/peng2132/WaftMail/releases/latest" data-download>
+              <span data-download-label>下载 Waft</span>
+              <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M8 2.5v8.5m0 0L4.4 7.5M8 11l3.6-3.5M3 13.5h10" /></svg>
+            </a>
+            <p class="cta-note" data-i18n="hero.note">macOS、Windows、Linux 都有安装包。开源，Apache 2.0。</p>
+          </div>
+        </div>
+
+        <div class="hero-stage" data-env="hero" aria-hidden="true">
+          <img class="fallback-art" src="./icon.png" width="512" height="512" alt="" />
+        </div>
+
+        <p class="hint" aria-hidden="true">
+          <svg viewBox="0 0 28 12" width="28" height="12"><path d="M1 8c4-6 8 3 12-2s7-3 9 0M22 6l3.5-.6M22 6l1.2-3.3" /></svg>
+          <span class="hint-mouse" data-i18n="hero.hint.mouse">晃一晃鼠标，借一阵风。点一下信封试试。</span>
+          <span class="hint-touch" data-i18n="hero.hint.touch">手指划过屏幕，借一阵风。点一下信封试试。</span>
+        </p>
+
+        <a class="postmark" href="#daily" aria-label="向下看日常邮件" data-i18n-attr="aria-label:hero.scroll">
+          <svg viewBox="0 0 120 120" aria-hidden="true">
+            <defs>
+              <path id="postmark-path" d="M60 60m-45 0a45 45 0 1 1 90 0a45 45 0 1 1-90 0" />
+            </defs>
+            <g class="postmark-ring">
+              <text>
+                <textPath href="#postmark-path" textLength="279" lengthAdjust="spacing">
+                  WAFT MAIL · PAR AVION · 轻一点 · 乘风而来 ·
+                </textPath>
+              </text>
+            </g>
+            <circle cx="60" cy="60" r="31" />
+            <path d="M60 47v25m0 0l-8-8m8 8l8-8" />
+          </svg>
+        </a>
+      </section>
+
+      <!-- 2. In the clouds: the everyday product -->
+      <section class="daily" id="daily">
+        <header class="section-head reveal" data-calm>
+          <p class="kicker ink"><span>01</span><i aria-hidden="true"></i><span data-i18n="daily.kicker">日常邮件</span></p>
+          <h2 data-i18n="daily.title">每天要做的四件事，都顺手。</h2>
+          <p class="section-lede" data-i18n="daily.lede">
+            多个邮箱放进同一个窗口。下面这个窗口可以直接点，往下滚也会一步步演示。
+          </p>
+        </header>
+
+        <div class="story" data-story>
+          <div class="story-stage">
+            <ol class="steps" data-steps data-calm>
+              <li data-step="0">
+                <button type="button" class="step-btn">
+                  <span class="idx">01</span>
+                  <span class="title" data-i18n="step.0.title">找邮件</span>
+                </button>
+                <div class="desc-wrap"><p class="desc" data-i18n="step.0.desc">在本机搜索主题和正文，也可以按账号、文件夹或会话翻阅。</p></div>
+              </li>
+              <li data-step="1">
+                <button type="button" class="step-btn">
+                  <span class="idx">02</span>
+                  <span class="title" data-i18n="step.1.title">写信回信</span>
+                </button>
+                <div class="desc-wrap"><p class="desc" data-i18n="step.1.desc">草稿随时存着。回复前核对一遍收件对象，转发时带上原邮件的附件。</p></div>
+              </li>
+              <li data-step="2">
+                <button type="button" class="step-btn">
+                  <span class="idx">03</span>
+                  <span class="title" data-i18n="step.2.title">看清来信</span>
+                </button>
+                <div class="desc-wrap"><p class="desc" data-i18n="step.2.desc">读到陌生邮件时，先看发件人、可疑链接和跟踪像素的提示，再决定怎么处理。</p></div>
+              </li>
+              <li data-step="3">
+                <button type="button" class="step-btn">
+                  <span class="idx">04</span>
+                  <span class="title" data-i18n="step.3.title">翻译润色</span>
+                </button>
+                <div class="desc-wrap"><p class="desc" data-i18n="step.3.desc">遇到外文或想润色草稿时，按需配置翻译服务或 AI 模型。</p></div>
+              </li>
+            </ol>
+
+            <div class="mock-wrap">
+              <div class="mock-perch" data-env="perch" data-env-open="0" aria-hidden="true"></div>
+              <div class="mock" data-mock aria-label="Waft 界面演示" data-i18n-attr="aria-label:mock.label"></div>
+              <p class="mock-note" data-i18n="mock.note">界面示意，邮件内容为虚构。</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. Under the clouds, at dusk: privacy -->
+      <section class="privacy" id="privacy">
+        <div class="privacy-lead" data-calm>
+          <p class="kicker reveal"><span>02</span><i aria-hidden="true"></i><span data-i18n="privacy.kicker">数据与隐私</span></p>
+          <h2 class="reveal" data-i18n="privacy.title">信，只在你和邮箱之间。</h2>
+          <div class="privacy-stage" data-env="sealed" data-env-open="0" aria-hidden="true"></div>
+        </div>
+        <dl class="facts" data-calm>
+          <div class="fact reveal">
+            <dt data-i18n="fact.0.t">存在本机</dt>
+            <dd data-i18n="fact.0.d">邮件索引和草稿保存在本机数据库。</dd>
+          </div>
+          <div class="fact reveal">
+            <dt data-i18n="fact.1.t">系统加密</dt>
+            <dd data-i18n="fact.1.d">邮箱凭据与服务密钥由系统加密保护。</dd>
+          </div>
+          <div class="fact reveal">
+            <dt data-i18n="fact.2.t">直连邮箱</dt>
+            <dd data-i18n="fact.2.d">邮件同步直连对应的邮箱服务商。</dd>
+          </div>
+          <div class="fact reveal">
+            <dt data-i18n="fact.3.t">AI 你来定</dt>
+            <dd data-i18n="fact.3.d">开启翻译或 AI 功能时，相关请求交给你自己配置的服务处理。</dd>
+          </div>
+        </dl>
+      </section>
+
+      <!-- 4. Night: download -->
+      <section class="download" id="download">
+        <div class="download-stage" data-env="open" data-env-open="1" aria-hidden="true"></div>
+        <button class="open-letter reveal" type="button" data-open-letter>
+          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M2 4.5h12v8H2v-8zm0 .3l6 4.4 6-4.4" /></svg>
+          <span data-i18n="dl.open">点开信封，读这封信</span>
+        </button>
+        <div class="download-head" data-calm>
+          <p class="kicker reveal"><span>03</span><i aria-hidden="true"></i><span data-i18n="dl.kicker">下载</span></p>
+          <h2 class="reveal" data-i18n="dl.title">接住这封信。</h2>
+        </div>
+
+        <ul class="platforms reveal" data-calm>
+          <li data-os="mac">
+            <span class="os"><span lang="en">macOS</span><em data-i18n="dl.yours">你的系统</em></span>
+            <span class="arch" lang="en">DMG</span>
+            <span class="gets">
+              <a class="get" data-asset="dmg" href="https://github.com/peng2132/WaftMail/releases/download/v%VITE_DESKTOP_VERSION%/Waft_%VITE_DESKTOP_VERSION%_aarch64.dmg" aria-label="下载 Apple 芯片 Mac 安装包" data-i18n-attr="aria-label:dl.get.dmg">
+                <span class="ext" data-i18n="dl.mac.apple">Apple 芯片</span>
+                <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M8 2.5v8.5m0 0L4.4 7.5M8 11l3.6-3.5M3 13.5h10" /></svg>
+              </a>
+              <a class="get" data-asset="dmg-intel" href="https://github.com/peng2132/WaftMail/releases/download/v%VITE_DESKTOP_VERSION%/Waft_%VITE_DESKTOP_VERSION%_x64.dmg" aria-label="下载 Intel 芯片 Mac 安装包" data-i18n-attr="aria-label:dl.get.dmgIntel">
+                <span class="ext" lang="en">Intel</span>
+                <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M8 2.5v8.5m0 0L4.4 7.5M8 11l3.6-3.5M3 13.5h10" /></svg>
+              </a>
+            </span>
+          </li>
+          <li data-os="win">
+            <span class="os"><span lang="en">Windows</span><em data-i18n="dl.yours">你的系统</em></span>
+            <span class="arch" lang="en">x64</span>
+            <span class="gets">
+              <a class="get" data-asset="exe" href="https://github.com/peng2132/WaftMail/releases/download/v%VITE_DESKTOP_VERSION%/Waft_%VITE_DESKTOP_VERSION%_x64-setup.exe" aria-label="下载 Windows 安装包" data-i18n-attr="aria-label:dl.get.exe">
+                <span class="ext" lang="en">.exe</span>
+                <span class="size" data-size></span>
+                <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M8 2.5v8.5m0 0L4.4 7.5M8 11l3.6-3.5M3 13.5h10" /></svg>
+              </a>
+            </span>
+          </li>
+          <li data-os="linux">
+            <span class="os"><span lang="en">Linux</span><em data-i18n="dl.yours">你的系统</em></span>
+            <span class="arch" lang="en">x64</span>
+            <span class="gets">
+              <a class="get" data-asset="deb" href="https://github.com/peng2132/WaftMail/releases/download/v%VITE_DESKTOP_VERSION%/Waft_%VITE_DESKTOP_VERSION%_amd64.deb" aria-label="下载 deb 安装包" data-i18n-attr="aria-label:dl.get.deb">
+                <span class="ext" lang="en">.deb</span>
+                <span class="size" data-size></span>
+                <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M8 2.5v8.5m0 0L4.4 7.5M8 11l3.6-3.5M3 13.5h10" /></svg>
+              </a>
+              <a class="get" data-asset="appimage" href="https://github.com/peng2132/WaftMail/releases/download/v%VITE_DESKTOP_VERSION%/Waft_%VITE_DESKTOP_VERSION%_amd64.AppImage" aria-label="下载 AppImage" data-i18n-attr="aria-label:dl.get.appimage">
+                <span class="ext" lang="en">.AppImage</span>
+                <span class="size" data-size></span>
+                <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M8 2.5v8.5m0 0L4.4 7.5M8 11l3.6-3.5M3 13.5h10" /></svg>
+              </a>
+            </span>
+          </li>
+        </ul>
+
+        <p class="release reveal" data-calm>
+          <a href="https://github.com/peng2132/WaftMail/releases/latest" data-i18n="dl.latest">最新版本</a>
+          <b data-version lang="en">v%VITE_DESKTOP_VERSION%</b>
+          <time data-released lang="en"></time>
+        </p>
+      </section>
+    </main>
+
+    <!-- The letter, once it has been drawn out of the envelope -->
+    <div class="letter-layer" data-letter-layer hidden>
+      <div class="letter-scrim" data-letter-close></div>
+      <article class="letter" data-letter role="dialog" aria-modal="true" aria-labelledby="letter-hi" tabindex="-1">
+        <button class="letter-close" type="button" data-letter-close aria-label="把信收起来" data-i18n-attr="aria-label:letter.close">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M3.5 3.5l9 9m0-9l-9 9" /></svg>
+        </button>
+        <div class="letter-mark" data-ink aria-hidden="true">
+          <span class="letter-stamp"><img src="./icon-128.png" width="46" height="46" alt="" /></span>
+          <svg viewBox="0 0 120 120">
+            <defs>
+              <path id="letter-mark-path" d="M60 60m-45 0a45 45 0 1 1 90 0a45 45 0 1 1-90 0" />
+            </defs>
+            <text>
+              <textPath href="#letter-mark-path" textLength="279" lengthAdjust="spacing">
+                WAFT MAIL · PAR AVION · 轻一点 · 乘风而来 ·
+              </textPath>
+            </text>
+            <circle cx="60" cy="60" r="31" />
+            <text class="letter-mark-word" x="60" y="68" text-anchor="middle">轻</text>
+            <path d="M100 44c12-7 22 7 34 0s22 7 34 0M100 60c12-7 22 7 34 0s22 7 34 0M100 76c12-7 22 7 34 0s22 7 34 0" />
+          </svg>
+        </div>
+        <div class="letter-text">
+          <p class="letter-hi" id="letter-hi" data-ink data-i18n="letter.hi">见字如面。</p>
+          <p data-ink data-i18n="letter.p1">谢谢你点开这封信。</p>
+          <p data-ink data-i18n="letter.p2">Waft 想做的事不多：把你的几个邮箱放进同一个窗口，让找邮件、读会话、回信这几件每天都要做的事，顺手一点，也安静一点。</p>
+          <p data-ink data-i18n="letter.p3">邮件索引和草稿留在你自己的电脑上，同步直连你的邮箱服务商。翻译和 AI 要不要用、用哪一家，都由你来定。</p>
+          <p data-ink data-i18n="letter.p4">它是开源的，还在一点点变好。哪里用着不顺手，就来 GitHub 说一声。</p>
+          <p class="letter-bye" data-ink data-i18n="letter.bye">愿你的收件箱，轻一点。</p>
+          <p class="letter-sign" data-ink lang="en">Waft</p>
+        </div>
+        <p class="letter-ps" data-ink>
+          <span data-i18n="letter.ps">附：安装包随信寄到。</span>
+          <a class="letter-get" href="https://github.com/peng2132/WaftMail/releases/latest" data-download>
+            <span data-download-label>下载 Waft</span>
+            <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M8 2.5v8.5m0 0L4.4 7.5M8 11l3.6-3.5M3 13.5h10" /></svg>
+          </a>
+        </p>
+      </article>
+    </div>
+
+    <footer class="foot" data-calm>
+      <div class="foot-brand">
+        <img src="./icon-128.png" width="26" height="26" alt="" loading="lazy" />
+        <span lang="en">Waft</span>
+        <span class="foot-tag" data-i18n="foot.tag">极速、安静的现代邮箱客户端。</span>
+      </div>
+      <nav class="foot-links" aria-label="项目链接" data-i18n-attr="aria-label:foot.label">
+        <a href="https://github.com/peng2132/WaftMail" rel="noopener" lang="en">GitHub</a>
+        <a href="https://github.com/peng2132/WaftMail/issues" rel="noopener" data-i18n="foot.issues">问题与建议</a>
+        <a href="https://github.com/peng2132/WaftMail/blob/main/CONTRIBUTING.md" rel="noopener" data-i18n="foot.contrib">贡献指南</a>
+        <a href="https://github.com/peng2132/WaftMail/blob/main/SECURITY.md" rel="noopener" data-i18n="foot.security">安全政策</a>
+        <a href="/privacy.html" data-i18n="foot.privacy">隐私政策</a>
+        <a href="https://github.com/peng2132/WaftMail/blob/main/LICENSE" rel="noopener" lang="en">Apache License 2.0</a>
+      </nav>
+    </footer>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

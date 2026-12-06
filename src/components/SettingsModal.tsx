@@ -38,6 +38,7 @@ import { refreshSyncedAccountSettings, type SettingsTab, useWaftmailSelect, useW
 import { PressButton } from "@/components/motion/PressButton";
 import { DELETE_KEY, PRIMARY_MODIFIER } from "@/components/KeyCap";
 import { AccountIcon } from "@/components/ProviderIcon";
+import { NotificationPermissionRow } from "@/components/NotificationPermissionRow";
 import { AiReplySettings } from "@/components/AiReplySettings";
 import { DecisionSettings } from "@/components/DecisionSettings";
 import { KeyPageLink } from "@/components/KeyPageLink";
@@ -1225,6 +1226,7 @@ export function SettingsModal({ updater }: { updater: DesktopUpdater }) {
                             checked={settings.newMailNotifications}
                             onChange={(v) => void updateSettings({ newMailNotifications: v })}
                           />
+                          <NotificationPermissionRow />
                         </SettingsCard>
 
                         <SettingsCard>

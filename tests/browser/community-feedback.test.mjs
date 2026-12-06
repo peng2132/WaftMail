@@ -144,6 +144,33 @@ test("community feedback in the full desktop UI", async (t) => {
     assert.deepEqual(await read("community.state().requests[0]"), { accountId: "work", messageId: "message-0" });
     assert.ok(!await read("document.querySelector('[role=dialog]')"));
 
+    await run("clearToasts");
+    await page.setViewport(1280, 820);
+    await run("returnFromNotificationSettings", "notDetermined");
+    await run("startWelcomeTour");
+    await until("!!document.querySelector('[data-tour-card]') && document.body.innerText.includes('允许通知')");
+    assert.deepEqual(await read("community.notificationActions"), []);
+    await screenshot("first-use-notifications");
+    await run("click", "允许通知", "[data-tour-card]");
+    await until("document.querySelector('[data-tour-card]').innerText.includes('系统已关闭 Waft 的通知')");
+    await run("click", "打开系统通知设置", "[data-tour-card]");
+    assert.deepEqual(await read("community.notificationActions"), ["request", "settings"]);
+    await run("click", "跳过引导", "[data-tour-card]");
+    await until("!document.querySelector('[data-tour-card]')");
+    await page.setViewport(740, 560);
+    await run("openGeneral");
+    await until("document.querySelector('[role=dialog]')?.innerText.includes('系统已关闭 Waft 的通知')");
+    await screenshot("system-notifications-denied-narrow");
+    await run("click", "打开系统通知设置", "[role=dialog]");
+    await run("returnFromNotificationSettings", "noSound");
+    await until("document.body.innerText.includes('系统已关闭通知声音')");
+    await run("returnFromNotificationSettings", "allowed");
+    await until("document.body.innerText.includes('系统已允许 Waft 发送通知')");
+    assert.deepEqual(await read("community.notificationActions"), ["request", "settings", "settings"]);
+    await run("click", "关闭设置");
+    await until("!document.querySelector('[role=dialog]')");
+    await page.setViewport(1280, 820);
+
     await run("compose");
     await until("!!document.querySelector('.tiptap')");
     await run("pastePlain", "正常粘贴的正文");

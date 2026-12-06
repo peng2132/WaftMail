@@ -339,6 +339,9 @@ where
         match result {
             Ok((stored, missing)) => {
                 total += stored;
+                if folder.role == "inbox" && missing == 0 {
+                    db.finish_inbox_notifications(account_id);
+                }
                 if missing > 0 {
                     failed_folders += 1;
                     first_error.get_or_insert_with(|| format!("文件夹 {display} 有 {missing} 封邮件待读取"));
@@ -1892,10 +1895,13 @@ mod tests {
                 .login("example", "synthetic").await.map_err(|(error, _)| error).unwrap();
             let mut updates = Vec::new();
             let dir = crate::perf_tests::scratch();
+            let tracked = db.track_sync_changes(&account).track_inbox_notifications(&account, None);
             let result = sync_session(
-                session, &db, &account, "reader@example.invalid", &dir, true,
+                session, &tracked, &account, "reader@example.invalid", &dir, true,
                 || async { Err("unexpected reconnect".into()) }, |progress| updates.push(progress),
             ).await;
+            assert_eq!(db.get_sync_cursor(&account, "inbox_notification_round").unwrap().as_deref() == Some("initial"), first_round);
+            assert_eq!(tracked.take_new_inbox_count(), 0);
             if first_round {
                 assert!(result.unwrap_err().contains("1 封邮件待读取"));
                 assert!(updates.iter().any(|v| v.completed == 0 && v.total == 2));

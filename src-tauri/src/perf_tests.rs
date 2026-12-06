@@ -450,6 +450,63 @@ fn bodies_waiting_for_a_refresh_are_found_newest_first_per_account() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn due_queue_preserves_blocking_reasons_accounts_and_the_batch_boundary() {
+    use crate::mail::{imap::MOVE_OUTCOME_UNKNOWN, sync::FLAG_RETRIES_EXHAUSTED};
+    let dir = scratch();
+    let path = dir.join("queue.sqlite");
+    let db = Database::open(&path).unwrap();
+    add_account(&db, "a");
+    add_account(&db, "b");
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    let add = |id: &str, account: &str, slot: &str, seq: i64, state: &str, due: i64, reason: Option<&str>| {
+        raw.execute(
+            "INSERT INTO pending_ops(op_id,account_id,queue,kind,slot_key,payload_json,seq,state,next_attempt_at,last_error,created_at,updated_at)
+             VALUES(?1,?2,'mail','flag',?3,'{}',?4,?5,?6,?7,1,1)",
+            rusqlite::params![id, account, slot, seq, state, due, reason],
+        ).unwrap();
+    };
+    add("foreign", "b", "shared", 0, "review", 0, Some(MOVE_OUTCOME_UNKNOWN));
+    add("before", "a", "move", 1, "pending", 0, None);
+    add("block", "a", "move", 2, "review", 0, Some(MOVE_OUTCOME_UNKNOWN));
+    add("equal", "a", "move", 2, "pending", 0, None);
+    add("after", "a", "move", 3, "pending", 0, None);
+    add("late-block", "a", "move", 4, "pending", i64::MAX, None);
+    add("retry", "a", "flag", 5, "failed", i64::MAX, None);
+    add("behind-retry", "a", "flag", 6, "pending", 0, None);
+    add("ordinary", "a", "shared", 7, "review", 0, Some("folder changed"));
+    add("ready", "a", "shared", 8, "failed", 0, None);
+    let exhausted = format!("{FLAG_RETRIES_EXHAUSTED}fixture");
+    add("exhausted", "a", "read", 9, "review", 0, Some(&exhausted));
+    add("behind-review", "a", "read", 10, "pending", 0, None);
+    add("future", "a", "later", 11, "pending", i64::MAX, None);
+    add("behind-future", "a", "later", 12, "pending", 0, None);
+
+    let mut expected: Vec<String> = ["before", "equal", "ready"].map(String::from).to_vec();
+    for i in 0..102 {
+        let id = format!("tail-{i}");
+        add(&id, "a", "tail", 20 + i, "pending", 0, None);
+        expected.push(id);
+    }
+    for chunk in expected.chunks(100) {
+        let ids: Vec<_> = db.list_due_pending_ops("a").unwrap().into_iter().map(|op| op.op_id).collect();
+        assert_eq!(ids, chunk);
+        for id in ids {
+            db.complete_pending_op(&id).unwrap();
+        }
+    }
+    assert!(db.list_due_pending_ops("a").unwrap().is_empty());
+
+    // One due candidate can short-circuit on the first earlier blocker, then resume.
+    add("only", "b", "shared", 1, "pending", 0, None);
+    assert!(db.list_due_pending_ops("b").unwrap().is_empty());
+    db.complete_pending_op("foreign").unwrap();
+    let batch = db.list_due_pending_ops("b").unwrap();
+    assert_eq!(batch.iter().map(|op| op.op_id.as_str()).collect::<Vec<_>>(), ["only"]);
+    drop((raw, db));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn uses(plan: &[String], index: &str) -> bool {
     plan.iter().any(|step| step.contains(index))
 }
@@ -969,6 +1026,46 @@ fn best_ms(mut run: impl FnMut()) -> f64 {
             started.elapsed().as_secs_f64() * 1000.0
         })
         .fold(f64::MAX, f64::min)
+}
+
+/// Time the first production dequeue on a deterministic backlog of independent operations.
+#[test]
+#[ignore]
+fn bench_due_pending_ops() {
+    let dir = scratch();
+    let path = dir.join("queue.sqlite");
+    let db = Database::open(&path).unwrap();
+    add_account(&db, "a");
+    let mut raw = rusqlite::Connection::open(&path).unwrap();
+    let mut previous = 0;
+    for count in [20, 500, 2_000, 8_000] {
+        let tx = raw.transaction().unwrap();
+        {
+            let mut insert = tx.prepare(
+                "INSERT INTO pending_ops(op_id,account_id,queue,kind,slot_key,payload_json,seq,created_at,updated_at)
+                 VALUES(printf('q%06d',?1),'a','mail','flag','s'||?1,'{}',?1,1,1)"
+            ).unwrap();
+            for seq in previous..count {
+                insert.execute([seq]).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        previous = count;
+        let expected: Vec<i64> = (0..count.min(100)).collect();
+        let mut samples = Vec::new();
+        for sample in 0..8 {
+            let started = std::time::Instant::now();
+            let batch = db.list_due_pending_ops("a").unwrap();
+            let ms = started.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(batch.iter().map(|op| op.seq).collect::<Vec<_>>(), expected);
+            if sample > 0 {
+                samples.push(ms);
+            }
+        }
+        println!("due queue {count}: {samples:.4?} ms");
+    }
+    drop((raw, db));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Not a pass/fail test: prints how long the window's reads take on a 200,000-conversation

@@ -167,8 +167,11 @@ pub struct Database {
     new_inbox: Option<Arc<NewInbox>>,
 }
 
+const INBOX_NOTIFICATION_CURSOR: &str = "inbox_notification_round";
+
 struct NewInbox {
-    since: i64,
+    since: Option<i64>,
+    started_at: i64,
     count: std::sync::atomic::AtomicUsize,
 }
 
@@ -246,9 +249,37 @@ impl Database {
         }
     }
 
-    pub(crate) fn track_new_inbox(mut self, since: Option<i64>) -> Self {
-        self.new_inbox = since.map(|since| Arc::new(NewInbox { since, count: 0.into() }));
+    pub(crate) fn track_inbox_notifications(mut self, account_id: &str, last_synced_at: Option<i64>) -> Self {
+        let since = self.get_sync_cursor(account_id, INBOX_NOTIFICATION_CURSOR).and_then(|saved| {
+            match (saved, last_synced_at) {
+                (Some(value), _) => Ok(value.parse().ok()),
+                // Accounts upgraded from a version without an inbox checkpoint.
+                (None, Some(time)) => Ok(Some(time.saturating_sub(60_000))),
+                // An account can finish a folder list which did not include its inbox.
+                // Remember that its first actual inbox import must still be silent.
+                (None, None) => self.set_sync_cursor(account_id, INBOX_NOTIFICATION_CURSOR, "initial").map(|_| None),
+            }
+        });
+        self.new_inbox = match since {
+            Ok(since) => {
+                // IMAP INTERNALDATE has one-second precision. Only first inserts count across the overlap.
+                let started_at = Utc::now().timestamp_millis().saturating_sub(1_000);
+                Some(Arc::new(NewInbox { since, started_at, count: 0.into() }))
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not read inbox notification checkpoint");
+                None
+            }
+        };
         self
+    }
+
+    pub(crate) fn finish_inbox_notifications(&self, account_id: &str) {
+        if let Some(round) = &self.new_inbox {
+            if let Err(error) = self.set_sync_cursor(account_id, INBOX_NOTIFICATION_CURSOR, &round.started_at.to_string()) {
+                tracing::warn!(%error, "could not store inbox notification checkpoint");
+            }
+        }
     }
 
     pub(crate) fn take_new_inbox_count(&self) -> usize {
@@ -259,7 +290,7 @@ impl Database {
 
     fn record_new_inbox(&self, date: Option<i64>) {
         if let (Some(inbox), Some(date)) = (&self.new_inbox, date) {
-            if date >= inbox.since {
+            if inbox.since.is_some_and(|since| date >= since) {
                 inbox.count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
@@ -2546,18 +2577,35 @@ impl Database {
     pub fn list_due_pending_ops(&self, account_id: &str) -> Result<Vec<PendingOp>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let now = Utc::now().timestamp_millis();
+        // Up to five due operations can check their slots directly. The indexed probe for
+        // a sixth lets larger batches share the earliest blocker per slot, while a nearly
+        // idle account avoids grouping its entire retry backlog.
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 r#"
+                WITH due AS NOT MATERIALIZED (
+                    SELECT * FROM pending_ops
+                    WHERE account_id = ?1 AND state IN ('pending', 'failed') AND next_attempt_at <= ?2
+                ), blockers AS NOT MATERIALIZED (
+                    SELECT slot_key, seq FROM pending_ops
+                    WHERE account_id = ?1 AND (
+                        (state IN ('pending', 'failed') AND next_attempt_at > ?2)
+                        OR (state = 'review' AND (last_error = ?3 OR instr(last_error, ?4) = 1))
+                    )
+                ), first_blockers AS MATERIALIZED (
+                    SELECT slot_key, MIN(seq) AS seq FROM blockers GROUP BY slot_key
+                )
                 SELECT op_id, account_id, queue, kind, slot_key, payload_json,
                        seq, state, attempt, last_error, created_at
-                FROM pending_ops AS current
-                WHERE account_id = ?1 AND state IN ('pending', 'failed') AND next_attempt_at <= ?2
-                  AND NOT EXISTS (SELECT 1 FROM pending_ops AS earlier
-                    WHERE earlier.account_id=current.account_id AND earlier.slot_key=current.slot_key AND earlier.seq<current.seq
-                      AND ((earlier.state IN ('pending','failed') AND earlier.next_attempt_at>?2)
-                        OR (earlier.state='review' AND (earlier.last_error=?3
-                          OR instr(earlier.last_error,?4)=1))))
+                FROM due AS current
+                WHERE CASE WHEN EXISTS (SELECT 1 FROM due LIMIT 1 OFFSET 5)
+                    THEN NOT EXISTS (
+                        SELECT 1 FROM first_blockers AS b WHERE b.slot_key = current.slot_key AND b.seq < current.seq
+                    )
+                    ELSE NOT EXISTS (
+                        SELECT 1 FROM blockers AS b WHERE b.slot_key = current.slot_key AND b.seq < current.seq
+                    )
+                END
                 ORDER BY seq ASC
                 LIMIT 100
                 "#,

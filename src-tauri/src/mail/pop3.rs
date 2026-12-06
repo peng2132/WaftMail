@@ -353,6 +353,7 @@ pub(crate) async fn sync_account(
 ) -> Result<usize, String> {
     let mut session = connect(config, email, password, tls_connector()?).await?;
     let stored = sync_session(db, account_id, attachments_dir, &mut session).await?;
+    db.finish_inbox_notifications(account_id);
     db.mark_account_synced(account_id)?;
     Ok(stored)
 }

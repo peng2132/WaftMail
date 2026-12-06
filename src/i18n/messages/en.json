@@ -1283,5 +1283,15 @@
   "复制结果": "Copy result",
   "正在翻译…": "Translating…",
   "请选择邮件文字并输入问题": "Select email text and enter a question",
-  "选中文字或问题太长，请缩短后重试": "The selected text or question is too long. Shorten it and try again."
+  "选中文字或问题太长，请缩短后重试": "The selected text or question is too long. Shorten it and try again.",
+  "允许系统通知，Waft 最小化时也能提醒你收新邮件。": "Allow notifications to hear about new mail while Waft is minimized.",
+  "系统已关闭 Waft 的通知": "System notifications for Waft are off",
+  "系统已允许 Waft 发送通知": "Waft has permission to send notifications",
+  "系统已关闭通知横幅": "Notification banners are off in system settings",
+  "系统已关闭通知声音": "Notification sounds are off in system settings",
+  "系统已关闭通知横幅和声音": "Notification banners and sounds are off in system settings",
+  "无法读取系统通知状态": "Couldn’t read system notification settings",
+  "无法打开系统通知设置，请在系统设置中查看 Waft 的通知。": "Check Waft’s notifications in your system settings.",
+  "允许通知": "Allow notifications",
+  "打开系统通知设置": "Open notification settings"
 }

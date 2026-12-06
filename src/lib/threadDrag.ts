@@ -1,5 +1,6 @@
 import { uiText } from "@/i18n";
 import { useWaftmailStore } from "@/store/useWaftmailStore";
+import { threadsInListOrder } from "@/lib/threadSelection";
 import type { ThreadSummary } from "@/types/mail";
 
 // Pointer-driven rather than HTML drag and drop: the desktop shell keeps native file drops
@@ -50,9 +51,7 @@ function dropOn(target: HTMLElement, threadIds: string[]) {
 
 /** Follows a press on a list row; once it travels a few pixels it becomes a drag. */
 export function startThreadDrag(down: PointerEvent, threadIds: string[]) {
-  const threads = useWaftmailStore
-    .getState()
-    .threads.filter((t) => threadIds.includes(t.id));
+  const threads = threadsInListOrder(useWaftmailStore.getState().threads, threadIds);
   if (!threads.length) return;
   let ghost: HTMLDivElement | null = null;
   let over: HTMLElement | null = null;

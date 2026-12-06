@@ -13,6 +13,7 @@ import { shouldStartTour, useFirstRun } from "@/lib/firstRun";
 import { useWaftmailStore } from "@/store/useWaftmailStore";
 import { EASE_APPLE, SPRING_GENTLE } from "@/lib/motion";
 import { PressButton } from "@/components/motion/PressButton";
+import { NotificationPermissionRow } from "@/components/NotificationPermissionRow";
 import { ProviderIcon } from "@/components/ProviderIcon";
 import { cn } from "@/lib/cn";
 
@@ -230,6 +231,7 @@ function TourCard({
   onBack,
   onDismiss,
 }: TourCardProps) {
+  const notificationsEnabled = useWaftmailStore((s) => s.settings.newMailNotifications);
   const cardRef = useRef<HTMLDivElement>(null);
   const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
   const titleId = useId();
@@ -297,6 +299,7 @@ function TourCard({
       >
         {body}
       </p>
+      {step.id === "sidebar" && notificationsEnabled && <NotificationPermissionRow onboarding />}
 
       <div className="mt-4 flex items-center justify-between gap-2">
         {dismiss ? (

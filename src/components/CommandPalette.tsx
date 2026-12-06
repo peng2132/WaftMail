@@ -1,6 +1,7 @@
 import { uiText, useUiLanguage } from "@/i18n";
 import { folderPath } from "@/lib/mailboxOrganization";
-import { useEffect, useRef, useState } from "react";
+import { threadsInSelectionOrder } from "@/lib/threadSelection";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { Command } from "cmdk";
 import {
@@ -37,7 +38,7 @@ import { api } from "@/lib/tauri";
 import { useFirstRun } from "@/lib/firstRun";
 import { requestSnoozeChoices } from "@/lib/snooze";
 import { cn } from "@/lib/cn";
-import type { SearchResultItem, ThreadSummary } from "@/types/mail";
+import type { SearchResultItem } from "@/types/mail";
 import { PressButton } from "@/components/motion/PressButton";
 import { PRIMARY_MODIFIER } from "@/components/KeyCap";
 
@@ -248,9 +249,10 @@ export function CommandPalette() {
       : selectedThreadId
         ? [selectedThreadId]
         : [];
-  const targetThreads = targetIds
-    .map((id) => threads.find((t) => t.id === id))
-    .filter((t): t is ThreadSummary => Boolean(t));
+  const targetThreads = useMemo(
+    () => commandOpen ? threadsInSelectionOrder(threads, targetIds) : [],
+    [commandOpen, threads, targetIds],
+  );
   const targetsKnown = targetThreads.length > 0 && targetThreads.length === targetIds.length;
 
   const switchPage = (next: "root" | "move") => {

@@ -1283,5 +1283,15 @@
   "复制结果": "Copier le résultat",
   "正在翻译…": "Traduction en cours…",
   "请选择邮件文字并输入问题": "Sélectionnez du texte dans le courriel et saisissez votre question",
-  "选中文字或问题太长，请缩短后重试": "Le texte sélectionné ou la question est trop long. Raccourcissez-le et réessayez."
+  "选中文字或问题太长，请缩短后重试": "Le texte sélectionné ou la question est trop long. Raccourcissez-le et réessayez.",
+  "允许系统通知，Waft 最小化时也能提醒你收新邮件。": "Autorisez les notifications pour être averti des nouveaux messages lorsque Waft est réduit.",
+  "系统已关闭 Waft 的通知": "Les notifications de Waft sont désactivées dans le système",
+  "系统已允许 Waft 发送通知": "Waft est autorisé à envoyer des notifications",
+  "系统已关闭通知横幅": "Les bannières sont désactivées dans les réglages système",
+  "系统已关闭通知声音": "Les sons de notification sont désactivés dans les réglages système",
+  "系统已关闭通知横幅和声音": "Les bannières et les sons sont désactivés dans les réglages système",
+  "无法读取系统通知状态": "Impossible de lire les réglages de notification du système",
+  "无法打开系统通知设置，请在系统设置中查看 Waft 的通知。": "Consultez les notifications de Waft dans les réglages système.",
+  "允许通知": "Autoriser les notifications",
+  "打开系统通知设置": "Ouvrir les réglages de notification"
 }

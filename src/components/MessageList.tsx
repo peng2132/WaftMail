@@ -40,6 +40,7 @@ import { CustomSnoozeDialog } from "@/components/CustomSnoozeDialog";
 import { SNOOZE_ICONS, SnoozePopover } from "@/components/SnoozePopover";
 import { rememberSnoozeChoice, snoozeChoices } from "@/lib/snooze";
 import { dragJustEnded, startThreadDrag } from "@/lib/threadDrag";
+import { threadsInListOrder } from "@/lib/threadSelection";
 import { getAvatarStyle } from "@/lib/avatarPalette";
 import {
   EASE_APPLE,
@@ -446,7 +447,7 @@ function ThreadMenuItems({ thread: t, ids, onCustomSnooze }: {
   useUiLanguage();
   const { mutateThreads, openReply, openMovePicker, threads } = useWaftmailStore.getState();
   const multi = ids.length > 1;
-  const members = multi ? threads.filter((x) => ids.includes(x.id)) : [t];
+  const members = multi ? threadsInListOrder(threads, ids) : [t];
   const anyUnread = members.some((x) => x.isUnread);
   const allStarred = members.length > 0 && members.every((x) => x.isStarred);
   return (

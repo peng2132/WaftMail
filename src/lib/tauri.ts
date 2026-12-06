@@ -82,7 +82,13 @@ export interface AccountProfileFields {
   group: string;
 }
 
+export type NotificationPermissionState =
+  | "notDetermined" | "denied" | "allowed" | "quiet" | "noBanners" | "noSound" | "unknown" | "unsupported";
+
 export const api = {
+  notificationPermission: () => invoke<NotificationPermissionState>("notification_permission"),
+  requestNotificationPermission: () => invoke<NotificationPermissionState>("request_notification_permission"),
+  openNotificationSettings: () => invoke<void>("open_notification_settings"),
   getStartupIssue: () => invoke<StartupIssue | null>("get_startup_issue"),
   getAgentAccess: () => invoke<AgentAccessStatus>("get_agent_access"),
   saveAgentAccess: (access: AgentAccess) =>

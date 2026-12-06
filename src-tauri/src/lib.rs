@@ -136,6 +136,8 @@ pub fn run() {
         )
         .init();
 
+    #[cfg(target_os = "windows")]
+    mail_notifications::windows_sender::identify_process(&context.config().identifier);
     let builder = tauri::Builder::default();
     // A second launch (say from the Start menu while Waft sits in the tray) brings back the
     // running window instead of opening the same mailbox twice. macOS does this itself.
@@ -326,6 +328,9 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            mail_notifications::permission::notification_permission,
+            mail_notifications::permission::request_notification_permission,
+            mail_notifications::permission::open_notification_settings,
             get_startup_issue,
             account_sync::webdav_status,
             account_sync::preview_webdav_sync,

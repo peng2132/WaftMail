@@ -1,6 +1,7 @@
 import { escapeText, latestReplyMessage, replyFields, type ReplyMode } from "@/lib/reply";
 import { readMessageBody } from "@/lib/messageBody";
 import { confirmMailAction } from "@/lib/mailConfirmation";
+import { threadsInListOrder } from "@/lib/threadSelection";
 import { destinationName, rememberMoveTarget, type MoveDestination } from "@/lib/moveTargets";
 import { jsonEqual } from "@/lib/jsonEqual";
 import { perfMark } from "@/lib/perf";
@@ -1071,7 +1072,7 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
     const origin = get();
     const originScope = listScopeVersion;
     if (action === "spam" && !opts?.silent) {
-      const selected = origin.threads.filter((t) => threadIds.includes(t.id));
+      const selected = threadsInListOrder(origin.threads, threadIds);
       const count = selected.reduce((sum, t) => sum + t.messageCount, 0);
       const confirmed = await confirmMailAction({
         title: uiText("将选中的会话移入垃圾邮件？"),

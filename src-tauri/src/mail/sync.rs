@@ -502,18 +502,8 @@ async fn sync_locked(app: &AppHandle, db: &Database, account_id: &str) -> Result
         pending_count,
     );
 
-    // The previous round's start covers mail that arrived after it read the inbox.
-    const NOTIFICATION_CURSOR: &str = "inbox_notification_round";
-    let notification_since = account.last_synced_at.map(|synced_at| {
-        db.get_sync_cursor(account_id, NOTIFICATION_CURSOR)
-            .ok()
-            .flatten()
-            .and_then(|value| value.parse::<i64>().ok())
-            .unwrap_or_else(|| synced_at.saturating_sub(60_000))
-    });
-    // IMAP INTERNALDATE is stored with one-second precision.
-    let started_at = chrono::Utc::now().timestamp_millis().saturating_sub(1_000);
-    let changes = db.track_sync_changes(account_id).track_new_inbox(notification_since);
+    let changes = db.track_sync_changes(account_id)
+        .track_inbox_notifications(account_id, account.last_synced_at);
     let db = &changes;
     let round_started = std::time::Instant::now();
     let work = tokio::time::timeout(std::time::Duration::from_secs(3600), async {
@@ -627,8 +617,6 @@ async fn sync_locked(app: &AppHandle, db: &Database, account_id: &str) -> Result
     .unwrap_or_else(|_| Err("同步已到本轮时限，已保存的邮件将在下一轮继续核对".into()));
     if let Err(e) = &res {
         note_rejected_password(db, &account, e);
-    } else if let Err(error) = db.set_sync_cursor(account_id, NOTIFICATION_CURSOR, &started_at.to_string()) {
-        tracing::debug!(%error, "could not store inbox notification checkpoint");
     }
     // How long a round takes and how much it stored, for anyone measuring sync speed
     // (shown with RUST_LOG=waftmail_lib=debug). The account id is an opaque local id.

@@ -24,6 +24,7 @@ if (Test-Path -LiteralPath $database) {
 $installDir = Join-Path ([IO.Path]::GetTempPath()) "WaftMail-smoke-$([guid]::NewGuid())"
 $binary = Join-Path $installDir 'Waft.exe'
 $uninstaller = Join-Path $installDir 'uninstall.exe'
+$senderClass = 'HKCU:\Software\Classes\AppUserModelId\app.waftmail.desktop'
 $app = $null
 $browserPolicy = $null
 $addedBrowserPolicy = $false
@@ -33,6 +34,9 @@ try {
     $installer = Start-Process -FilePath $installers[0].FullName -ArgumentList "/S /D=$installDir" -Wait -PassThru
     if ($installer.ExitCode -ne 0) {
         throw "Installation failed (exit code $($installer.ExitCode))."
+    }
+    if ((Get-ItemPropertyValue -LiteralPath $senderClass -Name DisplayName) -ne 'Waft') {
+        throw 'The installed app is missing its Windows notification identity.'
     }
     if (!(Test-Path -LiteralPath $binary -PathType Leaf) -or !(Test-Path -LiteralPath $uninstaller -PathType Leaf)) {
         throw 'Installation did not create Waft.exe and uninstall.exe.'
@@ -216,6 +220,9 @@ finally {
         $uninstall = Start-Process -FilePath $uninstaller -ArgumentList "/S _?=$installDir" -Wait -PassThru
         if ($uninstall.ExitCode -ne 0 -or (Test-Path -LiteralPath $binary)) {
             throw "Uninstallation failed (exit code $($uninstall.ExitCode))."
+        }
+        if (Get-ItemPropertyValue -LiteralPath $senderClass -Name DisplayName -ErrorAction SilentlyContinue) {
+            throw 'The uninstaller left its notification identity registered.'
         }
         Write-Host 'Waft uninstalled successfully.'
     }

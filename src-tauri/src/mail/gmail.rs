@@ -370,6 +370,7 @@ pub(crate) async fn sync_gmail_at(
             &history.ok_or("Gmail 未返回历史游标")?,
         )?;
         db.clear_sync_cursor(account_id, BASELINE_SCOPE)?;
+        db.finish_inbox_notifications(account_id);
         db.mark_account_synced(account_id)?;
         return Ok(synced);
     }

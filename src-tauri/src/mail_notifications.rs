@@ -1,5 +1,9 @@
 use crate::db::Database;
 use tauri::{AppHandle, Manager};
+pub(crate) mod permission;
+#[cfg(target_os = "windows")]
+pub(crate) mod windows_sender;
+#[cfg(not(target_os = "windows"))]
 use tauri_plugin_notification::NotificationExt;
 
 /// An OS notification can show on the lock screen. Keep it free of mail and account details.
@@ -39,12 +43,18 @@ pub(crate) fn announce(app: &AppHandle, db: &Database) -> bool {
 
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let notification = app.notification().builder().title("Waft").body(body);
         #[cfg(target_os = "windows")]
-        let notification = notification.sound("Default");
-        #[cfg(target_os = "macos")]
-        let notification = notification.sound("NSUserNotificationDefaultSoundName");
-        match notification.show() {
+        let result = notify_rust::Notification::new()
+            .app_id(&app.config().identifier).summary("Waft").body(body).sound_name("Default")
+            .show().map(|_| ());
+        #[cfg(not(target_os = "windows"))]
+        let result = {
+            let notification = app.notification().builder().title("Waft").body(body);
+            #[cfg(target_os = "macos")]
+            let notification = notification.sound("NSUserNotificationDefaultSoundName");
+            notification.show()
+        };
+        match result {
             Ok(()) => tracing::debug!("desktop new-mail notification requested"),
             Err(error) => tracing::warn!(%error, "could not show desktop new-mail notification"),
         }
@@ -99,8 +109,25 @@ mod macos {
         notification
     }
 
+    extern "C" fn delivered(error: *const std::ffi::c_char) {
+        if error.is_null() {
+            tracing::debug!("desktop new-mail notification requested");
+        } else {
+            let error = unsafe { std::ffi::CStr::from_ptr(error) }.to_string_lossy();
+            tracing::warn!(%error, "could not show desktop new-mail notification");
+        }
+    }
+
     pub(super) fn show(app: &AppHandle, body: &'static str) -> bool {
         if let Err(error) = app.run_on_main_thread(move || {
+            if objc2::available!(macos = 10.14) {
+                extern "C" {
+                    fn waft_deliver_notification(body: *const std::ffi::c_char, complete: extern "C" fn(*const std::ffi::c_char));
+                }
+                let body = std::ffi::CString::new(body).expect("localized notification text has no NUL");
+                unsafe { waft_deliver_notification(body.as_ptr(), delivered) };
+                return;
+            }
             let center = NSUserNotificationCenter::defaultUserNotificationCenter();
             DELEGATE.with(|delegate| {
                 // The delegate is unretained by the center. Keep it on the main thread.

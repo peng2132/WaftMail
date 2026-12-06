@@ -704,16 +704,42 @@ fn new_settings_send_immediately_while_saved_undo_delays_are_retained() {
     assert!(restored.new_mail_notifications);
 }
 
+#[path = "../../tests/native/notification_inbox.rs"]
+mod notification_inbox;
+
+#[tokio::test]
+async fn inbox_notification_checkpoint_survives_folder_errors_restarts_and_retries() {
+    let directory = scratch();
+    let path = directory.join("mail.sqlite");
+    let account = crate::perf_tests::add_account(&Database::open(&path).unwrap(), "notification-test");
+    for (messages, broken_folder, expected) in [(1, true, 0), (2, true, 1), (2, true, 0), (3, false, 1), (3, false, 0)] {
+        let db = Database::open(&path).unwrap();
+        let (tracked, result) = notification_inbox::receive(&db, &account, messages, broken_folder, &directory).await;
+        assert_eq!(result.is_err(), broken_folder);
+        assert_eq!(db.get_account(&account).unwrap().unwrap().last_synced_at.is_some(), !broken_folder);
+        assert_eq!(tracked.list_threads(Some(&account), "inbox", None, false, false, 10, None).unwrap().len(), messages);
+        assert_eq!(tracked.take_new_inbox_count(), expected);
+        assert_eq!(tracked.take_new_inbox_count(), 0);
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 #[test]
 fn incoming_notification_counts_only_new_unread_inbox_mail() {
     let db = Database::open_in_memory().unwrap();
     let account = account(&db);
     let inbox = format!("{account}:inbox");
-    let initial = db.clone().track_new_inbox(None);
+    let initial = db.clone().track_inbox_notifications(&account, None);
     initial.upsert_message(source(&account, &inbox, 42, "initial")).unwrap();
     assert_eq!(initial.take_new_inbox_count(), 0);
 
-    let tracked = db.track_sync_changes(&account).track_new_inbox(Some(200));
+    // Even if a non-inbox folder later marks the account synced, its first inbox stays silent.
+    let pending = db.clone().track_inbox_notifications(&account, Some(60_200));
+    pending.upsert_message(source(&account, &inbox, 43, "folder became visible")).unwrap();
+    assert_eq!(pending.take_new_inbox_count(), 0);
+    // An upgraded mailbox with no inbox-specific cursor uses the legacy one-minute overlap.
+    db.clear_sync_cursor(&account, "inbox_notification_round").unwrap();
+    let tracked = db.track_sync_changes(&account).track_inbox_notifications(&account, Some(60_200));
     let input = |uid: i64, date: i64, subject: &str| {
         let mut mail = source(&account, &inbox, 42, subject);
         mail.remote_uid = Some(uid);
@@ -1862,6 +1888,39 @@ fn queue_orders_related_operations_and_keeps_other_mail_usable() {
     db.edit_draft("draft:scheduled", false).unwrap();
     assert_eq!(db.next_delivery_at().unwrap(), None);
     assert_eq!(db.removal_counts(&a).unwrap(), [1, 0, 2]);
+}
+
+#[tokio::test]
+async fn graph_only_advances_notification_checkpoint_after_the_last_inbox_page() {
+    let round = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let server_round = round.clone();
+    let (base, srv) = server(move |path, base| {
+        let n = server_round.load(Ordering::Relaxed);
+        if path.starts_with("/me/mailFolders/inbox?") { return (200, json!({"id":"in"})); }
+        if path.starts_with("/me/mailFolders?") {
+            return (200, json!({"value":[{"id":"bad","displayName":"Other"},{"id":"in","displayName":"Inbox"}]}));
+        }
+        if path.starts_with("/me/mailFolders/in/messages/delta") || path == "/inbox-delta" {
+            let mail = json!({"id":format!("mail-{n}"), "conversationId":format!("c-{n}"),"subject":"Synthetic",
+                "isRead":false,"receivedDateTime":chrono::Utc::now().to_rfc3339(),"body":{"contentType":"text","content":"Fixture"}});
+            return if n == 0 {
+                (200, json!({"value":[mail],"@odata.nextLink":format!("{base}/broken-page")}))
+            } else {
+                (200, json!({"value":[mail],"@odata.deltaLink":format!("{base}/inbox-delta")}))
+            };
+        }
+        if path.contains("/messages/delta") || path == "/broken-page" { (500, json!({})) } else { (404, json!({})) }
+    }).await;
+    let db = Database::open_in_memory().unwrap();
+    let account = crate::perf_tests::add_account(&db, "graph-notifications");
+    for n in 0..3 {
+        round.store(n, Ordering::Relaxed);
+        let tracked = db.track_sync_changes(&account).track_inbox_notifications(&account, None);
+        assert!(graph::sync_graph_folders_at(&tracked, &account, "fixture-token", &base).await.is_err());
+        assert_eq!(db.get_sync_cursor(&account, "inbox_notification_round").unwrap().as_deref() == Some("initial"), n == 0);
+        assert_eq!(tracked.take_new_inbox_count(), usize::from(n == 2));
+    }
+    srv.abort();
 }
 
 #[tokio::test]
