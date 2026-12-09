@@ -26,7 +26,7 @@ jobs:
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0d762115
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
       - name: Install Linux packaging and desktop test dependencies
         run: |
           sudo apt-get update
@@ -52,7 +52,7 @@ jobs:
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0d762115
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
       - run: pnpm install --frozen-lockfile
       - name: Build the new NSIS installer
         run: pnpm tauri build --debug --target x86_64-pc-windows-msvc --bundles nsis --ci --no-sign -- --locked
