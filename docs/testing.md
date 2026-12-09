@@ -4,7 +4,7 @@
 
 ## 合并检查
 
-GitHub 的 `verify` 汇总 Apple 芯片 Mac、Intel 芯片 Mac、Windows x64 和 Linux x64 的检查。各平台按锁文件安装依赖、构建前端并运行 Rust 测试，也用合成邮件核对宽正文自适应和批量移至废纸篓。两种架构的 macOS runner 分别挂载自己的 DMG，核对二进制架构、Applications 链接和品牌布局，复制应用后验证启动及原生右键操作。Windows 会测试原生凭据存取与 NSIS 安装、启动和卸载。Linux 在隔离的 D-Bus 会话中验证 Secret Service 凭据读写，并安装 DEB 来检查实际 WebKitGTK 界面。Windows 和 Linux 运行会保存默认及窄窗的浅色、深色截图，并通过横向滚动条验证超宽正文的最后一列可见。截图和 Windows 测试安装包可在对应 Actions 运行的 Artifacts 下载。
+GitHub 的 `verify` 汇总 Apple 芯片 Mac、Intel 芯片 Mac、Windows x64 和 Linux x64 的检查。各平台按锁文件安装依赖、构建前端并运行 Rust 测试，也用合成邮件核对宽正文自适应和批量移至废纸篓。Apple 芯片 Mac 在每次检查中挂载 DMG，核对二进制架构、Applications 链接和品牌布局，复制应用后验证启动及原生右键操作；Intel 芯片 Mac 在 PR 中运行前端、浏览器和原生测试，并在推送至 main 或手动触发 CI 时额外打包和验收 Intel DMG。Windows 会测试原生凭据存取与 NSIS 安装、启动和卸载。Linux 在隔离的 D-Bus 会话中验证 Secret Service 凭据读写，并安装 DEB 来检查实际 WebKitGTK 界面。Windows 和 Linux 运行会保存默认及窄窗的浅色、深色截图，并通过横向滚动条验证超宽正文的最后一列可见。截图和 Windows 测试安装包可在对应 Actions 运行的 Artifacts 下载。
 
 本机常用检查从仓库根目录运行。首次准备环境见 [README](../README.zh-CN.md)。
 
