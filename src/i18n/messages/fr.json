@@ -1157,6 +1157,7 @@
   "账单与订单": "Factures et commandes",
   "推广": "Promotions",
   "其他": "Autres",
+  "本机模型可用 HTTP（例如 {0}），局域网和远程模型需用 HTTPS。": "HTTP est possible pour les modèles sur cet ordinateur (par exemple, {0}). Les modèles sur le réseau local ou à distance nécessitent HTTPS.",
   "决策模型的服务地址无效": "L’adresse du service du modèle de décision n’est pas valide",
   "决策模型的服务地址无效，需使用 HTTPS（本机服务可用 HTTP）": "L’adresse du service du modèle de décision n’est pas valide. Elle doit utiliser HTTPS (HTTP est possible pour un service local)",
   "决策模型没有及时响应": "Le modèle de décision n’a pas répondu à temps",

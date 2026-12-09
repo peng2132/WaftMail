@@ -29,9 +29,9 @@ pnpm dev
 
 ## 下载与发版
 
-构建时从仓库根目录的 `package.json` 读取桌面版版本号，写入首页和五个安装包直链。浏览器能访问 GitHub 时，会从 `peng2132/WaftMail` 的最新正式版刷新下载地址、文件大小和发布日期。脚本关闭或接口超时时，下载区仍可使用构建时的直链。页面上的「最新版本」则始终打开 GitHub 最新正式版页面。
+构建时从仓库根目录的 `package.json` 读取桌面版版本号，作为接受下载信息的最低版本。浏览器获取 GitHub 最新正式版的完整资产列表后，下载区显示五个安装包直链、版本和发布日期。页面初次加载、脚本关闭或接口不可用时，五个入口都打开 GitHub 的最新正式版页面。
 
 1. 确认桌面版已公开，GitHub Release 已包含两个 DMG、Windows 安装器、DEB 和 AppImage。[桌面发版手册](../docs/releasing.md)
 2. 检出该版本的源码，在 `web/` 运行 `pnpm install --frozen-lockfile` 和 `pnpm build`。
 3. 使用有权部署现有 `waftmail` Worker 的 Cloudflare 账户，在 `web/` 运行 `wrangler deploy --config wrangler.jsonc`。配置中的域名为 `waftmail.app` 和 `www.waftmail.app`。
-4. 打开生产站点的下载区，核对显示的版本和五个安装包的标签、文件名，再与 Release 附带的 `SHA256SUMS.txt` 比对。[官网下载区](https://waftmail.app/#download) · [GitHub 最新正式版](https://github.com/peng2132/WaftMail/releases/latest)
+4. 打开两个域名的下载区，核对显示的版本和五个安装包的标签、文件名，再与 Release 附带的 `SHA256SUMS.txt` 比对。另在 GitHub 发布接口不可用时核对五个入口均指向最新正式版页面。[官网下载区](https://waftmail.app/#download) · [GitHub 最新正式版](https://github.com/peng2132/WaftMail/releases/latest)

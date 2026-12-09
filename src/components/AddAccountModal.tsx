@@ -442,7 +442,8 @@ export function AddAccountModal() {
       const res = await api.testImapConnection(
         passwordServerConfig,
         email.trim(),
-        connectionPassword
+        connectionPassword,
+        selectedPreset?.id
       );
       setTestResult({ ok: res.ok, message: res.message });
     } catch (e) {

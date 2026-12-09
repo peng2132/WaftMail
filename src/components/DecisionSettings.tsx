@@ -342,6 +342,7 @@ export function DecisionSettings() {
               </label>
               <input
                 id="decision-address"
+                aria-describedby={draft.provider === "custom" ? "decision-address-hint" : undefined}
                 ref={addressField}
                 value={draft.address}
                 onChange={(e) => setDraft({ ...draft, address: e.target.value })}
@@ -361,6 +362,11 @@ export function DecisionSettings() {
                 }
                 className={FIELD}
               />
+              {draft.provider === "custom" && (
+                <p id="decision-address-hint" className={HINT}>
+                  {uiText("本机模型可用 HTTP（例如 {0}），局域网和远程模型需用 HTTPS。", "http://localhost:11434/v1")}
+                </p>
+              )}
               {draft.provider === "aliyun" && (
                 <p className={HINT}>
                   {uiText("在百炼控制台的业务空间页复制 API Host，也可以只填业务空间 ID（llm- 开头）。")}

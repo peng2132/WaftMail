@@ -18,7 +18,7 @@ jobs:
   platform:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 55
+    timeout-minutes: ${{ matrix.timeout || 55 }}
     strategy:
       fail-fast: false
       matrix:
@@ -31,6 +31,7 @@ jobs:
             runner: macos-26-intel
             target: x86_64-apple-darwin
             arch: x86_64
+            timeout: 75
           - name: Windows (x64)
             runner: windows-2025
             target: x86_64-pc-windows-msvc
@@ -134,7 +135,7 @@ jobs:
         shell: pwsh
         run: ./.github/scripts/test-windows-mail-tls.ps1
       - name: Build, install and launch the macOS test disk image
-        if: runner.os == 'macOS'
+        if: matrix.arch == 'arm64'
         shell: bash
         env:
           DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
@@ -146,7 +147,7 @@ jobs:
           pnpm tauri build --target "$MAC_TARGET" --bundles app,dmg --ci --no-sign -- --locked
           bash .github/scripts/verify-macos-installer.sh src-tauri/target/"$MAC_TARGET"/release/bundle/dmg/*.dmg "$MAC_ARCH" --ci-install
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: runner.os == 'macOS' && (success() || failure())
+        if: matrix.arch == 'arm64' && (success() || failure())
         with:
           name: macos-${{ matrix.arch }}-appearance
           path: ${{ runner.temp }}/waft-macos-appearance/*.png
@@ -197,17 +198,51 @@ jobs:
           if-no-files-found: ignore
           retention-days: 1
 
+  intel-installer:
+    name: macOS (Intel DMG)
+    runs-on: macos-26-intel
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: "0"
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      TAURI_BUNDLER_DMG_IGNORE_CI: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Build, install and launch the macOS test disk image
+        shell: bash
+        run: |
+          test "$(uname -m)" = x86_64
+          pnpm tauri build --target x86_64-apple-darwin --bundles app,dmg --ci --no-sign -- --locked
+          bash .github/scripts/verify-macos-installer.sh src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg x86_64 --ci-install
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: success() || failure()
+        with:
+          name: macos-x86_64-appearance
+          path: ${{ runner.temp }}/waft-macos-appearance/*.png
+          if-no-files-found: ignore
+          retention-days: 7
+
   verify:
     name: verify
     if: always()
-    needs: platform
+    needs: [platform, intel-installer]
     runs-on: ubuntu-24.04
     steps:
       - name: Require all platform jobs to pass
         env:
           PLATFORM_RESULT: ${{ needs.platform.result }}
+          INTEL_INSTALLER_RESULT: ${{ needs.intel-installer.result }}
         run: |
-          if [ "$PLATFORM_RESULT" != success ]; then
+          if [ "$PLATFORM_RESULT" != success ] || [ "$INTEL_INSTALLER_RESULT" != success ]; then
             echo "::error::The macOS, Windows and Linux checks must all pass."
             exit 1
           fi

@@ -308,6 +308,10 @@ body.waftmail-resizing iframe {
   will-change: transform, opacity;
 }
 
+.waftmail-reader-menu {
+  --waftmail-menu-bg: var(--waftmail-surface-elevated);
+}
+
 .waftmail-dropdown-menu[data-state="open"] {
   animation: waftmail-pop-in 160ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }

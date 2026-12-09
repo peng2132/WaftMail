@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -179,7 +180,7 @@ pub(crate) async fn read_body(
     id: &str,
     version: i64,
 ) -> Result<Option<MessageBody>, String> {
-    if let Some(body) = db.get_message_body(id, version)? {
+    if let Some(body) = read_local_body(db, root, id, version).await? {
         return Ok(Some(body));
     }
     let Some((account, _)) = db.evicted_body_location(id, version)? else {
@@ -187,7 +188,7 @@ pub(crate) async fn read_body(
     };
     let _lock = sync::account_lock(&account).await;
     let Some((_, location)) = db.evicted_body_location(id, version)? else {
-        return db.get_message_body(id, version);
+        return read_local_body(db, root, id, version).await;
     };
     let config = eligible_account(db, &account)?.ok_or("此邮件的服务器副本不可用")?;
     let secret = load_secret(&account)?;
@@ -208,5 +209,48 @@ pub(crate) async fn read_body(
         &input.html_body,
         &input.text_body,
     )?;
-    db.get_message_body(id, version)
+    read_local_body(db, root, id, version).await
+}
+
+async fn read_local_body(
+    db: &Database,
+    root: &Path,
+    id: &str,
+    version: i64,
+) -> Result<Option<MessageBody>, String> {
+    let Some(mut body) = db.get_message_body(id, version)? else {
+        return Ok(None);
+    };
+    if !body.html_body.as_bytes().windows(4).any(|bytes| bytes.eq_ignore_ascii_case(b"cid:")) {
+        return Ok(Some(body));
+    }
+    let parts: Vec<_> = db.cached_inline_parts(id, version, mime::INLINE_PREVIEW_LIMIT)?
+        .into_iter()
+        .filter(|part| mime::has_generic_image_type(&part.mime_type))
+        .collect();
+    let Some(account_id) = parts.first().map(|part| part.account_id.clone()) else {
+        return Ok(Some(body));
+    };
+    let root = root.to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(owned) = owned_directory(&root, &account_id) {
+            for part in parts {
+                if let Some(preview) = cached_raster_preview(&owned, &part.path) {
+                    body.inline_previews.entry(part.id).or_insert(preview);
+                }
+            }
+        }
+        Some(body)
+    }).await.map_err(|e| e.to_string())
+}
+
+fn cached_raster_preview(root: &Path, path: &str) -> Option<String> {
+    let (path, size) = managed_file(root, path)?;
+    let limit = mime::INLINE_PREVIEW_LIMIT as u64;
+    if size > limit {
+        return None;
+    }
+    let mut data = Vec::with_capacity(size as usize);
+    std::fs::File::open(path).ok()?.take(limit + 1).read_to_end(&mut data).ok()?;
+    mime::raster_preview(&data)
 }
