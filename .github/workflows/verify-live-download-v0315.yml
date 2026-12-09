@@ -14,8 +14,6 @@ jobs:
   live-download:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    env:
-      SSD_DEV_TMP_DIR: ${{ runner.temp }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -25,4 +23,6 @@ jobs:
           node-version-file: .nvmrc
           package-manager-cache: false
       - name: Open both live pages and verify their direct installer links
+        env:
+          SSD_DEV_TMP_DIR: ${{ runner.temp }}
         run: node .github/scripts/qa-website-download.mjs
