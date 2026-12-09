@@ -184,9 +184,33 @@ public static class WaftWindowFrame {
     Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 public static class WaftTray {
+    public delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr hwnd, StringBuilder text, int maxCount);
+    [DllImport("user32.dll")] public static extern int GetWindowLongW(IntPtr hwnd, int index);
+    public static IntPtr FindVisibleMainWindow(uint pid) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((hwnd, lParam) => {
+            uint owner = 0;
+            GetWindowThreadProcessId(hwnd, out owner);
+            if (owner != pid || !IsWindowVisible(hwnd)) return true;
+            // tauri-plugin-single-instance creates a 0x0 WS_VISIBLE | WS_EX_TOOLWINDOW IPC helper.
+            if ((GetWindowLongW(hwnd, -20) & 0x00000080) != 0) return true;
+            var title = new StringBuilder(64);
+            GetWindowTextW(hwnd, title, title.Capacity);
+            if (title.ToString() == "Waft") {
+                found = hwnd;
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
 }
 '@
     $app.Refresh()
@@ -280,7 +304,7 @@ if (msg.result?.exceptionDetails) { throw new Error(JSON.stringify(msg.result.ex
     if ($app.HasExited) {
         throw "Waft exited during --minimized launch (exit code $($app.ExitCode))."
     }
-    if ($app.MainWindowHandle -ne [IntPtr]::Zero -and [WaftTray]::IsWindowVisible($app.MainWindowHandle)) {
+    if ([WaftTray]::FindVisibleMainWindow([uint32]$app.Id) -ne [IntPtr]::Zero) {
         throw 'Cold --minimized launch opened a visible main window.'
     }
     Write-Host 'Verified cold --minimized launch stayed hidden in tray.'
@@ -290,11 +314,10 @@ if (msg.result?.exceptionDetails) { throw new Error(JSON.stringify(msg.result.ex
         throw 'Normal launch did not hand over to the --minimized instance.'
     }
     $timer = [Diagnostics.Stopwatch]::StartNew()
-    do {
+    while ([WaftTray]::FindVisibleMainWindow([uint32]$app.Id) -eq [IntPtr]::Zero -and $timer.Elapsed.TotalSeconds -lt 15) {
         Start-Sleep -Milliseconds 250
-        $app.Refresh()
-    } while (($app.MainWindowHandle -eq [IntPtr]::Zero -or ![WaftTray]::IsWindowVisible($app.MainWindowHandle)) -and $timer.Elapsed.TotalSeconds -lt 15)
-    if ($app.MainWindowHandle -eq [IntPtr]::Zero -or ![WaftTray]::IsWindowVisible($app.MainWindowHandle)) {
+    }
+    if ([WaftTray]::FindVisibleMainWindow([uint32]$app.Id) -eq [IntPtr]::Zero) {
         throw 'Normal launch did not reveal the --minimized background instance.'
     }
     Write-Host 'Verified normal launch wakes the --minimized background Waft window.'
