@@ -1296,7 +1296,7 @@ export const ThreadReader = memo(function ThreadReader({
             </PressButton>
           </div>
 
-          {/* Standalone ••• Frosted Dropdown Menu */}
+          {/* Reader actions menu */}
           <DropdownMenu.Root>
             <DropdownMenu.Trigger asChild>
               <PressButton
@@ -1317,7 +1317,7 @@ export const ThreadReader = memo(function ThreadReader({
                   // The folder picker takes the focus for its search field.
                   if (useWaftmailStore.getState().movePicker) e.preventDefault();
                 }}
-                className="waftmail-dropdown-menu z-[230] min-w-[228px] rounded-[14px] p-1.5 text-[13px] text-[var(--waftmail-ink)] outline-none select-none"
+                className="waftmail-dropdown-menu waftmail-reader-menu z-[230] min-w-[228px] rounded-[14px] p-1.5 text-[13px] text-[var(--waftmail-ink)] outline-none select-none"
               >
                 <DropdownMenu.Item
                   disabled={!lastMessage}
@@ -1355,7 +1355,7 @@ export const ThreadReader = memo(function ThreadReader({
                 <DropdownMenu.Separator className="my-1.5 mx-2 h-[0.5px] bg-[var(--waftmail-border-strong)]" />
 
                 <DropdownMenu.Sub>
-                  <DropdownMenu.SubTrigger className="flex items-center gap-2.5 rounded-[9px] px-2.5 py-1.5 outline-none cursor-default data-[highlighted]:bg-[var(--waftmail-accent)] data-[highlighted]:text-white data-[state=open]:bg-[var(--waftmail-wash)]">
+                  <DropdownMenu.SubTrigger className="flex items-center gap-2.5 rounded-[9px] px-2.5 py-1.5 outline-none cursor-default data-[highlighted]:bg-[var(--waftmail-accent)] data-[highlighted]:text-white data-[state=open]:bg-[var(--waftmail-wash)] data-[state=open]:text-[var(--waftmail-ink)]">
                     <FolderInput className="w-[15px] h-[15px] opacity-80" />
                     <span className="flex-1">{uiText("移到")}</span>
                     <ChevronRight className="w-3.5 h-3.5 opacity-60" />
@@ -1364,7 +1364,7 @@ export const ThreadReader = memo(function ThreadReader({
                     <DropdownMenu.SubContent
                       sideOffset={6}
                       data-ignore-keyboard
-                      className="waftmail-dropdown-menu z-[240] min-w-[176px] rounded-[13px] p-1.5 text-[12.5px] text-[var(--waftmail-ink)] outline-none select-none"
+                      className="waftmail-dropdown-menu waftmail-reader-menu z-[240] min-w-[176px] rounded-[13px] p-1.5 text-[12.5px] text-[var(--waftmail-ink)] outline-none select-none"
                     >
                       {moveChoices.map((option) => {
                         const Icon =

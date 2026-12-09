@@ -4,6 +4,34 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use mail_parser::{Addr, Message, MessageParser, MimeHeaders};
 use std::path::Path;
 
+pub(super) const INLINE_PREVIEW_LIMIT: usize = 512_000;
+
+pub(super) fn has_generic_image_type(mime_type: &str) -> bool {
+    ["application/octet-stream", "application/png"]
+        .into_iter()
+        .any(|value| value.eq_ignore_ascii_case(mime_type))
+}
+
+pub(super) fn raster_preview(data: &[u8]) -> Option<String> {
+    if data.len() > INLINE_PREVIEW_LIMIT {
+        return None;
+    }
+    let mime_type = if data.starts_with(b"\x89PNG\r\n\x1a\n") && data.get(12..16) == Some(b"IHDR") {
+        "image/png"
+    } else if data.starts_with(&[0xff, 0xd8, 0xff]) {
+        "image/jpeg"
+    } else if data.len() >= 13 && (data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a")) {
+        "image/gif"
+    } else if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP")
+        && matches!(data.get(12..16), Some(b"VP8 " | b"VP8L" | b"VP8X"))
+    {
+        "image/webp"
+    } else {
+        return None;
+    };
+    Some(format!("data:{mime_type};base64,{}", BASE64.encode(data)))
+}
+
 pub(super) fn incoming_message(
     parsed: &Message<'_>,
     msg_id: String,
@@ -72,8 +100,11 @@ pub(super) fn incoming_message(
         } else {
             name.unwrap_or("attachment.bin").to_owned()
         };
-        let preview_data_url = if mime_type.starts_with("image/") && data.len() <= 512_000 {
+        let content_id = part.content_id();
+        let preview_data_url = if mime_type.starts_with("image/") && data.len() <= INLINE_PREVIEW_LIMIT {
             Some(format!("data:{mime_type};base64,{}", BASE64.encode(data)))
+        } else if content_id.is_some_and(|id| !id.trim().is_empty()) && has_generic_image_type(&mime_type) {
+            raster_preview(data)
         } else {
             None
         };
@@ -103,8 +134,8 @@ pub(super) fn incoming_message(
             filename,
             mime_type,
             size: data.len() as i64,
-            is_inline: part.content_id().is_some(),
-            content_id: part.content_id().map(|s| s.to_string()),
+            is_inline: content_id.is_some(),
+            content_id: content_id.map(str::to_owned),
             local_path,
             preview_data_url,
         });
@@ -172,6 +203,43 @@ pub(crate) fn forwarded_header(data: &[u8]) -> Option<Message<'_>> {
             && (message.subject().is_some() || message.message_id().is_some())
             && (message.date().is_some() || message.to().is_some() || message.message_id().is_some())
     })
+}
+
+#[cfg(test)]
+pub(crate) const INLINE_PNG_FIXTURE: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+
+#[test]
+fn mislabeled_cid_images_generate_a_preview_only_for_recognized_bytes() {
+    let root = crate::perf_tests::scratch();
+    for (index, (media_type, cid, encoded, preview)) in [
+        ("image/png", "Content-ID: <logo@example.test>\r\n", INLINE_PNG_FIXTURE, true),
+        ("application/octet-stream", "Content-ID: <logo@example.test>\r\n", INLINE_PNG_FIXTURE, true),
+        ("application/png", "Content-ID: <logo@example.test>\r\n", INLINE_PNG_FIXTURE, true),
+        ("application/octet-stream", "Content-ID: <logo@example.test>\r\n", "PHN2Zy8+", false),
+        ("application/octet-stream", "", INLINE_PNG_FIXTURE, false),
+        ("application/pdf", "Content-ID: <logo@example.test>\r\n", INLINE_PNG_FIXTURE, false),
+    ].into_iter().enumerate() {
+        let raw = format!(
+            "From: fixture@example.test\r\nSubject: CID fixture\r\nMIME-Version: 1.0\r\n\
+             Content-Type: multipart/related; boundary=fixture\r\n\r\n\
+             --fixture\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:logo@example.test\">\r\n\
+             --fixture\r\nContent-Type: {media_type}; name=\"logo.png\"\r\n\
+             Content-Disposition: inline; filename=\"logo.png\"\r\n{cid}\
+             Content-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n--fixture--\r\n"
+        );
+        let parsed = MessageParser::default().parse(raw.as_bytes()).unwrap();
+        let message = incoming_message(&parsed, index.to_string(), "mailbox", "inbox", &root, 4096, None).unwrap();
+        let attachment = &message.attachments[0];
+        assert_eq!(attachment.mime_type, media_type);
+        let expected = preview.then(|| format!("data:image/png;base64,{encoded}"));
+        assert_eq!(attachment.preview_data_url, expected, "case {index}");
+        assert_eq!(
+            std::fs::read(attachment.local_path.as_ref().unwrap()).unwrap(),
+            BASE64.decode(encoded).unwrap(),
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

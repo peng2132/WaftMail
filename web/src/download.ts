@@ -1,5 +1,4 @@
-// The page ships with direct links for its desktop release. GitHub supplies
-// newer assets, publication dates and download sizes as they become available.
+// The page opens GitHub's latest release until the current installers are known.
 
 const REPO = "peng2132/WaftMail";
 
@@ -98,7 +97,7 @@ export function initDownloads(os: Os) {
       if (!release) return;
       paint(release, os);
     })
-    // Keep the links built into the page when GitHub metadata is unavailable.
+    // Keep the latest-release links when GitHub metadata is unavailable.
     .catch(() => undefined)
     .finally(() => window.clearTimeout(timer));
 }

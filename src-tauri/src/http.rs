@@ -55,6 +55,21 @@ pub(crate) fn direct() -> Result<&'static Client, String> {
     shared(&CLIENT)
 }
 
+/// Loopback model traffic stays on this computer even when a system proxy is configured.
+pub(crate) fn model(endpoint: &str) -> Result<&'static Client, String> {
+    if !crate::credentials::local_ai(endpoint) {
+        return direct();
+    }
+    static LOCAL: LazyLock<Result<Client, String>> = LazyLock::new(|| {
+        pooled()
+            .no_proxy()
+            .redirect(Policy::none())
+            .build()
+            .map_err(|e| e.to_string())
+    });
+    shared(&LOCAL)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -217,7 +217,7 @@ async fn post_json(
     body: &Value,
     limit: Duration,
 ) -> Result<Value, String> {
-    let mut request = crate::http::direct()?.post(url).timeout(limit).json(body);
+    let mut request = crate::http::model(url)?.post(url).timeout(limit).json(body);
     if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
         request = request.bearer_auth(key);
     }

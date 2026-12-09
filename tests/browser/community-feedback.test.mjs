@@ -127,6 +127,36 @@ test("community feedback in the full desktop UI", async (t) => {
     await run("clickTodo", "提交项目评审反馈");
     await until("community.state().selected === 'thread-1'");
 
+    const openReaderMenu = () => read("document.querySelector('[data-tour=reader] [aria-label=更多操作]').dispatchEvent(new KeyboardEvent('keydown', {key:'Enter',bubbles:true,cancelable:true})); void 0");
+    const openMenu = "[role=menu][data-state=open]";
+    const moveTrigger = openMenu + " [role=menuitem][aria-haspopup=menu]";
+    const verifyReaderMenu = async (theme) => {
+      await read("document.querySelector('[data-tour=reader] [aria-label=更多操作]').dispatchEvent(new PointerEvent('pointerdown',{pointerType:'mouse',button:0,bubbles:true,cancelable:true})); void 0");
+      await until("!!document.querySelector('" + moveTrigger + "')");
+      await read("(()=>{const item=document.querySelector('" + moveTrigger + "');"
+        + "item.dispatchEvent(new PointerEvent('pointerdown',{pointerType:'mouse',bubbles:true,button:0}));"
+        + "item.click();})()");
+      await until("document.querySelectorAll('" + openMenu + "').length === 2 && !!document.querySelector('" + moveTrigger + "[aria-expanded=true]')");
+      await screenshot("reader-move-menu-" + theme);
+      // Check both Radix states together even when headless Chromium gives focus to the submenu.
+      const appearance = await read("(()=>{"
+        + "const reference=document.createElement('span');"
+        + "reference.style.cssText='display:none;background:var(--waftmail-surface-elevated);color:var(--waftmail-ink)';"
+        + "document.body.appendChild(reference);"
+        + "const expected={surface:getComputedStyle(reference).backgroundColor,ink:getComputedStyle(reference).color};"
+        + "reference.remove();"
+        + "const item=document.querySelector('" + moveTrigger + "').cloneNode(false);"
+        + "item.removeAttribute('id');item.style.display='none';item.setAttribute('data-highlighted','');"
+        + "document.body.appendChild(item);const trigger=getComputedStyle(item).color;item.remove();"
+        + "return {expected,surfaces:[...document.querySelectorAll('" + openMenu + "')].map(menu=>getComputedStyle(menu).backgroundColor),trigger};"
+        + "})()");
+      assert.deepEqual({ surfaces: appearance.surfaces, trigger: appearance.trigger },
+        { surfaces: [appearance.expected.surface, appearance.expected.surface], trigger: appearance.expected.ink }, theme);
+      await read("document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true})); void 0");
+      await until("!document.querySelector('" + openMenu + "')");
+    };
+
+    await verifyReaderMenu("light");
     await page.setViewport(740, 560);
     await run("darkMode");
     await until("document.documentElement.classList.contains('dark') && !!document.querySelector('[data-tour=reader] button[aria-label=返回列表]')");
@@ -137,7 +167,8 @@ test("community feedback in the full desktop UI", async (t) => {
     await run("clickTodo", "确认合同的交付日期");
     await until("community.state().selected === 'thread-0' && !!document.querySelector('[data-tour=reader] [aria-label=更多操作]')");
     await screenshot("mail-todos-source-740");
-    await read("document.querySelector('[aria-label=更多操作]').dispatchEvent(new KeyboardEvent('keydown', {key:'Enter',bubbles:true,cancelable:true})); void 0");
+    await verifyReaderMenu("dark");
+    await openReaderMenu();
     await until("[...document.querySelectorAll('[role=menuitem]')].some(x => x.innerText === '提取待办')");
     await read("[...document.querySelectorAll('[role=menuitem]')].find(x => x.innerText === '提取待办').click(); void 0");
     await until("community.state().requests.length === 1 && !document.body.innerText.includes('正在提取…')");
