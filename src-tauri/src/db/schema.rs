@@ -9,12 +9,12 @@ pub(super) const LATEST_THREAD_OTP: &str = "(SELECT m.otp_code FROM messages m
 pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         r#"
+        PRAGMA auto_vacuum = INCREMENTAL;
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
         PRAGMA foreign_keys = ON;
         PRAGMA busy_timeout = 5000;
         PRAGMA temp_store = MEMORY;
-        PRAGMA auto_vacuum = INCREMENTAL;
         -- The default page cache is 2 MB; a mailbox with bodies and FTS outgrows it at once.
         PRAGMA cache_size = -32000;
         PRAGMA mmap_size = 268435456;

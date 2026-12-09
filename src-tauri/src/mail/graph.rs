@@ -1155,14 +1155,22 @@ pub(crate) fn inline_image_type(value: &str) -> Option<&'static str> {
         .into_iter().find(|kind| kind.eq_ignore_ascii_case(value.trim()))
 }
 
-pub(crate) async fn inline_image(
+pub(crate) async fn inline_image_bytes(
     access_token: &str,
     message_id: &str,
     attachment_id: &str,
-) -> Result<(String, String), String> {
-    fetch_inline_image(crate::http::mail_api()?, GRAPH_BASE, access_token, message_id, attachment_id).await
+) -> Result<(String, &'static str, Vec<u8>), String> {
+    fetch_inline_image_bytes(
+        crate::http::mail_api()?,
+        GRAPH_BASE,
+        access_token,
+        message_id,
+        attachment_id,
+    )
+    .await
 }
 
+#[cfg(test)]
 pub(crate) async fn fetch_inline_image(
     client: &Client,
     base: &str,
@@ -1170,6 +1178,18 @@ pub(crate) async fn fetch_inline_image(
     message_id: &str,
     attachment_id: &str,
 ) -> Result<(String, String), String> {
+    let (cid, mime, data) =
+        fetch_inline_image_bytes(client, base, access_token, message_id, attachment_id).await?;
+    Ok((cid, format!("data:{mime};base64,{}", BASE64.encode(data))))
+}
+
+async fn fetch_inline_image_bytes(
+    client: &Client,
+    base: &str,
+    access_token: &str,
+    message_id: &str,
+    attachment_id: &str,
+) -> Result<(String, &'static str, Vec<u8>), String> {
     let mut url = url::Url::parse(base).map_err(|e| e.to_string())?;
     url.path_segments_mut().map_err(|_| "Outlook 附件地址无效")?
         .extend(["me", "messages", message_id, "attachments", attachment_id]);
@@ -1198,7 +1218,7 @@ pub(crate) async fn fetch_inline_image(
     if data.is_empty() || data.len() > INLINE_IMAGE_LIMIT {
         return Err("内嵌图片大小无效".into());
     }
-    Ok((cid.to_owned(), format!("data:{mime};base64,{}", BASE64.encode(data))))
+    Ok((cid.to_owned(), mime, data))
 }
 
 #[cfg(test)]

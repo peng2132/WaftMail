@@ -239,10 +239,31 @@ pub fn run() {
             }
             let _ = db.seed_demo_if_empty();
             let _ = db.ensure_demo_phishing_sample();
-            // Some time after launch, drop staged attachment files nothing refers to any more.
+            // Some time after launch, drop staged attachment files nothing refers to any more,
+            // migrate any legacy SQLite inline image previews to deduplicated disk files, and
+            // compact free pages / stale attachment files without blocking app startup.
             let sweep_db = db.clone();
+            let sweep_attachments_dir = data_dir.join("attachments");
             tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(45)).await;
+                tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                if let Err(error) = mail::cache::migrate_all_previews_and_compact(
+                    &sweep_db,
+                    &sweep_attachments_dir,
+                )
+                .await
+                {
+                    tracing::warn!("后台整理本地附件预览与数据库空间失败: {error}");
+                }
+                if let Err(error) = mail::cache::sweep_all_orphan_attachments(
+                    &sweep_db,
+                    &sweep_attachments_dir,
+                    std::time::Duration::from_secs(900),
+                )
+                .await
+                {
+                    tracing::warn!("清理过期孤立附件缓存失败: {error}");
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(37)).await;
                 let _ = tauri::async_runtime::spawn_blocking(move || {
                     if let Ok(referenced) = sweep_db.referenced_staged_ids() {
                         mail::files::sweep_staged(&referenced);

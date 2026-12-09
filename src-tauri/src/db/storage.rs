@@ -25,6 +25,16 @@ pub(crate) struct CachedInlinePart {
     pub account_id: String,
     pub mime_type: String,
     pub path: String,
+    pub is_inline: bool,
+    pub has_cid: bool,
+}
+
+pub(crate) struct LegacyPreviewRow {
+    pub id: String,
+    pub account_id: String,
+    pub filename: String,
+    pub local_path: Option<String>,
+    pub preview_data_url: String,
 }
 
 #[derive(serde::Serialize)]
@@ -34,6 +44,8 @@ pub struct LocalStorageInfo {
     pub(crate) attachment_bytes: u64,
     pub(crate) older_bodies: usize,
     pub(crate) older_body_bytes: u64,
+    #[serde(default)]
+    pub(crate) reclaimable_db_bytes: u64,
 }
 
 #[derive(Default, serde::Serialize)]
@@ -85,12 +97,18 @@ impl Database {
     ) -> Result<Vec<CachedInlinePart>, String> {
         let conn = self.quick.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn.prepare_cached(
-            "SELECT a.id,m.account_id,a.mime_type,a.local_path
+            "SELECT a.id, m.account_id, a.mime_type, a.local_path, a.is_inline,
+                    CASE WHEN trim(COALESCE(a.content_id, '')) <> '' THEN 1 ELSE 0 END
                FROM attachments a JOIN messages m ON m.id=a.message_id
                JOIN message_bodies b ON b.message_id=m.id
               WHERE a.message_id=?1 AND b.body_version=?2 AND b.evicted=0
-                AND a.is_inline=1 AND a.content_id<>'' AND a.local_path IS NOT NULL
-                AND a.preview_data_url IS NULL AND a.size BETWEEN 1 AND ?3",
+                AND a.local_path IS NOT NULL
+                AND a.preview_data_url IS NULL AND a.size BETWEEN 1 AND ?3
+                AND (
+                    lower(a.mime_type) LIKE 'image/%'
+                    OR (a.is_inline=1 AND trim(COALESCE(a.content_id, '')) <> ''
+                        AND lower(a.mime_type) IN ('application/octet-stream', 'application/png'))
+                )",
         ).map_err(|e| e.to_string())?;
         let parts = stmt.query_map(params![message_id, version, max_bytes as i64], |row| {
             Ok(CachedInlinePart {
@@ -98,9 +116,140 @@ impl Database {
                 account_id: row.get(1)?,
                 mime_type: row.get(2)?,
                 path: row.get(3)?,
+                is_inline: row.get::<_, i64>(4)? != 0,
+                has_cid: row.get::<_, i64>(5)? != 0,
             })
         }).map_err(|e| e.to_string())?;
         parts.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn referenced_attachment_paths(&self, account: &str) -> Result<Vec<String>, String> {
+        let conn = self.read.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT DISTINCT a.local_path
+                   FROM attachments a
+                   JOIN messages m ON m.id = a.message_id
+                  WHERE m.account_id = ?1 AND a.local_path IS NOT NULL",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([account], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn legacy_preview_bytes(&self, account: &str) -> Result<u64, String> {
+        let conn = self.read.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT COALESCE(SUM(LENGTH(a.preview_data_url)), 0)
+               FROM attachments a
+               JOIN messages m ON m.id = a.message_id
+              WHERE m.account_id = ?1 AND a.preview_data_url IS NOT NULL",
+            [account],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|bytes| bytes.max(0) as u64)
+        .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn legacy_preview_batch(
+        &self,
+        account: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<LegacyPreviewRow>, String> {
+        let conn = self.read.lock().map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        if let Some(account_id) = account {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT a.id, m.account_id, a.filename, a.local_path, a.preview_data_url
+                       FROM attachments a
+                       JOIN messages m ON m.id = a.message_id
+                      WHERE m.account_id = ?1 AND a.preview_data_url IS NOT NULL
+                      LIMIT ?2",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![account_id, limit as i64], |row| {
+                    Ok(LegacyPreviewRow {
+                        id: row.get(0)?,
+                        account_id: row.get(1)?,
+                        filename: row.get(2)?,
+                        local_path: row.get(3)?,
+                        preview_data_url: row.get(4)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                out.push(row.map_err(|e| e.to_string())?);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT a.id, m.account_id, a.filename, a.local_path, a.preview_data_url
+                       FROM attachments a
+                       JOIN messages m ON m.id = a.message_id
+                      WHERE a.preview_data_url IS NOT NULL
+                      LIMIT ?1",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![limit as i64], |row| {
+                    Ok(LegacyPreviewRow {
+                        id: row.get(0)?,
+                        account_id: row.get(1)?,
+                        filename: row.get(2)?,
+                        local_path: row.get(3)?,
+                        preview_data_url: row.get(4)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                out.push(row.map_err(|e| e.to_string())?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn complete_preview_migration(
+        &self,
+        updates: &[(String, Option<String>)],
+    ) -> Result<usize, String> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let mut updated = 0;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "UPDATE attachments
+                        SET local_path = COALESCE(?2, local_path),
+                            preview_data_url = NULL
+                      WHERE id = ?1 AND preview_data_url IS NOT NULL",
+                )
+                .map_err(|e| e.to_string())?;
+            for (id, local_path) in updates {
+                updated += stmt
+                    .execute(params![id, local_path])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(updated)
+    }
+
+    pub(crate) fn cleanup_orphaned_translations(&self) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM translations
+              WHERE NOT EXISTS (SELECT 1 FROM messages m WHERE m.id = translations.message_id)",
+            [],
+        )
+        .map_err(|e| e.to_string())
     }
 
     pub(crate) fn cache_attachment_paths(&self, account: &str) -> Result<Vec<String>, String> {
@@ -301,31 +450,82 @@ impl Database {
         tx.commit().map_err(|e| e.to_string())
     }
 
+    pub(crate) fn freelist_bytes(&self) -> Result<u64, String> {
+        let conn = self.read.lock().map_err(|e| e.to_string())?;
+        let page_size = conn
+            .pragma_query_value(None, "page_size", |r| r.get::<_, i64>(0))
+            .map_err(|e| e.to_string())?;
+        let free = conn
+            .pragma_query_value(None, "freelist_count", |r| r.get::<_, i64>(0))
+            .map_err(|e| e.to_string())?;
+        Ok((free.max(0) as u64).saturating_mul(page_size.max(0) as u64))
+    }
+
     pub(crate) fn reclaim_database_pages(&self) -> Result<u64, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let pragma = |name| conn.pragma_query_value(None, name, |row| row.get::<_, i64>(0));
-        let page_size = pragma("page_size").map_err(|e| e.to_string())?;
-        let before = pragma("page_count").map_err(|e| e.to_string())?;
-        let free = pragma("freelist_count").map_err(|e| e.to_string())?;
-        if free == 0 {
-            return Ok(0);
-        }
-        if pragma("auto_vacuum").map_err(|e| e.to_string())? == 2 {
-            conn.execute_batch("PRAGMA incremental_vacuum")
-                .map_err(|e| e.to_string())?;
-        } else if free * page_size >= 1_048_576 {
-            conn.execute_batch("VACUUM").map_err(|e| e.to_string())?;
-        }
-        // A reader can keep the WAL alive. In that case report reuse after its next checkpoint.
-        let busy: i64 = conn
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
-            .map_err(|e| e.to_string())?;
-        let after = pragma("page_count").map_err(|e| e.to_string())?;
-        Ok(if busy == 0 {
-            (before - after).max(0) as u64 * page_size as u64
+        let _read = if !std::sync::Arc::ptr_eq(&self.conn, &self.read) {
+            Some(self.read.lock().map_err(|e| e.to_string())?)
         } else {
-            0
-        })
+            None
+        };
+        let _quick = if !std::sync::Arc::ptr_eq(&self.conn, &self.quick)
+            && !std::sync::Arc::ptr_eq(&self.read, &self.quick)
+        {
+            Some(self.quick.lock().map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+        let unmap = |c: &Connection| {
+            let _ = c.execute_batch("PRAGMA shrink_memory; PRAGMA mmap_size = 0;");
+        };
+        let remap = |c: &Connection| {
+            let _ = c.execute_batch("PRAGMA mmap_size = 268435456;");
+        };
+        unmap(&conn);
+        if let Some(read) = _read.as_deref() {
+            unmap(read);
+        }
+        if let Some(quick) = _quick.as_deref() {
+            unmap(quick);
+        }
+
+        let res = (|| -> Result<u64, String> {
+            let pragma = |name| conn.pragma_query_value(None, name, |row| row.get::<_, i64>(0));
+            let page_size = pragma("page_size").map_err(|e| e.to_string())?;
+            let before = pragma("page_count").map_err(|e| e.to_string())?;
+            // Compact FTS5 tombstone segments into the freelist before counting/reclaiming pages.
+            let _ = conn.execute(
+                "INSERT INTO message_search(message_search) VALUES('optimize')",
+                [],
+            );
+            let free = pragma("freelist_count").map_err(|e| e.to_string())?;
+            if free > 0 {
+                if pragma("auto_vacuum").map_err(|e| e.to_string())? == 2 {
+                    let mut stmt = conn
+                        .prepare("PRAGMA incremental_vacuum")
+                        .map_err(|e| e.to_string())?;
+                    let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+                    while rows.next().map_err(|e| e.to_string())?.is_some() {}
+                } else {
+                    conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                row.get::<_, i64>(0)
+            });
+            let after = pragma("page_count").map_err(|e| e.to_string())?;
+            Ok((before - after).max(0) as u64 * page_size.max(0) as u64)
+        })();
+
+        remap(&conn);
+        if let Some(read) = _read.as_deref() {
+            remap(read);
+        }
+        if let Some(quick) = _quick.as_deref() {
+            remap(quick);
+        }
+        res
     }
 
     pub(crate) fn share_cached_gmail_bodies(&self, account: &str) -> Result<(), String> {

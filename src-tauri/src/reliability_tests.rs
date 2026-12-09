@@ -4163,3 +4163,436 @@ async fn outlook_download_range_filters_the_delta_and_a_longer_range_starts_a_ne
     assert!(db.get_message_for_security(&format!("{a}:graph:old")).unwrap().is_some());
     srv.abort();
 }
+
+#[tokio::test]
+async fn incremental_vacuum_drains_all_freelist_pages_and_shrinks_db_without_new_older_bodies() {
+    let dir = scratch();
+    let db_path = dir.join("vacuum-regression.sqlite");
+    let attachments_dir = dir.join("attachments");
+    std::fs::create_dir_all(&attachments_dir).unwrap();
+
+    let db = Database::open(&db_path).unwrap();
+    let acc = own_account(&db, "vacuum-acc", ProviderKind::Gmail, AuthMethod::Password).id;
+    let folder = format!("{acc}:inbox");
+    set_sync_window(&db, Some(30));
+
+    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    let auto_vacuum: i64 = raw
+        .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+        .unwrap();
+    assert_eq!(auto_vacuum, 2, "new databases must start in INCREMENTAL auto_vacuum mode");
+
+    // Insert > 1.5 MB across recent messages (none qualify as older_bodies).
+    let chunk = "x".repeat(64 * 1024);
+    for uid in 1..=28_u32 {
+        let mut input = source(&acc, &folder, 10, &format!("vacuum test {uid}"));
+        input.id = format!("{folder}:{uid}");
+        input.remote_uid = Some(i64::from(uid));
+        input.date = chrono::Utc::now().timestamp_millis();
+        input.html_body = format!("<p>{chunk}-{uid}</p>");
+        input.text_body = format!("{chunk}-{uid}");
+        db.upsert_message(input).unwrap();
+    }
+    drop(chunk);
+
+    // Pre-evict half the bodies directly without calling reclaim, creating >= 256 stranded free pages
+    // while leaving zero older bodies within clear_storage's eviction query.
+    raw.execute_batch(
+        "UPDATE message_bodies SET evicted=1, html='', text='', search_text='', content_bytes=0
+          WHERE message_id IN (SELECT id FROM messages WHERE account_id='vacuum-acc' AND remote_uid <= 24);
+         PRAGMA wal_checkpoint(TRUNCATE);",
+    )
+    .unwrap();
+
+    let freelist_before: i64 = raw
+        .pragma_query_value(None, "freelist_count", |r| r.get(0))
+        .unwrap();
+    assert!(freelist_before >= 256, "expected >= 256 free pages, got {freelist_before}");
+    drop(raw);
+
+    let info = crate::mail::cache::storage_info(&db, &acc, &attachments_dir).unwrap();
+    assert_eq!(info.older_bodies, 0, "no new older bodies should qualify");
+    assert!(
+        info.reclaimable_db_bytes >= 256 * 4096,
+        "reclaimable_db_bytes should reflect stranded freelist: {:?}",
+        info.reclaimable_db_bytes
+    );
+
+    let size_before = std::fs::metadata(&db_path).unwrap().len();
+    let cleanup = crate::mail::cache::clear_storage(&db, &acc, &attachments_dir, true)
+        .await
+        .unwrap();
+    assert_eq!(cleanup.bodies, 0);
+    assert!(cleanup.reclaimed_bytes >= 256 * 4096, "reclaimed {}", cleanup.reclaimed_bytes);
+
+    let size_after = std::fs::metadata(&db_path).unwrap().len();
+    assert!(
+        size_after < size_before,
+        "main sqlite file did not shrink: before={size_before} after={size_after}"
+    );
+    assert_eq!(db.freelist_bytes().unwrap(), 0, "all freelist pages must be drained");
+
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn legacy_autovacuum_none_database_upgrades_to_incremental_and_reclaims_fts_pages() {
+    let dir = scratch();
+    let db_path = dir.join("legacy-none.sqlite");
+    {
+        // Simulate a database originally created before auto_vacuum was ordered before WAL.
+        let legacy = rusqlite::Connection::open(&db_path).unwrap();
+        legacy
+            .execute_batch("PRAGMA auto_vacuum = NONE; PRAGMA journal_mode = WAL; CREATE TABLE dummy_bootstrap(x INTEGER); DROP TABLE dummy_bootstrap;")
+            .unwrap();
+        let mode: i64 = legacy
+            .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, 0);
+    }
+
+    let db = Database::open(&db_path).unwrap();
+    let acc = own_account(&db, "legacy-acc", ProviderKind::CustomImap, AuthMethod::Password).id;
+    let folder = format!("{acc}:inbox");
+    let big = "searchabletoken ".repeat(4000);
+    for uid in 1..=20_u32 {
+        let mut input = source(&acc, &folder, 1, &format!("legacy mail {uid}"));
+        input.id = format!("{folder}:{uid}");
+        input.remote_uid = Some(i64::from(uid));
+        input.html_body = format!("<p>{big}</p>");
+        input.text_body = big.clone();
+        db.upsert_message(input).unwrap();
+    }
+
+    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    raw.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    let before = std::fs::metadata(&db_path).unwrap().len();
+    drop(raw);
+
+    db.delete_account(&acc).unwrap();
+    let reclaimed = db.reclaim_database_pages().unwrap();
+    assert!(reclaimed > 0, "legacy auto_vacuum=0 DB must reclaim pages on compaction");
+
+    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    let upgraded_mode: i64 = raw
+        .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+        .unwrap();
+    let freelist_after: i64 = raw
+        .pragma_query_value(None, "freelist_count", |r| r.get(0))
+        .unwrap();
+    drop(raw);
+    assert_eq!(upgraded_mode, 2, "legacy DB must be upgraded to INCREMENTAL");
+    assert_eq!(freelist_after, 0);
+    let after = std::fs::metadata(&db_path).unwrap().len();
+    assert!(after < before, "sqlite size before={before} after={after}");
+
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn inline_images_store_no_sqlite_base64_deduplicate_blobs_migrate_legacy_rows_and_refetch_cid_after_clear() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let dir = scratch();
+    let db_path = dir.join("inline-migration.sqlite");
+    let attachments_dir = dir.join("attachments");
+    std::fs::create_dir_all(&attachments_dir).unwrap();
+
+    let db = Database::open(&db_path).unwrap();
+    let acc = own_account(&db, "inline-acc", ProviderKind::Gmail, AuthMethod::Password).id;
+    let folder = db.upsert_folder(&acc, "Inbox", "INBOX", "inbox", None, 10).unwrap();
+    db.finish_imap_folder(&folder, 10, 100, &[], &[], &[]).unwrap();
+
+    // Create a valid PNG ~18 KB using incompressible pseudo-random pixel payload inside a minimal PNG header
+    // plus valid raster bytes so compression/deduplication effects are easy to inspect on disk & SQLite.
+    let mut png_bytes = STANDARD.decode(crate::mail::mime::INLINE_PNG_FIXTURE).unwrap();
+    png_bytes.extend((0..16 * 1024).map(|i| ((i * 73 + 19) % 251) as u8));
+    let png_b64 = STANDARD.encode(&png_bytes);
+    let png_data_url = format!("data:image/png;base64,{png_b64}");
+
+    let raw_mail_for_uid = |cid: &str, subject: &str| {
+        format!(
+            "From: sender@example.test\r\nSubject: {subject}\r\nMIME-Version: 1.0\r\n\
+             Content-Type: multipart/related; boundary=rel\r\n\r\n\
+             --rel\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:{cid}\">\r\n\
+             --rel\r\nContent-Type: image/png; name=\"logo.png\"\r\n\
+             Content-Disposition: inline; filename=\"logo.png\"\r\n\
+             Content-ID: <{cid}>\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{png_b64}\r\n\
+             --rel\r\nContent-Type: image/png; name=\"photo.png\"\r\n\
+             Content-Disposition: attachment; filename=\"photo.png\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--rel--\r\n",
+            crate::mail::mime::INLINE_PNG_FIXTURE
+        )
+    };
+
+    // Part A: New sync writes deduplicated disk blobs and stores ZERO Base64 preview_data_url in SQLite.
+    for uid in 1..=2_u32 {
+        let raw_eml = raw_mail_for_uid("logo@example.test", &format!("Sync {uid}"));
+        let parsed = mail_parser::MessageParser::default().parse(raw_eml.as_bytes()).unwrap();
+        let msg_id = format!("{folder}:imap:10:{uid}");
+        let mut input = crate::mail::mime::incoming_message(
+            &parsed,
+            msg_id,
+            &acc,
+            &folder,
+            &attachments_dir,
+            25 * 1024 * 1024,
+            None,
+        )
+        .unwrap();
+        input.remote_uid = Some(i64::from(uid));
+        input.uid_validity = Some(10);
+        input.date = chrono::Utc::now().timestamp_millis();
+        db.upsert_message(input).unwrap();
+    }
+
+    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    let sqlite_previews: i64 = raw
+        .query_row("SELECT COUNT(*) FROM attachments WHERE preview_data_url IS NOT NULL", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(sqlite_previews, 0, "new sync must never write Base64 preview_data_url into SQLite");
+
+    let path1: String = raw
+        .query_row(
+            "SELECT local_path FROM attachments WHERE id = ?1",
+            [format!("{folder}:imap:10:1:att:0")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let path2: String = raw
+        .query_row(
+            "SELECT local_path FROM attachments WHERE id = ?1",
+            [format!("{folder}:imap:10:2:att:0")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(path1, path2, "identical inline images across emails must deduplicate onto one disk file");
+
+    let body1 = crate::mail::cache::read_body(&db, &attachments_dir, &format!("{folder}:imap:10:1"), 2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        body1.inline_previews.get(&format!("{folder}:imap:10:1:att:0")).map(String::as_str),
+        Some(png_data_url.as_str()),
+    );
+    assert!(
+        body1.inline_previews.contains_key(&format!("{folder}:imap:10:1:att:1")),
+        "non-inline raster image attachments must also preview from disk for lightbox",
+    );
+
+    // Part B: Simulate upgraded legacy DB with 60 duplicate `local_path = NULL` Base64 preview rows (> 1.3 MB in SQLite).
+    for uid in 10..=70_u32 {
+        let mut input = source(&acc, &folder, 10, &format!("Legacy {uid}"));
+        input.id = format!("{folder}:imap:10:{uid}");
+        input.remote_uid = Some(i64::from(uid));
+        input.date = chrono::Utc::now().timestamp_millis();
+        input.html_body = "<img src=\"cid:legacy@example.test\">".into();
+        input.attachments.push(AttachmentInfo {
+            id: format!("{}:att:0", input.id),
+            message_id: input.id.clone(),
+            filename: "legacy-logo.png".into(),
+            mime_type: "image/png".into(),
+            size: png_bytes.len() as i64,
+            is_inline: true,
+            content_id: Some("legacy@example.test".into()),
+            local_path: None,
+            preview_data_url: Some(png_data_url.clone()),
+        });
+        db.upsert_message(input).unwrap();
+    }
+    raw.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    let sqlite_before = std::fs::metadata(&db_path).unwrap().len();
+    drop(raw);
+
+    let reclaimed = crate::mail::cache::migrate_all_previews_and_compact(&db, &attachments_dir)
+        .await
+        .unwrap();
+    assert!(reclaimed > 512 * 1024, "migration + compaction should reclaim > 512 KB, reclaimed {reclaimed}");
+
+    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    let remaining_b64: i64 = raw
+        .query_row("SELECT COUNT(*) FROM attachments WHERE preview_data_url IS NOT NULL", [], |r| r.get(0))
+        .unwrap();
+    let missing_paths: i64 = raw
+        .query_row("SELECT COUNT(*) FROM attachments WHERE local_path IS NULL", [], |r| r.get(0))
+        .unwrap();
+    let distinct_legacy_paths: i64 = raw
+        .query_row(
+            "SELECT COUNT(DISTINCT local_path) FROM attachments WHERE filename = 'legacy-logo.png'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    drop(raw);
+    assert_eq!(remaining_b64, 0);
+    assert_eq!(missing_paths, 0);
+    assert_eq!(distinct_legacy_paths, 1, "all 61 identical legacy Base64 images should share 1 file");
+
+    let sqlite_after = std::fs::metadata(&db_path).unwrap().len();
+    assert!(sqlite_after < sqlite_before, "sqlite before={sqlite_before} after={sqlite_after}");
+
+    // Confirm a migrated legacy email renders its cid image offline immediately.
+    let legacy_msg_id = format!("{folder}:imap:10:10");
+    let legacy_body = crate::mail::cache::read_body(&db, &attachments_dir, &legacy_msg_id, 2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        legacy_body.inline_previews.get(&format!("{legacy_msg_id}:att:0")).map(String::as_str),
+        Some(png_data_url.as_str()),
+    );
+
+    // Part C: Attachment cache clear deletes migrated blobs & orphan files, and re-opening re-fetches cid via IMAP.
+    let orphan_dir = attachments_dir.join(files::cache_key(&acc)).join("stale-folder");
+    std::fs::create_dir_all(&orphan_dir).unwrap();
+    let orphan_file = orphan_dir.join("orphan.bin");
+    std::fs::write(&orphan_file, b"orphaned bytes").unwrap();
+
+    let locations = db.cached_attachment_locations(&acc).unwrap();
+    assert!(!locations.is_empty());
+
+    let raw_for_uid1 = raw_mail_for_uid("logo@example.test", "Sync 1");
+    let all_uids_reply = {
+        let mut uids = vec![1_u32, 2_u32];
+        uids.extend(10..=70_u32);
+        uids.into_iter().map(|u| u.to_string()).collect::<Vec<_>>().join(" ")
+    };
+    let (client, server) = tokio::io::duplex(65536);
+    let server_task = tokio::spawn(async move {
+        let mut server = BufReader::new(server);
+        loop {
+            let mut line = String::new();
+            if server.read_line(&mut line).await.unwrap() == 0 {
+                break;
+            }
+            let (tag, cmd) = line.trim().split_once(' ').unwrap();
+            let mut reply = String::new();
+            if cmd.starts_with("EXAMINE") {
+                reply.push_str("* 63 EXISTS\r\n* OK [UIDVALIDITY 10] good\r\n");
+            } else if cmd.starts_with("UID SEARCH UID 1 ") || cmd == "UID SEARCH UID 1" {
+                reply.push_str("* SEARCH 1\r\n");
+            } else if cmd.starts_with("UID SEARCH") {
+                reply.push_str(&format!("* SEARCH {all_uids_reply}\r\n"));
+            } else if cmd == "UID FETCH 1 (UID BODY.PEEK[])" {
+                reply.push_str(&format!(
+                    "* 1 FETCH (UID 1 BODY[] {{{}}}\r\n{raw_for_uid1})\r\n",
+                    raw_for_uid1.len()
+                ));
+            }
+            reply.push_str(&format!("{tag} OK done\r\n"));
+            server.get_mut().write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+
+    let mut session = archive_session(Box::new(client)).await;
+    // First, with only UID 1 verified, shared blobs owned by UID 2 stay safe while orphan.bin is swept.
+    let partial_verified = crate::mail::cache::verify_locations(
+        &mut session,
+        &[locations.iter().find(|l| l.uid == 1).unwrap().clone()],
+        None,
+    )
+    .await
+    .unwrap();
+    let partial_cleanup = crate::mail::cache::clear_verified_attachments_unlocked(
+        &db,
+        &acc,
+        &attachments_dir,
+        &partial_verified,
+    )
+    .unwrap();
+    assert_eq!(partial_cleanup.attachments, 1, "only orphan.bin should be deleted while UID 2 is unverified");
+    assert!(!orphan_file.exists(), "orphan file must be removed during attachment cache cleanup");
+
+    // Now verify all remaining UIDs so shared blobs are cleared cleanly.
+    let all_verified = crate::mail::cache::verify_locations(&mut session, &locations, None)
+        .await
+        .unwrap();
+    let full_cleanup = crate::mail::cache::clear_verified_attachments_unlocked(
+        &db,
+        &acc,
+        &attachments_dir,
+        &all_verified,
+    )
+    .unwrap();
+    assert!(full_cleanup.attachments >= 3, "expected all 3 deduplicated blobs cleared, got {}", full_cleanup.attachments);
+
+    // UID 1's inline image local_path is now NULL; re-fetch on demand and verify disk-only persistence.
+    let att_id = format!("{folder}:imap:10:1:att:0");
+    let (att_before, _, _) = db.get_attachment_for_open(&att_id).unwrap().unwrap();
+    assert!(att_before.local_path.is_none());
+    assert!(att_before.preview_data_url.is_none());
+
+    let parts = crate::mail::imap::fetch_attachment_parts_from_session(
+        &mut session,
+        "INBOX",
+        10,
+        1,
+        &[0],
+    )
+    .await
+    .unwrap();
+    drop(session);
+    server_task.await.unwrap();
+
+    let fetched = crate::mail::cache::persist_fetched_inline_image(
+        &db,
+        &attachments_dir,
+        &acc,
+        att_before,
+        &parts[0].1,
+        2,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(fetched.preview_data_url.as_deref(), Some(png_data_url.as_str()));
+
+    let (att_after, _, _) = db.get_attachment_for_open(&att_id).unwrap().unwrap();
+    assert!(att_after.local_path.is_some(), "re-fetched cid image must save to disk");
+    assert!(att_after.preview_data_url.is_none(), "re-fetched cid image must keep SQLite preview_data_url NULL");
+
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn delete_account_removes_translations_and_reclaims_pages() {
+    let dir = scratch();
+    let db_path = dir.join("delete-translations.sqlite");
+    let db = Database::open(&db_path).unwrap();
+    let acc = own_account(&db, "del-acc", ProviderKind::CustomImap, AuthMethod::Password).id;
+    let folder = format!("{acc}:inbox");
+    let mut input = source(&acc, &folder, 1, "Translated mail");
+    input.id = format!("{folder}:1");
+    db.upsert_message(input.clone()).unwrap();
+
+    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    raw.execute(
+        "INSERT INTO translations(cache_key, message_id, target_lang, provider, source_lang, translated_segments_json, created_at)
+         VALUES ('key1', ?1, 'en', 'google', 'zh-CN', '[\"hello\"]', 100)",
+        [&input.id],
+    )
+    .unwrap();
+    let count_before: i64 = raw
+        .query_row("SELECT COUNT(*) FROM translations", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count_before, 1);
+
+    db.delete_account(&acc).unwrap();
+    db.reclaim_database_pages().unwrap();
+
+    let count_after: i64 = raw
+        .query_row("SELECT COUNT(*) FROM translations", [], |r| r.get(0))
+        .unwrap();
+    let freelist_after: i64 = raw
+        .pragma_query_value(None, "freelist_count", |r| r.get(0))
+        .unwrap();
+    drop((raw, db));
+    assert_eq!(count_after, 0, "delete_account must purge account translations");
+    assert_eq!(freelist_after, 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}

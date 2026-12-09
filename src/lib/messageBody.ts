@@ -62,9 +62,24 @@ export function warmMessageBody(message: MessageDetail): void {
 export function useMessageBody(message: MessageDetail | null | undefined, open: boolean) {
   const id = message?.id;
   const version = message?.bodyVersion;
-  const inlineCandidates = open && id?.includes(":graph:") ? JSON.stringify(message?.attachments
-    .filter((attachment) => attachment.isInline && /^image\//i.test(attachment.mimeType))
-    .slice(0, 8).map((attachment) => [attachment.id, attachment.contentId ?? ""]) ?? []) : "";
+  const inlineCandidates = open && id && !id.startsWith("demo")
+    ? JSON.stringify(
+        message?.attachments
+          .filter(
+            (attachment) =>
+              attachment.isInline &&
+              (/^image\/(?!svg)/i.test(attachment.mimeType) ||
+                (Boolean(attachment.contentId?.trim()) &&
+                  /^application\/(?:octet-stream|png)$/i.test(attachment.mimeType)))
+          )
+          .slice(0, 8)
+          .map((attachment) => [
+            attachment.id,
+            attachment.contentId ?? "",
+            Boolean(attachment.previewDataUrl),
+          ]) ?? []
+      )
+    : "";
   const [loaded, setLoaded] = useState<{
     id: string; version: number; body?: MessageBody; images?: AttachmentInfo[]; error?: string;
   }>();
@@ -80,8 +95,11 @@ export function useMessageBody(message: MessageDetail | null | undefined, open: 
         if (cancelled) return;
         setLoaded({ id, version, body });
         if (!inlineCandidates || !/\bcid:/i.test(body.htmlBody)) return;
-        const attachmentIds = (JSON.parse(inlineCandidates) as [string, string][])
-          .filter(([attachment, cid]) => !cid || !body.inlinePreviews[attachment])
+        const isGraph = id.includes(":graph:");
+        const attachmentIds = (JSON.parse(inlineCandidates) as [string, string, boolean][])
+          .filter(([attachment, cid, hasPreview]) =>
+            !hasPreview && (!body.inlinePreviews[attachment] || (!cid && isGraph))
+          )
           .map(([attachment]) => attachment);
         if (!attachmentIds.length) return;
         const key = JSON.stringify([id, version, attachmentIds]);

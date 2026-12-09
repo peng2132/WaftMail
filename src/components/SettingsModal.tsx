@@ -104,10 +104,10 @@ function AccountStoragePanel({ accounts, days }: { accounts: Account[]; days?: n
     try {
       const result = await api.clearLocalStorage(accountId, confirm === "bodies");
       setConfirm(undefined);
-      if (result.attachments + result.bodies === 0) {
-        toast.info(uiText("当前没有可清理的本地副本"));
-      } else if (result.reclaimedBytes > 0) {
+      if (result.reclaimedBytes > 0) {
         toast.success(uiText("已释放 {0} 本地空间", formatBytes(result.reclaimedBytes)));
+      } else if (result.attachments + result.bodies === 0) {
+        toast.info(uiText("当前没有可清理的本地副本"));
       } else {
         toast.success(uiText("已清理本地内容，数据库空间可供复用"));
       }
@@ -150,7 +150,7 @@ function AccountStoragePanel({ accounts, days }: { accounts: Account[]; days?: n
             </div>
             <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
               <span>{uiText("同步范围外的正文")} {storage && days ? formatBytes(storage.olderBodyBytes) : ""}</span>
-              <PressButton size="sm" disabled={busy || !days || !storage?.olderBodies}
+              <PressButton size="sm" disabled={busy || !((days && storage?.olderBodies) || storage?.reclaimableDbBytes)}
                 onClick={() => setConfirm("bodies")}>{uiText("清理旧邮件正文")}</PressButton>
             </div>
             {!days && <p>{uiText("选择有限的同步范围后可清理旧邮件正文")}</p>}

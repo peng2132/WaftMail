@@ -146,7 +146,13 @@ export const api = {
   accountRemovalCounts: (accountId: string) =>
     invoke<[number, number, number]>("account_removal_counts", { accountId }),
   localStorageInfo: (accountId: string) =>
-    invoke<{ canClear: boolean; attachmentBytes: number; olderBodies: number; olderBodyBytes: number }>(
+    invoke<{
+      canClear: boolean;
+      attachmentBytes: number;
+      olderBodies: number;
+      olderBodyBytes: number;
+      reclaimableDbBytes?: number;
+    }>(
       "local_storage_info", { accountId },
     ),
   clearLocalStorage: (accountId: string, olderBodies: boolean) =>

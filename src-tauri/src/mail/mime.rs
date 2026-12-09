@@ -9,11 +9,20 @@ pub(super) const INLINE_PREVIEW_LIMIT: usize = 512_000;
 pub(super) fn has_generic_image_type(mime_type: &str) -> bool {
     ["application/octet-stream", "application/png"]
         .into_iter()
-        .any(|value| value.eq_ignore_ascii_case(mime_type))
+        .any(|value| value.eq_ignore_ascii_case(mime_type.trim()))
 }
 
-pub(super) fn raster_preview(data: &[u8]) -> Option<String> {
-    if data.len() > INLINE_PREVIEW_LIMIT {
+pub(crate) fn can_read_disk_preview(mime_type: &str, is_inline: bool, has_cid: bool) -> bool {
+    let trimmed = mime_type.trim();
+    let is_image = trimmed
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/"))
+        && !trimmed.eq_ignore_ascii_case("image/svg+xml");
+    is_image || (is_inline && has_cid && has_generic_image_type(trimmed))
+}
+
+pub(crate) fn raster_preview_with_limit(data: &[u8], limit: usize) -> Option<String> {
+    if data.is_empty() || data.len() > limit {
         return None;
     }
     let mime_type = if data.starts_with(b"\x89PNG\r\n\x1a\n") && data.get(12..16) == Some(b"IHDR") {
@@ -22,17 +31,27 @@ pub(super) fn raster_preview(data: &[u8]) -> Option<String> {
         "image/jpeg"
     } else if data.len() >= 13 && (data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a")) {
         "image/gif"
-    } else if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP")
+    } else if data.starts_with(b"RIFF")
+        && data.get(8..12) == Some(b"WEBP")
         && matches!(data.get(12..16), Some(b"VP8 " | b"VP8L" | b"VP8X"))
     {
         "image/webp"
+    } else if data.len() >= 12
+        && data.get(4..8) == Some(b"ftyp")
+        && matches!(data.get(8..12), Some(b"avif" | b"avis"))
+    {
+        "image/avif"
     } else {
         return None;
     };
     Some(format!("data:{mime_type};base64,{}", BASE64.encode(data)))
 }
 
-pub(super) fn incoming_message(
+pub(super) fn raster_preview(data: &[u8]) -> Option<String> {
+    raster_preview_with_limit(data, INLINE_PREVIEW_LIMIT)
+}
+
+pub(crate) fn incoming_message(
     parsed: &Message<'_>,
     msg_id: String,
     account_id: &str,
@@ -101,30 +120,20 @@ pub(super) fn incoming_message(
             name.unwrap_or("attachment.bin").to_owned()
         };
         let content_id = part.content_id();
-        let preview_data_url = if mime_type.starts_with("image/") && data.len() <= INLINE_PREVIEW_LIMIT {
-            Some(format!("data:{mime_type};base64,{}", BASE64.encode(data)))
-        } else if content_id.is_some_and(|id| !id.trim().is_empty()) && has_generic_image_type(&mime_type) {
-            raster_preview(data)
+        let att_id = format!("{msg_id}:att:{idx}");
+        let local_path = if data.len() <= attachment_limit {
+            let dest = super::files::write_cached_blob(attachments_dir, account_id, &filename, data)?;
+            Some(dest.to_string_lossy().into_owned())
         } else {
             None
         };
-        let att_id = format!("{msg_id}:att:{idx}");
-        let local_path = if data.len() <= attachment_limit {
-            let dir = attachments_dir
-                .join(super::files::cache_key(account_id))
-                .join(super::files::cache_key(&msg_id));
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            let dest = dir.join(format!("{idx}_{}", super::files::filename(&filename)));
-            if !dest.is_file() {
-                let tmp = dir.join(format!(".{}", uuid::Uuid::new_v4()));
-                std::fs::write(&tmp, data)
-                    .and_then(|_| std::fs::rename(&tmp, &dest))
-                    .map_err(|e| {
-                        let _ = std::fs::remove_file(&tmp);
-                        e.to_string()
-                    })?;
-            }
-            Some(dest.to_string_lossy().into_owned())
+        let preview_data_url = if local_path.is_none()
+            && can_read_disk_preview(
+                &mime_type,
+                content_id.is_some(),
+                content_id.is_some_and(|id| !id.trim().is_empty()),
+            ) {
+            raster_preview(data)
         } else {
             None
         };
@@ -232,12 +241,17 @@ fn mislabeled_cid_images_generate_a_preview_only_for_recognized_bytes() {
         let message = incoming_message(&parsed, index.to_string(), "mailbox", "inbox", &root, 4096, None).unwrap();
         let attachment = &message.attachments[0];
         assert_eq!(attachment.mime_type, media_type);
+        assert!(attachment.preview_data_url.is_none(), "disk-backed attachment should not duplicate base64 in SQLite");
+        let disk_bytes = std::fs::read(attachment.local_path.as_ref().unwrap()).unwrap();
+        assert_eq!(disk_bytes, BASE64.decode(encoded).unwrap());
+        let has_cid = attachment.content_id.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let disk_preview = can_read_disk_preview(&attachment.mime_type, attachment.is_inline, has_cid)
+            .then(|| raster_preview(&disk_bytes))
+            .flatten();
         let expected = preview.then(|| format!("data:image/png;base64,{encoded}"));
-        assert_eq!(attachment.preview_data_url, expected, "case {index}");
-        assert_eq!(
-            std::fs::read(attachment.local_path.as_ref().unwrap()).unwrap(),
-            BASE64.decode(encoded).unwrap(),
-        );
+        assert_eq!(disk_preview, expected, "case {index}");
+        let mem_only = incoming_message(&parsed, format!("mem-{index}"), "mailbox", "inbox", &root, 0, None).unwrap();
+        assert_eq!(mem_only.attachments[0].preview_data_url, expected, "mem-only case {index}");
     }
     std::fs::remove_dir_all(root).unwrap();
 }
