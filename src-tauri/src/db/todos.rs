@@ -54,7 +54,7 @@ impl Database {
                AND NOT EXISTS (SELECT 1 FROM mail_todo_scans s WHERE s.message_id=m.id)
              ORDER BY m.date DESC, m.id LIMIT ?4"
         );
-        let mut statement = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let mut statement = conn.prepare_cached(&sql).map_err(|e| e.to_string())?;
         let rows = statement
             .query_map(params![account, message, since_ms, SCAN_LIMIT], |row| {
                 Ok(TodoSource {
@@ -110,7 +110,7 @@ impl Database {
     ) -> Result<Vec<MailTodo>, String> {
         let conn = self.read.lock().map_err(|e| e.to_string())?;
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT t.id,m.id,m.thread_id,m.subject,t.title,t.due_on,t.completed
                  FROM mail_todos t JOIN messages m ON m.id=t.message_id
                  WHERE (?1 IS NULL OR m.account_id=?1) AND (?2 IS NULL OR m.id=?2)

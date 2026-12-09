@@ -37,13 +37,15 @@ pub async fn domain_icon(domain: &str) -> Option<String> {
     let icon_path = dir.join(format!("{domain}.png"));
     let miss_path = dir.join(format!("{domain}.miss"));
 
-    let cached = tokio::fs::read(&icon_path).await.ok();
-    if cached.is_some() && is_fresh(&icon_path, ICON_TTL).await {
-        return cached.map(|png| data_url(&png));
+    if is_fresh(&icon_path, ICON_TTL).await {
+        if let Ok(png) = tokio::fs::read(&icon_path).await {
+            return Some(data_url(&png));
+        }
     }
     if is_fresh(&miss_path, MISS_TTL).await {
-        return cached.map(|png| data_url(&png));
+        return tokio::fs::read(&icon_path).await.ok().map(|png| data_url(&png));
     }
+    let cached = tokio::fs::read(&icon_path).await.ok();
 
     match fetch_icon(&domain).await {
         Fetched::Icon(png) => {
@@ -87,13 +89,23 @@ enum Fetched {
     Unreachable,
 }
 
+static ICON_CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+
+fn icon_client() -> Option<&'static reqwest::Client> {
+    ICON_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(8))
+                .redirect(reqwest::redirect::Policy::limited(5))
+                .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Waft")
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
 async fn fetch_icon(domain: &str) -> Fetched {
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Waft")
-        .build()
-    else {
+    let Some(client) = icon_client() else {
         return Fetched::Unreachable;
     };
 
@@ -109,7 +121,7 @@ async fn fetch_icon(domain: &str) -> Fetched {
 
     let mut reached = false;
     for site in sites {
-        let Some((page_url, html)) = fetch_home_page(&client, &site).await else {
+        let Some((page_url, html)) = fetch_home_page(client, &site).await else {
             continue;
         };
         reached = true;
@@ -120,10 +132,16 @@ async fn fetch_icon(domain: &str) -> Fetched {
             }
         }
         for url in candidates.into_iter().take(MAX_CANDIDATES_PER_SITE) {
-            let Some(bytes) = fetch_bytes(&client, &url).await else {
+            let Some(bytes) = fetch_bytes(client, &url).await else {
                 continue;
             };
-            if let Some(png) = decode_image(&bytes).and_then(normalize_icon) {
+            let png = tokio::task::spawn_blocking(move || {
+                decode_image(&bytes).and_then(normalize_icon)
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(png) = png {
                 return Fetched::Icon(png);
             }
         }

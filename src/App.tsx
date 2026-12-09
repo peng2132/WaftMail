@@ -5,14 +5,26 @@ import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import { Toaster, toast } from "sonner";
 import { Sidebar } from "@/components/Sidebar";
 import { MailConfirmation } from "@/components/MailConfirmation";
-import { MailTodos } from "@/components/MailTodos";
 import { MessageList } from "@/components/MessageList";
 import { ThreadReader } from "@/components/ThreadReader";
 import { FlowView } from "@/components/FlowView";
-import { CommandPalette } from "@/components/CommandPalette";
-import { MovePicker } from "@/components/MovePicker";
-import { AddAccountModal } from "@/components/AddAccountModal";
-import { FirstRunTour } from "@/components/FirstRunTour";
+import { useFirstRun } from "@/lib/firstRun";
+
+const MailTodos = lazy(() =>
+  import("@/components/MailTodos").then((m) => ({ default: m.MailTodos }))
+);
+const CommandPalette = lazy(() =>
+  import("@/components/CommandPalette").then((m) => ({ default: m.CommandPalette }))
+);
+const MovePicker = lazy(() =>
+  import("@/components/MovePicker").then((m) => ({ default: m.MovePicker }))
+);
+const AddAccountModal = lazy(() =>
+  import("@/components/AddAccountModal").then((m) => ({ default: m.AddAccountModal }))
+);
+const FirstRunTour = lazy(() =>
+  import("@/components/FirstRunTour").then((m) => ({ default: m.FirstRunTour }))
+);
 const SettingsModal = lazy(() =>
   import("@/components/SettingsModal").then((m) => ({
     default: m.SettingsModal,
@@ -25,6 +37,7 @@ import {
   NARROW_BREAKPOINT,
   getLastRefreshStartedAt,
   refreshSyncedAccountSettings,
+  trimInactiveCaches,
   useWaftmailStore,
   type SettingsTab,
 } from "@/store/useWaftmailStore";
@@ -40,6 +53,10 @@ import type { SyncDataChange } from "@/types/mail";
 export function App() {
   useUiLanguage();
   const settingsOpen = useWaftmailStore((s) => s.settingsOpen);
+  const commandOpen = useWaftmailStore((s) => s.commandOpen);
+  const moveOpen = useWaftmailStore((s) => s.movePicker !== null);
+  const addAccountOpen = useWaftmailStore((s) => s.addAccountOpen);
+  const tourActive = useFirstRun((s) => s.phase !== "done");
   const viewMode = useWaftmailStore((s) => s.viewMode);
   const listWidth = useWaftmailStore((s) => s.listWidth);
   const isNarrow = useWaftmailStore((s) => s.viewportWidth < NARROW_BREAKPOINT);
@@ -52,6 +69,10 @@ export function App() {
   const [animatingReset, setAnimatingReset] = useState(false);
   // Settings stays mounted after its first use so its close animation can play.
   const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [commandLoaded, setCommandLoaded] = useState(false);
+  const [moveLoaded, setMoveLoaded] = useState(false);
+  const [addAccountLoaded, setAddAccountLoaded] = useState(false);
+  const [tourLoaded, setTourLoaded] = useState(() => tourActive);
   const [showCompletedTodos, setShowCompletedTodos] = useState(false);
   const extractMessageTodos = useCallback(async (accountId: string, messageId: string) => {
     const store = useWaftmailStore.getState();
@@ -80,6 +101,18 @@ export function App() {
   useEffect(() => {
     if (settingsOpen) setSettingsLoaded(true);
   }, [settingsOpen]);
+  useEffect(() => {
+    if (commandOpen) setCommandLoaded(true);
+  }, [commandOpen]);
+  useEffect(() => {
+    if (moveOpen) setMoveLoaded(true);
+  }, [moveOpen]);
+  useEffect(() => {
+    if (addAccountOpen) setAddAccountLoaded(true);
+  }, [addAccountOpen]);
+  useEffect(() => {
+    if (tourActive) setTourLoaded(true);
+  }, [tourActive]);
 
   useEffect(() => {
     const { bootstrap, refreshAll, setSyncStatus, setViewportWidth, finishCompose, setSettingsOpen } =
@@ -159,12 +192,28 @@ export function App() {
     };
     window.addEventListener("resize", onResize);
 
+    let trimTimer: number | undefined;
+    const onVisibilityChange = () => {
+      window.clearTimeout(trimTimer);
+      trimTimer = undefined;
+      if (document.visibilityState === "hidden") {
+        trimTimer = window.setTimeout(() => {
+          trimTimer = undefined;
+          trimInactiveCaches();
+          void api.trimMemory().catch(() => {});
+        }, 15_000);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
     return () => {
       stopped = true;
       void delivery.then((off) => off());
       void composeFinished.then((off) => off());
       void settingsRequested.then((off) => off());
       void accountSyncChanged.then((off) => off()).catch(() => {});
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.clearTimeout(trimTimer);
       window.removeEventListener("resize", onResize);
       window.cancelAnimationFrame(resizeFrame);
       window.clearTimeout(refreshTimer);
@@ -224,8 +273,12 @@ export function App() {
     void useWaftmailStore.getState().selectThread(null);
   }, []);
   const list = isTodoView
-    ? <MailTodos key={accountId ?? "all"} accountId={accountId}
-        showCompleted={showCompletedTodos} onShowCompleted={setShowCompletedTodos} />
+    ? (
+      <Suspense fallback={null}>
+        <MailTodos key={accountId ?? "all"} accountId={accountId}
+          showCompleted={showCompletedTodos} onShowCompleted={setShowCompletedTodos} />
+      </Suspense>
+    )
     : <MessageList />;
 
   return (
@@ -338,15 +391,15 @@ export function App() {
             </AnimatePresence>
           </div>
 
-          <CommandPalette />
-          <MovePicker />
-          <AddAccountModal />
           <Suspense fallback={null}>
+            {(commandOpen || commandLoaded) && <CommandPalette />}
+            {(moveOpen || moveLoaded) && <MovePicker />}
+            {(addAccountOpen || addAccountLoaded) && <AddAccountModal />}
             {(settingsOpen || settingsLoaded) && <SettingsModal updater={updater} />}
+            {(tourActive || tourLoaded) && <FirstRunTour />}
           </Suspense>
 
           <MailConfirmation />
-          <FirstRunTour />
           <Toaster
             position="bottom-right"
             richColors

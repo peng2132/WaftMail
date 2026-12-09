@@ -1,15 +1,18 @@
 import { uiText } from "@/i18n";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "@/lib/tauri";
+import { createMessageBodyCache } from "./bodyCache.ts";
 import type { AttachmentInfo, MessageBody, MessageDetail, SecurityAnalysis } from "@/types/mail";
 
-const maxBytes = 8 * 1024 * 1024;
-const cache = new Map<string, { body: MessageBody; bytes: number }>();
+const cache = createMessageBodyCache();
 const pending = new Map<string, Promise<MessageBody>>();
 const pendingImages = new Map<string, Promise<AttachmentInfo[]>>();
 const queuedImages = new Set<() => void>();
 const maxImageRequests = 2;
-let cachedBytes = 0;
+
+export function trimMessageBodyCache(keepMessageIds?: ReadonlySet<string>): void {
+  cache.trim(keepMessageIds);
+}
 
 function startQueuedImages() {
   for (const start of queuedImages) {
@@ -20,28 +23,14 @@ function startQueuedImages() {
 }
 
 function getBody(id: string, version: number): Promise<MessageBody> {
+  const saved = cache.get(id, version);
+  if (saved) return Promise.resolve(saved);
   const key = JSON.stringify([id, version]);
-  const saved = cache.get(key);
-  if (saved) {
-    cache.delete(key);
-    cache.set(key, saved);
-    return Promise.resolve(saved.body);
-  }
   const inFlight = pending.get(key);
   if (inFlight) return inFlight;
   const request = api.getMessageBody(id, version).then((body) => {
     if (!body) throw new Error(uiText("邮件内容已更新，请刷新后重试"));
-    const bytes = 2 * (body.htmlBody.length + body.textBody.length +
-      Object.values(body.inlinePreviews).reduce((sum, value) => sum + value.length, 0));
-    if (bytes <= maxBytes) {
-      cache.set(key, { body, bytes });
-      cachedBytes += bytes;
-      for (const [oldKey, old] of cache) {
-        if (cachedBytes <= maxBytes && cache.size <= 64) break;
-        cache.delete(oldKey);
-        cachedBytes -= old.bytes;
-      }
-    }
+    cache.set(id, version, body);
     return body;
   }).finally(() => pending.delete(key));
   pending.set(key, request);
@@ -62,6 +51,12 @@ function mergeBody(message: MessageDetail, body: MessageBody): MessageDetail {
 export async function readMessageBody(message: MessageDetail): Promise<MessageDetail> {
   if (message.bodyVersion === undefined) return message;
   return mergeBody(message, await getBody(message.id, message.bodyVersion));
+}
+
+export function warmMessageBody(message: MessageDetail): void {
+  if (message.bodyVersion !== undefined && !message.htmlBody && !message.textBody) {
+    void getBody(message.id, message.bodyVersion).catch(() => {});
+  }
 }
 
 export function useMessageBody(message: MessageDetail | null | undefined, open: boolean) {

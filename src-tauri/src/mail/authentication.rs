@@ -7,7 +7,10 @@ use mail_auth::{
     common::crypto::Algorithm, AuthenticatedMessage, DkimResult, MessageAuthenticator,
 };
 use reqwest::{Client, Url};
+use std::sync::OnceLock;
 use std::time::Duration;
+
+static AUTHENTICATOR: OnceLock<Result<MessageAuthenticator, String>> = OnceLock::new();
 
 /// Fetch original bytes on explicit verification. Reconstructed EML and rendered HTML cannot verify a signature.
 pub(crate) async fn fetch_original(
@@ -34,6 +37,7 @@ pub(crate) async fn fetch_original(
     }
     let mut response = client
         .get(url)
+        .timeout(Duration::from_secs(30))
         .bearer_auth(token)
         .send()
         .await
@@ -227,17 +231,18 @@ pub async fn verify_remote(
         ),
         _ => return Ok(SenderDomainAuth::Unknown),
     };
-    let client = Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let raw = fetch_original(&client, base, id, token, gmail).await?;
-    let resolver =
-        MessageAuthenticator::new_cloudflare_tls().map_err(|_| "无法初始化签名公钥查询")?;
+    let client = crate::http::direct()?;
+    let raw = fetch_original(client, base, id, token, gmail).await?;
+    let resolver = AUTHENTICATOR
+        .get_or_init(|| {
+            MessageAuthenticator::new_cloudflare_tls()
+                .map_err(|_| "无法初始化签名公钥查询".to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)?;
     tokio::time::timeout(
         Duration::from_secs(15),
-        verify_bytes(&raw, from, &resolver, sealer, service),
+        verify_bytes(&raw, from, resolver, sealer, service),
     )
     .await
     .map_err(|_| "签名公钥查询超时，请稍后再试".into())

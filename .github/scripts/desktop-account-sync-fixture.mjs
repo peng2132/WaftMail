@@ -22,6 +22,28 @@ export async function checkInstalledAccountSync({ evaluate, waitFor, capture, la
   if (!alreadyEnabled) await evaluate(toggle + ".click(); true");
   await until("(async()=> (await window.__TAURI_INTERNALS__.invoke('get_settings')).confirmBeforeTrash)()",
     "Persist the trash preference on disk");
+  await evaluate("window.__TAURI_INTERNALS__.invoke('trim_memory').then(() => true)");
+  if (zh) {
+    const toggleByTitle = (label) =>
+      "[...document.querySelectorAll('label')].find(l=>l.textContent===" + quote(label) + ")?.control";
+    for (const title of ["开机自动启动", "启动时最小化到后台"]) {
+      const control = toggleByTitle(title);
+      await until("!!(" + control + ")", "Find settings switch " + title);
+      if (await evaluate(control + ".getAttribute('aria-checked') !== 'true'")) {
+        await evaluate(control + ".click(); true");
+      }
+    }
+    await until("(async()=>{const s=await window.__TAURI_INTERNALS__.invoke('get_settings');return s.launchAtLogin&&s.startMinimized})()",
+      "Persist launchAtLogin and startMinimized settings");
+    for (const title of ["启动时最小化到后台", "开机自动启动"]) {
+      const control = toggleByTitle(title);
+      if (await evaluate(control + ".getAttribute('aria-checked') === 'true'")) {
+        await evaluate(control + ".click(); true");
+      }
+    }
+    await until("(async()=>{const s=await window.__TAURI_INTERNALS__.invoke('get_settings');return !s.launchAtLogin&&!s.startMinimized})()",
+      "Restore launchAtLogin and startMinimized defaults");
+  }
 
   await until("!!(" + accountTab + ")", "Find the installed accounts tab");
   await evaluate(accountTab + ".click(); true");

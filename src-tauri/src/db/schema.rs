@@ -387,7 +387,47 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
     upgrade_to_v11(conn)?;
     upgrade_to_v12(conn)?;
     upgrade_to_v13(conn)?;
+    ensure_perf_aux_schema(conn)?;
     revalidate_cached_otp(conn)
+}
+
+fn ensure_perf_aux_schema(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_security_verdict
+             ON security_analyses(message_id, risk_level, score);
+         CREATE TABLE IF NOT EXISTS account_sent_recipients (
+             account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+             email TEXT NOT NULL,
+             message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+             PRIMARY KEY (account_id, email, message_id)
+         ) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS idx_sent_recipients_msg
+             ON account_sent_recipients(message_id);
+         CREATE TABLE IF NOT EXISTS gmail_body_sizes (
+             body_id BLOB PRIMARY KEY NOT NULL REFERENCES gmail_message_bodies(id) ON DELETE CASCADE,
+             body_bytes INTEGER NOT NULL
+         ) WITHOUT ROWID;",
+    )?;
+
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let marked = tx.execute(
+        "INSERT OR IGNORE INTO kv_settings (key, value_json) VALUES ('perf_aux_tables_v1', '1')",
+        [],
+    )?;
+    if marked == 1 {
+        tx.execute_batch(
+            "INSERT OR IGNORE INTO gmail_body_sizes(body_id, body_bytes)
+             SELECT id, length(CAST(html AS BLOB)) + length(CAST(text AS BLOB))
+             FROM gmail_message_bodies;
+
+             INSERT OR IGNORE INTO account_sent_recipients(account_id, email, message_id)
+             SELECT m.account_id, lower(trim(json_extract(r.value, '$.email'))), m.id
+             FROM messages m, json_each(m.to_json) AS r
+             WHERE m.is_sent = 1 AND m.is_draft = 0 AND json_valid(m.to_json)
+               AND trim(COALESCE(json_extract(r.value, '$.email'), '')) != '';",
+        )?;
+    }
+    tx.commit()
 }
 
 fn upgrade_to_v13(conn: &Connection) -> rusqlite::Result<()> {

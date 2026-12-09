@@ -1,5 +1,5 @@
 import { uiDiagnostic, uiText, useUiLanguage } from "@/i18n";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import * as Popover from "@radix-ui/react-popover";
 import * as Tooltip from "@radix-ui/react-tooltip";
@@ -207,55 +207,38 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
     return () => window.cancelAnimationFrame(frame);
   }, [editor, compose.to.length]);
 
-  // Writing the document out as HTML and text is the costly part of the request. A
-  // ProseMirror document is never changed in place: the same document object is the same
-  // text, so it is written out again only when the editor holds a different one, not on
-  // every keystroke in the address and subject fields. The request below is rebuilt exactly
-  // when it was before (its dependency list is unchanged) and then takes the body from here.
-  const editorDocument = editor?.state.doc;
-  const body = useMemo(
-    () => ({
-      htmlBody: editor?.getHTML() ?? compose.htmlBody,
-      textBody: editor?.getText() ?? "",
-    }),
-    [editor, editorDocument, compose.htmlBody]
-  );
-  const request = useMemo<ComposeRequest>(
-    () => ({
-      accountId,
-      to: withPendingAddresses(toList, toInput),
-      cc: withPendingAddresses(ccList, ccInput),
-      bcc: withPendingAddresses(bccList, bccInput),
-      subject,
-      htmlBody: body.htmlBody,
-      textBody: body.textBody,
-      inReplyTo: compose.inReplyTo,
-      references: compose.references,
-      threadId: compose.threadId,
-      draftId: compose.draftId,
-      attachments,
-    }),
-    [
-      accountId,
-      toList,
-      toInput,
-      ccList,
-      ccInput,
-      bccList,
-      bccInput,
-      subject,
-      attachments,
-      editor,
-      revision,
-      compose.htmlBody,
-      compose.inReplyTo,
-      compose.references,
-      compose.threadId,
-      compose.draftId,
-    ]
-  );
-  const latest = useRef(request);
-  latest.current = request;
+  const buildRequest = useCallback((): ComposeRequest => ({
+    accountId,
+    to: withPendingAddresses(toList, toInput),
+    cc: withPendingAddresses(ccList, ccInput),
+    bcc: withPendingAddresses(bccList, bccInput),
+    subject,
+    htmlBody: editor?.getHTML() ?? compose.htmlBody,
+    textBody: editor?.getText() ?? "",
+    inReplyTo: compose.inReplyTo,
+    references: compose.references,
+    threadId: compose.threadId,
+    draftId: compose.draftId,
+    attachments,
+  }), [
+    accountId,
+    toList,
+    toInput,
+    ccList,
+    ccInput,
+    bccList,
+    bccInput,
+    subject,
+    attachments,
+    editor,
+    compose.htmlBody,
+    compose.inReplyTo,
+    compose.references,
+    compose.threadId,
+    compose.draftId,
+  ]);
+  const latestBuildRequest = useRef(buildRequest);
+  latestBuildRequest.current = buildRequest;
   // What the draft looked like when the window opened. Comparing content (not object
   // identity) means opening and closing without typing never leaves a stray draft behind.
   const initial = useRef<string | null>(null);
@@ -264,7 +247,7 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
   const submitting = useRef(false);
   const dirty = useRef(false);
   const persist = (notify: boolean) => {
-    const value = latest.current;
+    const value = latestBuildRequest.current();
     saves.current = saves.current
       .catch(() => undefined)
       .then(() => api.saveDraft(value, notify));
@@ -273,12 +256,17 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
 
   useEffect(() => {
     if (!editor) return;
-    const fingerprint = draftFingerprint(request);
-    if (initial.current === null) initial.current = fingerprint;
-    if ((!dirty.current && initial.current === fingerprint) || submitting.current) return;
+    if (initial.current === null) {
+      initial.current = draftFingerprint(buildRequest());
+      return;
+    }
+    if (submitting.current) return;
+    if (!dirty.current && revision === 0) {
+      if (draftFingerprint(buildRequest()) === initial.current) return;
+    }
     dirty.current = true;
     // Each save ships the attachments along; give large ones a longer quiet period.
-    const attachmentChars = request.attachments.reduce(
+    const attachmentChars = attachments.reduce(
       (sum, a) => sum + a.dataBase64.length,
       0
     );
@@ -287,12 +275,26 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
       attachmentChars > 1_000_000 ? 1500 : 350
     );
     return () => window.clearTimeout(timer.current);
-  }, [request, editor]);
+  }, [
+    editor,
+    revision,
+    accountId,
+    toList,
+    toInput,
+    ccList,
+    ccInput,
+    bccList,
+    bccInput,
+    subject,
+    attachments,
+    buildRequest,
+  ]);
 
   const filesInProgress = useRef(0);
   filesInProgress.current = readingFiles;
   const changed = () =>
-    dirty.current || (initial.current !== null && draftFingerprint(latest.current) !== initial.current);
+    dirty.current ||
+    (initial.current !== null && draftFingerprint(latestBuildRequest.current()) !== initial.current);
 
   // Closing the window (its close button, ⌘W, or an update restart) keeps what was written.
   useEffect(() => {
@@ -420,6 +422,7 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
 
   const handleSend = async () => {
     if (submitting.current || checkingDraft.current || readingFiles) return;
+    const request = buildRequest();
     const incomplete = [...request.to, ...request.cc, ...request.bcc].find(incompleteAddress);
     if (incomplete) {
       toast.error(uiText("请核对收件地址「{0}」", incomplete));
@@ -430,8 +433,7 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
       return;
     }
 
-    const htmlBody = editor?.getHTML() || "";
-    const textBody = editor?.getText() || "";
+    const { htmlBody, textBody } = request;
 
     // One confirmation at most, and only when something is worth a second look; a plain
     // reply goes straight into the undo-send window.
@@ -462,11 +464,12 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
     // within moments or not at all, and no answer never holds the message back.
     const alreadyWarned = warnings.some((w) => w.kind === "missingAttachment");
     if (attachments.length === 0 && !alreadyWarned && textBody.trim()) {
+      const requestSnapshot = draftFingerprint(request);
       checkingDraft.current = true;
       const probability = await api.decisionCheckDraft(subject, textBody).catch(() => null);
       checkingDraft.current = false;
       if (submitting.current) return;
-      if (latest.current !== request && draftFingerprint(latest.current) !== draftFingerprint(request)) {
+      if (draftFingerprint(latestBuildRequest.current()) !== requestSnapshot) {
         toast.info(uiText("草稿已更改，请核对后重新发送。"));
         return;
       }

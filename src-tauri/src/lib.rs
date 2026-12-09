@@ -2,6 +2,7 @@ mod account_sync;
 pub mod ai;
 #[cfg(target_os = "macos")]
 mod agent;
+mod autostart;
 pub mod commands;
 mod compose_window;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -68,6 +69,7 @@ pub(crate) fn backfill_security(db: &Database, pause: std::time::Duration, mut a
     if unannounced {
         announce();
     }
+    db.shrink_memory();
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -157,8 +159,10 @@ pub fn run() {
     // A second launch (say from the Start menu while Waft sits in the tray) brings back the
     // running window instead of opening the same mailbox twice. macOS does this itself.
     #[cfg(any(target_os = "windows", target_os = "linux"))]
-    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-        tray::show_main(app);
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+        if !autostart::args_request_minimized(&args) {
+            tray::show_main(app);
+        }
     }));
     let builder = builder
         .plugin(tauri_plugin_opener::init())
@@ -183,18 +187,24 @@ pub fn run() {
         _ => {}
     });
 
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    let cli_minimized = autostart::launched_minimized_from_args();
     let context = {
         let mut context = context;
         for window in &mut context.config_mut().app.windows {
-            window.transparent = false;
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            {
+                window.transparent = false;
+            }
+            if cli_minimized && window.label == tray::MAIN_WINDOW {
+                window.visible = false;
+            }
         }
         context
     };
 
     builder
         .manage(compose_window::ComposeWindows::default())
-        .setup(|app| {
+        .setup(move |app| {
             #[cfg(target_os = "windows")]
             apply_window_theme(app.handle(), "system");
             let storage = app.path().app_data_dir()
@@ -209,6 +219,7 @@ pub fn run() {
                 Err(issue) => {
                     tracing::error!(stage = issue.stage, detail = %issue.detail, "无法启动邮件数据库");
                     app.manage(issue);
+                    tray::show_main(app.handle());
                     return Ok(());
                 }
             };
@@ -308,12 +319,27 @@ pub fn run() {
                 });
             });
 
-            if let Ok(settings) = db.get_settings() {
-                apply_window_theme(app.handle(), &settings.theme);
-            }
-            tray::create(app.handle(), &db.get_settings().map(|s| s.language).unwrap_or_default());
-            #[cfg(target_os = "windows")]
+            let saved_settings = db.get_settings().unwrap_or_default();
+            apply_window_theme(app.handle(), &saved_settings.theme);
+            tray::create(app.handle(), &saved_settings.language);
+            #[cfg(not(target_os = "macos"))]
             tray::track_unread(app.handle(), &db);
+
+            if saved_settings.launch_at_login {
+                if let Err(err) = autostart::apply(app.handle(), true, saved_settings.start_minimized) {
+                    tracing::warn!(%err, "刷新开机自启项失败");
+                }
+            }
+            if cli_minimized || saved_settings.start_minimized {
+                if let Some(window) = app.get_webview_window(tray::MAIN_WINDOW) {
+                    if cfg!(target_os = "macos") || tray::is_ready() {
+                        let _ = window.hide();
+                    } else {
+                        let _ = window.show();
+                        let _ = window.minimize();
+                    }
+                }
+            }
 
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             if let Some(window) = app.get_webview_window("main") {
@@ -427,6 +453,7 @@ pub fn run() {
             commands::list_allowed_image_senders,
             commands::get_settings,
             commands::save_settings,
+            commands::trim_memory,
             commands::get_cache_stats,
             commands::get_cached_security_analysis,
             commands::analyze_email_security,

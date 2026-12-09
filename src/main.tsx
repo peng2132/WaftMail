@@ -1,7 +1,6 @@
 import { uiDiagnostic, uiText, useUiLanguage } from "@/i18n";
 import { Component, StrictMode, lazy, Suspense, useEffect, useState, type ErrorInfo, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import App from "./App";
 import { api, type StartupIssue } from "@/lib/tauri";
 import { installIntroDevTools, startLaunchIntro } from "@/lib/launchIntro";
 import { forgetFirstRun, useFirstRun } from "@/lib/firstRun";
@@ -9,6 +8,8 @@ import { isComposeWindow } from "@/lib/composeWindow";
 import { loadSettings } from "@/store/useWaftmailStore";
 import { applyWindowsAppearance } from "@/lib/windowsAppearance";
 import "./styles/index.css";
+
+const App = lazy(() => import("./App"));
 
 applyWindowsAppearance(document.documentElement, navigator.platform);
 if (/^Linux/i.test(navigator.platform)) {
@@ -64,13 +65,13 @@ function StartupGate() {
   const [issue, setIssue] = useState<StartupIssue | null>();
   useEffect(() => {
     let cancelled = false;
-    void api.getStartupIssue().then(
-      async (result) => {
+    void Promise.all([
+      api.getStartupIssue(),
+      loadSettings().catch(() => {}),
+    ]).then(
+      ([result]) => {
         if (cancelled) return;
         if (!result) {
-          // Apply the saved language before rendering the welcome scene or the mailbox.
-          await loadSettings().catch(() => {}); // App bootstrap retries if reading settings fails.
-          if (cancelled) return;
           const firstRun = useFirstRun.getState();
           if (firstRun.phase === "intro") startLaunchIntro(firstRun.finishIntro);
         }
@@ -84,7 +85,13 @@ function StartupGate() {
   }, []);
 
   if (issue === undefined) return null;
-  if (!issue) return <App />;
+  if (!issue) {
+    return (
+      <Suspense fallback={null}>
+        <App />
+      </Suspense>
+    );
+  }
   return (
     <main className="h-screen w-screen flex items-center justify-center bg-[var(--waftmail-paper)] text-[var(--waftmail-ink)] p-6">
       <section role="alert" className="max-w-lg w-full rounded-2xl border border-[var(--waftmail-border)] bg-[var(--waftmail-surface)] p-5 shadow-lg space-y-3 select-text">

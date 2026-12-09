@@ -1,5 +1,4 @@
 use crate::models::{ComposeRequest, SendOutcome, SendResponse, ServerConfig};
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use futures::future::select_ok;
 use lettre::message::{header, Attachment, Mailbox, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::{Credentials, DEFAULT_MECHANISMS};
@@ -80,9 +79,7 @@ pub(crate) fn build_mime(
     } else {
         let mut mixed = MultiPart::mixed().multipart(alt_part);
         for att in &req.attachments {
-            let bytes = BASE64
-                .decode(&att.data_base64)
-                .map_err(|_| format!("无法读取附件 {}", att.filename))?;
+            let bytes = super::files::attachment_bytes(att)?;
             let ct = att
                 .mime_type
                 .parse()

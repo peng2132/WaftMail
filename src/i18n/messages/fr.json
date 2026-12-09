@@ -1294,5 +1294,10 @@
   "无法读取系统通知状态": "Impossible de lire les réglages de notification du système",
   "无法打开系统通知设置，请在系统设置中查看 Waft 的通知。": "Consultez les notifications de Waft dans les réglages système.",
   "允许通知": "Autoriser les notifications",
-  "打开系统通知设置": "Ouvrir les réglages de notification"
+  "打开系统通知设置": "Ouvrir les réglages de notification",
+  "开机自动启动": "Lancer au démarrage",
+  "登录系统时自动启动 Waft": "Démarrer Waft automatiquement à l’ouverture de session",
+  "启动时最小化到后台": "Démarrer réduit en arrière-plan",
+  "启动时不弹出主窗口，需要时点击程序坞图标打开": "Démarrer sans afficher la fenêtre principale ; cliquez sur l’icône du Dock pour l’ouvrir",
+  "启动时不弹出主窗口，直接在系统托盘后台收信": "Démarrer sans afficher la fenêtre principale et relever le courrier dans la zone de notification"
 }

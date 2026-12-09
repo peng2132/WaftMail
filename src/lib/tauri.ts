@@ -251,6 +251,7 @@ export const api = {
   getSettings: () => invoke<AppSettings>("get_settings"),
   saveSettings: (settings: AppSettings, accountOrganizationPatch: Record<string, AccountOrganization | null> = {}) =>
     invoke<AppSettings>("save_settings", { settings, accountOrganizationPatch }),
+  trimMemory: () => invoke<void>("trim_memory"),
   webdavStatus: () => invoke<WebDavStatus>("webdav_status"),
   previewWebdavSync: (request: WebDavSetup) =>
     invoke<WebDavPreview>("preview_webdav_sync", { request }),

@@ -1,5 +1,6 @@
 import { escapeText, latestReplyMessage, replyFields, type ReplyMode } from "@/lib/reply";
-import { readMessageBody } from "@/lib/messageBody";
+import { readMessageBody, trimMessageBodyCache, warmMessageBody } from "@/lib/messageBody";
+import { clearSanitizeCache } from "@/lib/emailSanitizer";
 import { confirmMailAction } from "@/lib/mailConfirmation";
 import { threadsInListOrder } from "@/lib/threadSelection";
 import { destinationName, rememberMoveTarget, type MoveDestination } from "@/lib/moveTargets";
@@ -208,6 +209,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   newMailNotifications: true,
   // As on the Rust side: off on Linux, where not every desktop shows tray icons.
   closeToTray: typeof navigator === "undefined" || !/^Linux/i.test(navigator.platform),
+  launchAtLogin: false,
+  startMinimized: false,
 };
 
 function resolveThemeMode(theme: AppSettings["theme"]): "light" | "dark" {
@@ -237,7 +240,15 @@ function showSettings(settings: AppSettings) {
   const resolvedTheme = applyThemeClass(settings.theme);
   cacheTheme(settings.theme);
   const language = applyUiLanguage(settings.language);
-  useWaftmailStore.setState({ settings: { ...settings, language }, resolvedTheme });
+  useWaftmailStore.setState({
+    settings: {
+      ...settings,
+      language,
+      launchAtLogin: Boolean(settings.launchAtLogin),
+      startMinimized: Boolean(settings.startMinimized),
+    },
+    resolvedTheme,
+  });
 }
 
 async function adoptSettings(settings: AppSettings) {
@@ -408,11 +419,29 @@ function cacheDetail(detail: ThreadDetail | null | undefined) {
   const key = detailKey(detail.summary.id, detail.summary.isSpam);
   detailCache.delete(key);
   detailCache.set(key, detail);
+  const latest = detail.messages[detail.messages.length - 1];
+  if (latest) warmMessageBody(latest);
   while (detailCache.size > DETAIL_CACHE_MAX) {
     const oldest = detailCache.keys().next().value;
     if (oldest === undefined) break;
     detailCache.delete(oldest);
   }
+}
+
+/**
+ * Releases cached historical thread details, bodies, and sanitized HTML when the window is
+ * hidden, while keeping the currently open thread intact so reopening never flickers.
+ */
+export function trimInactiveCaches(): void {
+  const { selectedThreadId, activeDetail } = useWaftmailStore.getState();
+  for (const [key, detail] of detailCache) {
+    if (detail.summary.id !== selectedThreadId) {
+      detailCache.delete(key);
+    }
+  }
+  const keepIds = new Set(activeDetail?.messages.map((message) => message.id) ?? []);
+  trimMessageBodyCache(keepIds);
+  clearSanitizeCache();
 }
 
 let prefetchTimer: number | undefined;

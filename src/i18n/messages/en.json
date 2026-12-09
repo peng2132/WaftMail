@@ -1294,5 +1294,10 @@
   "无法读取系统通知状态": "Couldn’t read system notification settings",
   "无法打开系统通知设置，请在系统设置中查看 Waft 的通知。": "Check Waft’s notifications in your system settings.",
   "允许通知": "Allow notifications",
-  "打开系统通知设置": "Open notification settings"
+  "打开系统通知设置": "Open notification settings",
+  "开机自动启动": "Launch at login",
+  "登录系统时自动启动 Waft": "Start Waft automatically when you sign in",
+  "启动时最小化到后台": "Start minimized in background",
+  "启动时不弹出主窗口，需要时点击程序坞图标打开": "Launch hidden without opening the main window; click the Dock icon when needed",
+  "启动时不弹出主窗口，直接在系统托盘后台收信": "Launch hidden without opening the main window and keep checking mail in the system tray"
 }

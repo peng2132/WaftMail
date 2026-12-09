@@ -1,5 +1,5 @@
 use once_cell::sync::Lazy;
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
@@ -25,6 +25,11 @@ static RULES: Lazy<TrackerRules> = Lazy::new(|| {
         .expect("valid bundled tracker rules")
 });
 
+static HOST_SET: Lazy<RegexSet> = Lazy::new(|| {
+    RegexSet::new(RULES.vendors.iter().map(|v| v.host.as_str()))
+        .expect("valid vendor host regexes")
+});
+
 fn image_url(raw: &str) -> Option<url::Url> {
     let raw = raw.trim();
     let url = if raw.starts_with("//") {
@@ -43,42 +48,55 @@ pub struct TrackerScanResult {
 }
 
 pub fn scan_trackers(html: &str) -> TrackerScanResult {
-    let mut vendors = BTreeSet::new();
-    let mut count = 0;
     if html.as_bytes().contains(&b'<') {
         let doc = dom_query::Document::from(html);
-        for element in doc.select("img, picture source[srcset]").iter() {
-            let src = element.attr_or("src", "");
-            let srcset = element.attr_or("srcset", "");
-            let urls = std::iter::once(src.as_ref()).chain(
-                srcset
-                    .split(',')
-                    .filter_map(|c| c.split_whitespace().next()),
-            );
-            let mut external = false;
-            let mut matched = false;
-            for url in urls.filter_map(image_url) {
-                external = true;
-                if let Some(rule) = RULES.vendors.iter().find(|r| {
-                    r.host
-                        .is_match(url.host_str().unwrap_or("").trim_end_matches('.'))
-                        && r.path.is_match(url.path())
-                }) {
+        scan_trackers_in_doc(&doc)
+    } else {
+        TrackerScanResult {
+            count: 0,
+            vendors: Vec::new(),
+        }
+    }
+}
+
+pub(crate) fn scan_trackers_in_doc(doc: &dom_query::Document) -> TrackerScanResult {
+    let mut vendors = BTreeSet::new();
+    let mut count = 0;
+    for element in doc.select("img, picture source[srcset]").iter() {
+        let src = element.attr_or("src", "");
+        let srcset = element.attr_or("srcset", "");
+        let urls = std::iter::once(src.as_ref()).chain(
+            srcset
+                .split(',')
+                .filter_map(|c| c.split_whitespace().next()),
+        );
+        let mut external = false;
+        let mut matched = false;
+        for url in urls.filter_map(image_url) {
+            external = true;
+            let host = url.host_str().unwrap_or("").trim_end_matches('.');
+            let host_matches = HOST_SET.matches(host);
+            if host_matches.matched_any() {
+                if let Some(rule) = host_matches
+                    .into_iter()
+                    .map(|idx| &RULES.vendors[idx])
+                    .find(|r| r.path.is_match(url.path()))
+                {
                     vendors.insert(rule.name.clone());
                     matched = true;
                 }
             }
-            let tiny = ["width", "height"].iter().all(|attr| {
-                RULES
-                    .tiny_dimension
-                    .is_match(&element.attr_or(attr, "").trim().to_ascii_lowercase())
-            });
-            if external && tiny && !matched {
-                vendors.insert("微型远程图片".to_owned());
-            }
-            if matched || (external && tiny) {
-                count += 1;
-            }
+        }
+        let tiny = ["width", "height"].iter().all(|attr| {
+            RULES
+                .tiny_dimension
+                .is_match(&element.attr_or(attr, "").trim().to_ascii_lowercase())
+        });
+        if external && tiny && !matched {
+            vendors.insert("微型远程图片".to_owned());
+        }
+        if matched || (external && tiny) {
+            count += 1;
         }
     }
     TrackerScanResult {
@@ -207,6 +225,15 @@ fn normalize_fullwidth_digits(text: &str) -> Cow<'_, str> {
 }
 
 pub fn extract_otp_code(subject: &str, text_body: &str) -> Option<String> {
+    let digit_count = subject
+        .chars()
+        .chain(text_body.chars())
+        .filter(|&c| c.is_ascii_digit() || ('\u{FF10}'..='\u{FF19}').contains(&c))
+        .take(4)
+        .count();
+    if digit_count < 4 {
+        return None;
+    }
     // A placeholder keeps unrelated text from joining a label to the next number.
     let subject = normalize_fullwidth_digits(subject);
     let body = normalize_fullwidth_digits(text_body);

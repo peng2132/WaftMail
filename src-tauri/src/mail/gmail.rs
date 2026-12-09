@@ -316,41 +316,64 @@ pub(crate) async fn sync_gmail_at(
         }
         // A handful of requests at a time instead of one after another: the same mailbox
         // arrives several times faster while staying far below Gmail's per-user quota.
-        let http = &client;
-        let mut downloads = futures::stream::iter(wanted.into_iter().map(|id| async move {
-            let resp = http
-                .get(format!("{base}/messages/{id}"))
-                .query(&[("format", "full")])
-                .bearer_auth(token)
-                .timeout(std::time::Duration::from_secs(90))
-                .send()
-                .await
-                .map_err(|e| e.to_string())?;
-            if resp.status() == 404 {
-                return Ok::<_, String>((id, None));
-            }
-            let mut msg = resp
-                .error_for_status()
-                .map_err(|e| e.to_string())?
-                .json::<GmailMessage>()
-                .await
-                .map_err(|e| e.to_string())?;
-            if let Some(payload) = &mut msg.payload {
-                hydrate_text_parts(http, base, token, &id, payload).await?;
-            }
-            Ok((id, Some(msg)))
-        }))
-        .buffer_unordered(GMAIL_PARALLEL_DOWNLOADS);
-        while let Some(done) = downloads.next().await {
-            match done? {
-                (id, None) => db.remove_remote_message(account_id, &id, None)?,
-                (_, Some(msg)) => {
-                    store_gmail_message(db, account_id, msg)?;
-                    synced += 1;
+        enum GmailPageStep {
+            Message(GmailMessage),
+            Gone(String),
+        }
+        let mut steps = Vec::new();
+        let mut page_err: Option<String> = None;
+        {
+            let http = &client;
+            let mut downloads = futures::stream::iter(wanted.into_iter().map(|id| async move {
+                let resp = http
+                    .get(format!("{base}/messages/{id}"))
+                    .query(&[("format", "full")])
+                    .bearer_auth(token)
+                    .timeout(std::time::Duration::from_secs(90))
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if resp.status() == 404 {
+                    return Ok::<_, String>((id, None));
+                }
+                let mut msg = resp
+                    .error_for_status()
+                    .map_err(|e| e.to_string())?
+                    .json::<GmailMessage>()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if let Some(payload) = &mut msg.payload {
+                    hydrate_text_parts(http, base, token, &id, payload).await?;
+                }
+                Ok((id, Some(msg)))
+            }))
+            .buffer_unordered(GMAIL_PARALLEL_DOWNLOADS);
+            while let Some(done) = downloads.next().await {
+                match done {
+                    Ok((id, None)) => steps.push(GmailPageStep::Gone(id)),
+                    Ok((_, Some(msg))) => steps.push(GmailPageStep::Message(msg)),
+                    Err(err) => {
+                        page_err = Some(err);
+                        break;
+                    }
                 }
             }
         }
-        drop(downloads);
+        let mut pending: Vec<GmailMessage> = Vec::new();
+        for step in steps {
+            match step {
+                GmailPageStep::Gone(id) => {
+                    synced += flush_gmail_page_batch(db, account_id, &mut pending).await?;
+                    db.remove_remote_message(account_id, &id, None)?;
+                }
+                GmailPageStep::Message(msg) => pending.push(msg),
+            }
+        }
+        if let Some(err) = page_err {
+            let _ = flush_gmail_page_batch(db, account_id, &mut pending).await;
+            return Err(err);
+        }
+        synced += flush_gmail_page_batch(db, account_id, &mut pending).await?;
         if let Some(next) = next {
             if !seen_pages.insert(next.clone()) {
                 return Err("Gmail 返回了重复的分页游标".into());
@@ -376,7 +399,29 @@ pub(crate) async fn sync_gmail_at(
     }
 }
 
-fn store_gmail_message(db: &Database, account_id: &str, msg: GmailMessage) -> Result<(), String> {
+async fn flush_gmail_page_batch(
+    db: &Database,
+    account_id: &str,
+    pending: &mut Vec<GmailMessage>,
+) -> Result<usize, String> {
+    if pending.is_empty() {
+        return Ok(0);
+    }
+    let items = std::mem::take(pending);
+    let db = db.clone();
+    let account_id = account_id.to_string();
+    tokio::task::spawn_blocking(move || -> Result<usize, String> {
+        let mut writes = Vec::with_capacity(items.len());
+        for msg in items {
+            writes.push((prepare_gmail_message(&account_id, msg)?, None));
+        }
+        db.upsert_received_messages_batch(writes)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn prepare_gmail_message(account_id: &str, msg: GmailMessage) -> Result<UpsertMessageInput, String> {
     let labels = msg.label_ids.unwrap_or_default();
     let is_unread = labels.iter().any(|l| l == "UNREAD");
     let is_starred = labels.iter().any(|l| l == "STARRED");
@@ -449,7 +494,7 @@ fn store_gmail_message(db: &Database, account_id: &str, msg: GmailMessage) -> Re
         html_body
     };
 
-    db.upsert_message(UpsertMessageInput {
+    Ok(UpsertMessageInput {
         id: format!("{account_id}:gmail:{}", msg.id),
         account_id: account_id.to_string(),
         folder_id: format!(
@@ -498,8 +543,7 @@ fn store_gmail_message(db: &Database, account_id: &str, msg: GmailMessage) -> Re
         labels,
         attachments,
         local_state: None,
-    })?;
-    Ok(())
+    })
 }
 
 pub async fn apply_gmail_action(

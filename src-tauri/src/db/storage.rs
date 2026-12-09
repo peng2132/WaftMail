@@ -68,6 +68,11 @@ pub(super) fn shared_gmail_body(
         params![id, html, text],
     )
     .map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT OR IGNORE INTO gmail_body_sizes(body_id,body_bytes) VALUES (?1,?2)",
+        params![id, (html.len() + text.len()) as i64],
+    )
+    .map_err(|e| e.to_string())?;
     Ok(Some(id))
 }
 
@@ -79,7 +84,7 @@ impl Database {
         max_bytes: usize,
     ) -> Result<Vec<CachedInlinePart>, String> {
         let conn = self.quick.lock().map_err(|e| e.to_string())?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT a.id,m.account_id,a.mime_type,a.local_path
                FROM attachments a JOIN messages m ON m.id=a.message_id
                JOIN message_bodies b ON b.message_id=m.id
@@ -148,7 +153,7 @@ impl Database {
     pub(crate) fn cached_attachment_owners(&self, path: &str) -> Result<Vec<String>, String> {
         let conn = self.read.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
-            .prepare("SELECT message_id FROM attachments WHERE local_path=?1")
+            .prepare_cached("SELECT message_id FROM attachments WHERE local_path=?1")
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([path], |row| row.get(0))
@@ -188,9 +193,9 @@ impl Database {
                  FROM messages m JOIN folders f ON f.id=m.folder_id JOIN message_bodies b ON b.message_id=m.id
                 WHERE m.account_id=?1 AND m.date<?2 AND b.evicted=0 AND {CACHEABLE_IMAP})
              SELECT COUNT(*), COALESCE(SUM(content_bytes),0) + COALESCE((
-                SELECT SUM(length(CAST(g.html AS BLOB))+length(CAST(g.text AS BLOB))) FROM gmail_message_bodies g
-                 WHERE g.id IN (SELECT shared_body_id FROM eligible)
-                   AND NOT EXISTS(SELECT 1 FROM message_bodies b WHERE b.shared_body_id=g.id
+                SELECT SUM(gs.body_bytes) FROM gmail_body_sizes gs
+                 WHERE gs.body_id IN (SELECT shared_body_id FROM eligible)
+                   AND NOT EXISTS(SELECT 1 FROM message_bodies b WHERE b.shared_body_id=gs.body_id
                                    AND b.message_id NOT IN (SELECT message_id FROM eligible))
              ),0) FROM eligible"
         );

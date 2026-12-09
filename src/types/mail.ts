@@ -316,6 +316,10 @@ export interface AppSettings {
   syncWindowDays: number | null;
   /** Closing the main window keeps Waft running in the tray (the Dock on macOS) instead of quitting. */
   closeToTray: boolean;
+  /** Launch Waft automatically when signing into the operating system. */
+  launchAtLogin: boolean;
+  /** Start Waft minimized/hidden to the tray or Dock instead of opening the main window. */
+  startMinimized: boolean;
   /** Absent until the user changes an AI reply choice; the built-in choices apply until then. */
   aiReply?: AiReplySettings | null;
   accountOrganization?: Record<string, AccountOrganization>;

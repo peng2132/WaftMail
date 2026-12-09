@@ -91,6 +91,32 @@ if (( $# == 3 )); then
         app_pid=$!
         sleep 2
         swift "$repo/.github/scripts/check-macos-context-menu.swift" "$app_pid" "$RUNNER_TEMP/waft-macos-appearance" --after-language-change
+        kill "$app_pid"
+        wait "$app_pid" 2>/dev/null || true
+
+        "$install_dir/Waft.app/Contents/MacOS/Waft" --minimized >> "$install_dir/launch.log" 2>&1 &
+        app_pid=$!
+        sleep 4
+        if ! kill -0 "$app_pid" 2>/dev/null; then
+          tail -60 "$install_dir/launch.log"
+          echo '::error::Waft.app exited during --minimized startup.'
+          exit 1
+        fi
+        swift -e '
+          import CoreGraphics
+          import Foundation
+          let pid = Int32(CommandLine.arguments[1])!
+          let info = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
+          let visible = info.filter {
+            ($0[kCGWindowOwnerPID as String] as? Int32) == pid &&
+            ($0[kCGWindowLayer as String] as? Int ?? -1) == 0
+          }
+          if !visible.isEmpty {
+            fputs("Unexpected visible window on --minimized launch: \(visible)\n", stderr)
+            exit(1)
+          }
+        ' "$app_pid"
+        echo 'Verified cold --minimized launch on macOS stayed hidden without opening a window.'
         exit 0
       fi
     fi

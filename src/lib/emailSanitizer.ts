@@ -244,6 +244,10 @@ const sanitizedByContent = createSanitizeCache<SanitizedEmailResult>({
   resultChars: (result) => result.html.length,
 });
 
+export function clearSanitizeCache(): void {
+  sanitizedByContent.clear();
+}
+
 /**
  * Sanitizing is the most expensive step of showing a mail. The result only depends on the
  * message and two switches, so remember it per message object: refreshes that bring back

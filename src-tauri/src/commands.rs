@@ -627,7 +627,7 @@ pub fn save_decision_config(
     Ok(cfg)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn decision_backfill(
     app: AppHandle, state: State<'_, AppState>, start: Option<bool>,
 ) -> Result<bool, String> {
@@ -982,6 +982,13 @@ pub fn save_settings(
     account_organization_patch: Option<std::collections::BTreeMap<String, Option<crate::models::AccountOrganization>>>,
 ) -> Result<AppSettings, String> {
     let previous = state.db.get_settings().ok();
+    let autostart_changed = previous.as_ref().is_none_or(|saved| {
+        saved.launch_at_login != settings.launch_at_login
+            || (settings.launch_at_login && saved.start_minimized != settings.start_minimized)
+    });
+    if autostart_changed {
+        crate::autostart::apply(&app, settings.launch_at_login, settings.start_minimized)?;
+    }
     let settings = match account_organization_patch {
         Some(patch) => state.db.save_settings_with_organization_patch(settings, patch)?,
         None => {
@@ -1003,6 +1010,12 @@ pub fn save_settings(
 #[tauri::command(async)]
 pub fn get_cache_stats(state: State<'_, AppState>) -> Result<(i64, i64), String> {
     state.db.get_cache_stats()
+}
+
+#[tauri::command(async)]
+pub fn trim_memory(state: State<'_, AppState>) -> Result<(), String> {
+    state.db.shrink_memory();
+    Ok(())
 }
 
 #[tauri::command(async)]
@@ -1281,7 +1294,11 @@ pub async fn translate_segments(
     req: TranslateSegmentsRequest,
 ) -> Result<TranslateSegmentsResponse, String> {
     let cfg = state.db.get_translation_config()?;
-    let ai_cfg = state.db.get_ai_config()?;
+    let ai_cfg = if cfg.provider == "ai" {
+        state.db.get_ai_config()?
+    } else {
+        AiConfig::default()
+    };
     translate::translate_batch(&cfg, &ai_cfg, &state.db, &req).await
 }
 
@@ -1577,13 +1594,20 @@ async fn resolve_attachment_file(
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(data)
             .map_err(|e| e.to_string())?;
-        let dest = crate::mail::files::write_new(&owned, &att.filename, bytes.as_slice())
-            .map_err(|e| e.to_string())?;
+        let dest = {
+            let owned = owned.clone();
+            let filename = att.filename.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::mail::files::write_new(&owned, &filename, bytes.as_slice())
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())??
+        };
         db.update_attachment_local_path(&att.id, &dest.to_string_lossy())?;
         return Ok((att.filename, dest));
     }
     if let Some(req) = db.draft_request(&att.message_id)? {
-        use base64::Engine;
         let idx = att
             .id
             .rsplit(':')
@@ -1591,11 +1615,17 @@ async fn resolve_attachment_file(
             .and_then(|s| s.parse::<usize>().ok())
             .ok_or("附件索引无效")?;
         let a = req.attachments.get(idx).ok_or("找不到草稿附件")?;
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(crate::mail::files::attachment_base64(a)?)
-            .map_err(|e| e.to_string())?;
-        let dest = crate::mail::files::write_new(&owned, &att.filename, bytes.as_slice())
-            .map_err(|e| e.to_string())?;
+        let bytes = crate::mail::files::attachment_bytes(a)?;
+        let dest = {
+            let owned = owned.clone();
+            let filename = att.filename.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::mail::files::write_new(&owned, &filename, bytes.as_slice())
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())??
+        };
         db.update_attachment_local_path(&att.id, &dest.to_string_lossy())?;
         return Ok((att.filename, dest));
     }
@@ -1616,20 +1646,37 @@ async fn resolve_attachment_file(
         .id
         .strip_prefix(&format!("{}:att:", att.message_id))
         .unwrap_or(&att.id);
-    let bytes = match (&account.provider, &account.auth_method) {
+    enum DownloadedAttachment {
+        Bytes(Vec<u8>),
+        Streamed {
+            file: crate::mail::files::StreamingNewFile,
+            head: Vec<u8>,
+        },
+    }
+
+    let downloaded = match (&account.provider, &account.auth_method) {
         (ProviderKind::Gmail, AuthMethod::Oauth) => {
             let pmid = provider_msg_id.ok_or_else(|| "缺少 Gmail 消息 ID".to_string())?;
             let tok =
                 oauth::ensure_fresh_access_token(db, &account_id, &account.provider, &mut secret)
                     .await?;
-            gmail::download_gmail_attachment(&tok, &pmid, provider_attachment).await?
+            DownloadedAttachment::Bytes(
+                gmail::download_gmail_attachment(&tok, &pmid, provider_attachment).await?,
+            )
         }
         (ProviderKind::Outlook, AuthMethod::Oauth) => {
             let pmid = provider_msg_id.ok_or_else(|| "缺少 Outlook 消息 ID".to_string())?;
             let tok =
                 oauth::ensure_fresh_access_token(db, &account_id, &account.provider, &mut secret)
                     .await?;
-            graph::download_graph_attachment(&tok, &pmid, provider_attachment).await?
+            let (file, head) = graph::download_graph_attachment_streaming(
+                &tok,
+                &pmid,
+                provider_attachment,
+                &owned,
+            )
+            .await?;
+            DownloadedAttachment::Streamed { file, head }
         }
         _ => {
             let (folder, epoch, uid) = db.imap_location(&att.message_id)?;
@@ -1646,32 +1693,58 @@ async fn resolve_attachment_file(
             } else {
                 secret.password.ok_or("缺少账号凭据")?
             };
-            tokio::time::timeout(
-                std::time::Duration::from_secs(120),
-                imap::download_attachment(
-                    &account.server_config,
-                    &account.email,
-                    &cred,
-                    auth,
-                    &folder,
-                    epoch,
-                    uid,
-                    idx,
-                ),
+            DownloadedAttachment::Bytes(
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(120),
+                    imap::download_attachment(
+                        &account.server_config,
+                        &account.email,
+                        &cred,
+                        auth,
+                        &folder,
+                        epoch,
+                        uid,
+                        idx,
+                    ),
+                )
+                .await
+                .map_err(|_| "下载附件超时")??,
             )
-            .await
-            .map_err(|_| "下载附件超时")??
         }
     };
-    let detected = unnamed_opaque.then(|| crate::mail::mime::forwarded_header(&bytes)).flatten();
+    let head = match &downloaded {
+        DownloadedAttachment::Bytes(bytes) => bytes.as_slice(),
+        DownloadedAttachment::Streamed { head, .. } => head.as_slice(),
+    };
+    let detected = unnamed_opaque
+        .then(|| crate::mail::mime::forwarded_header(head))
+        .flatten();
     let is_eml = declared_eml || detected.is_some();
     let name = if is_eml {
-        crate::mail::mime::eml_filename(detected.as_ref().and_then(|mail| mail.subject()).unwrap_or(&att.filename))
+        crate::mail::mime::eml_filename(
+            detected
+                .as_ref()
+                .and_then(|mail| mail.subject())
+                .unwrap_or(&att.filename),
+        )
     } else {
         att.filename
     };
-    let dest = crate::mail::files::write_new(&owned, &name, bytes.as_slice())
-        .map_err(|e| e.to_string())?;
+    let dest = {
+        let owned = owned.clone();
+        let name = name.clone();
+        tokio::task::spawn_blocking(move || match downloaded {
+            DownloadedAttachment::Bytes(bytes) => {
+                crate::mail::files::write_new(&owned, &name, bytes.as_slice())
+                    .map_err(|e| e.to_string())
+            }
+            DownloadedAttachment::Streamed { file, .. } => {
+                file.finalize(&name).map_err(|e| e.to_string())
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())??
+    };
     if is_eml {
         db.cache_eml_attachment(&att.id, &name, &dest)?;
     } else {
@@ -1838,11 +1911,15 @@ pub async fn save_attachment_to_downloads(
         .path()
         .download_dir()
         .map_err(|e| format!("无法定位下载目录: {e}"))?;
-    std::fs::create_dir_all(&dl_dir).map_err(|e| e.to_string())?;
-
-    let source = std::fs::File::open(src).map_err(|e| e.to_string())?;
-    let dest =
-        crate::mail::files::write_new(&dl_dir, &filename, source).map_err(|e| e.to_string())?;
+    let filename_for_write = filename.clone();
+    let dest = tokio::task::spawn_blocking(move || -> Result<std::path::PathBuf, String> {
+        std::fs::create_dir_all(&dl_dir).map_err(|e| e.to_string())?;
+        let source = std::fs::File::open(src).map_err(|e| e.to_string())?;
+        crate::mail::files::write_new(&dl_dir, &filename_for_write, source)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     Ok(SavedFile {
         name: dest
             .file_name()

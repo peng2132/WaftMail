@@ -82,7 +82,7 @@ pub(crate) async fn sync_graph_folders_at(
     base: &str,
 ) -> Result<usize, String> {
     let client = crate::http::mail_api()?;
-    let roles = graph_system_folders(client, base, access_token, false).await?;
+    let roles = graph_system_folders_cached(db, account_id, client, base, access_token).await?;
     // The folders are listed first and read afterwards, so the inbox can go first: its mail
     // used to wait behind every folder Outlook happened to list before it. Each folder keeps
     // the position the listing gave it, and a listing that fails partway still reads the
@@ -201,6 +201,67 @@ async fn list_graph_folders(
 }
 
 const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
+const GRAPH_SYSTEM_FOLDERS_SCOPE: &str = "graph_system_folders";
+const GRAPH_SYSTEM_FOLDERS_TTL_MS: i64 = 3600 * 1000;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedGraphRoles {
+    ts: i64,
+    roles: std::collections::HashMap<String, String>,
+}
+
+fn static_graph_role(role: &str) -> Option<&'static str> {
+    match role {
+        "inbox" => Some("inbox"),
+        "sent" => Some("sent"),
+        "drafts" => Some("drafts"),
+        "archive" => Some("archive"),
+        "trash" => Some("trash"),
+        "spam" => Some("spam"),
+        "label" => Some("label"),
+        _ => None,
+    }
+}
+
+async fn graph_system_folders_cached(
+    db: &Database,
+    account_id: &str,
+    client: &Client,
+    base: &str,
+    token: &str,
+) -> Result<std::collections::HashMap<String, &'static str>, String> {
+    let now = chrono::Utc::now().timestamp_millis();
+    if let Some(raw) = db.get_sync_cursor(account_id, GRAPH_SYSTEM_FOLDERS_SCOPE)? {
+        if let Ok(cached) = serde_json::from_str::<CachedGraphRoles>(&raw) {
+            if cached.ts <= now
+                && now - cached.ts < GRAPH_SYSTEM_FOLDERS_TTL_MS
+                && !cached.roles.is_empty()
+            {
+                let mut map = std::collections::HashMap::with_capacity(cached.roles.len());
+                for (id, role) in cached.roles {
+                    if let Some(static_role) = static_graph_role(&role) {
+                        map.insert(id, static_role);
+                    }
+                }
+                if !map.is_empty() {
+                    return Ok(map);
+                }
+            }
+        }
+    }
+    let roles = graph_system_folders(client, base, token, false).await?;
+    let payload = CachedGraphRoles {
+        ts: now,
+        roles: roles
+            .iter()
+            .map(|(k, v)| (k.clone(), (*v).to_string()))
+            .collect(),
+    };
+    if let Ok(json) = serde_json::to_string(&payload) {
+        let _ = db.set_sync_cursor(account_id, GRAPH_SYSTEM_FOLDERS_SCOPE, &json);
+    }
+    Ok(roles)
+}
 
 async fn graph_system_folders(
     client: &Client, base: &str, token: &str, for_edit: bool,
@@ -365,118 +426,75 @@ pub(crate) async fn sync_graph_folder(
             .map_err(|e| e.to_string())?;
         // What a message needs from the network (the full message when the page left it
         // incomplete, and its attachment list) is fetched for a few messages at a time.
-        // `buffered` hands the results back in page order, so messages are still stored one
-        // by one in the order Outlook listed them, and a failure stops at the same message.
-        let mut lookups = futures::stream::iter(
-            delta
-                .value
-                .into_iter()
-                .map(|m| complete_graph_message(client, access_token, base, account_id, m)),
-        )
-        .buffered(GRAPH_PARALLEL_LOOKUPS);
-        while let Some(looked_up) = lookups.next().await {
-            let (m, attachments) = match looked_up? {
-                Completed::Gone(id) => {
+        // `buffered` hands the results back in page order; `lookups` is dropped before any
+        // `spawn_blocking` `.await` so the enclosing future remains `Send`.
+        enum GraphPageStep {
+            Message(GraphMessage, Vec<AttachmentInfo>),
+            Gone(String),
+        }
+        let mut steps = Vec::with_capacity(delta.value.len());
+        let mut page_err: Option<String> = None;
+        {
+            let mut lookups = futures::stream::iter(
+                delta
+                    .value
+                    .into_iter()
+                    .map(|m| complete_graph_message(client, access_token, base, account_id, m)),
+            )
+            .buffered(GRAPH_PARALLEL_LOOKUPS);
+            while let Some(looked_up) = lookups.next().await {
+                match looked_up {
+                    Ok(Completed::Gone(id)) => steps.push(GraphPageStep::Gone(id)),
+                    Ok(Completed::Message(m, attachments)) => {
+                        steps.push(GraphPageStep::Message(*m, attachments))
+                    }
+                    Err(err) => {
+                        page_err = Some(err);
+                        break;
+                    }
+                }
+            }
+        }
+        let mut pending: Vec<(GraphMessage, Vec<AttachmentInfo>)> = Vec::new();
+        for step in steps {
+            match step {
+                GraphPageStep::Gone(id) => {
+                    count += flush_graph_page_batch(
+                        db,
+                        account_id,
+                        local_folder_id,
+                        role,
+                        &mut pending,
+                    )
+                    .await?;
                     stale.remove(&id);
                     db.remove_remote_message(account_id, &id, Some(&local_folder_id))?;
-                    continue;
                 }
-                Completed::Message(m, attachments) => (*m, attachments),
-            };
-            stale.remove(&m.id);
-            let from = m
-                .from
-                .map(|r| Participant {
-                    name: r.email_address.name.unwrap_or_default(),
-                    email: r.email_address.address.unwrap_or_default(),
-                })
-                .unwrap_or(Participant {
-                    name: "Unknown".into(),
-                    email: String::new(),
-                });
-            let participants = |list: Option<Vec<GraphRecipient>>| {
-                list.unwrap_or_default().into_iter().map(|r| Participant {
-                    name: r.email_address.name.unwrap_or_default(),
-                    email: r.email_address.address.unwrap_or_default(),
-                }).collect()
-            };
-            let reply_to = participants(m.reply_to);
-            let to = participants(m.to_recipients);
-            let cc = participants(m.cc_recipients);
-
-            let (html_body, text_body) = match m.body {
-                Some(b) if b.content_type.as_deref().is_some_and(|kind| kind.eq_ignore_ascii_case("html")) => (
-                    b.content.unwrap_or_default(),
-                    m.body_preview.clone().unwrap_or_default(),
-                ),
-                Some(b) => {
-                    let txt = b.content.unwrap_or_default();
-                    (
-                        format!(
-                            "<pre>{}</pre>",
-                            txt.replace('&', "&amp;")
-                                .replace('<', "&lt;")
-                                .replace('>', "&gt;")
-                        ),
-                        txt,
-                    )
+                GraphPageStep::Message(m, attachments) => {
+                    stale.remove(&m.id);
+                    pending.push((m, attachments));
                 }
-                None => (String::new(), String::new()),
-            };
-
-            let date = m
-                .received_date_time
-                .as_deref()
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                .map(|d| d.timestamp_millis())
-                .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
-
-            let is_starred = m
-                .flag
-                .and_then(|f| f.flag_status)
-                .map(|s| s == "flagged")
-                .unwrap_or(false);
-
-            let header = |name: &str| m.internet_message_headers.as_deref().unwrap_or_default()
-                .iter().find(|h| h.name.eq_ignore_ascii_case(name)).map(|h| h.value.clone());
-            db.upsert_message(UpsertMessageInput {
-                id: format!("{account_id}:graph:{}", m.id),
-                account_id: account_id.to_string(),
-                folder_id: local_folder_id.to_string(),
-                remote_uid: None,
-                uid_validity: None,
-                provider_msg_id: Some(m.id),
-                provider_thread_id: m.conversation_id,
-                rfc_message_id: m.internet_message_id.unwrap_or_default(),
-                reply_to,
-                in_reply_to: String::new(),
-                references_header: String::new(),
-                subject: m.subject.unwrap_or_else(|| "(无主题)".into()),
-                snippet: m.body_preview.unwrap_or_default(),
-                from,
-                to,
-                cc,
-                bcc: vec![],
-                date,
-                is_unread: !m.is_read.unwrap_or(false),
-                is_starred,
-                is_answered: false,
-                is_draft: m.is_draft.unwrap_or(false),
-                is_sent: role == "sent",
-                is_trash: role == "trash",
-                is_spam: role == "spam",
-                in_inbox: role == "inbox",
-                html_body,
-                text_body,
-                list_unsubscribe: header("List-Unsubscribe"),
-                list_unsubscribe_post: header("List-Unsubscribe-Post"),
-                labels: vec![],
-                attachments,
-                local_state: None,
-            })?;
-            count += 1;
+            }
         }
-        drop(lookups);
+        if let Some(err) = page_err {
+            let _ = flush_graph_page_batch(
+                db,
+                account_id,
+                local_folder_id,
+                role,
+                &mut pending,
+            )
+            .await;
+            return Err(err);
+        }
+        count += flush_graph_page_batch(
+            db,
+            account_id,
+            local_folder_id,
+            role,
+            &mut pending,
+        )
+        .await?;
 
         if let Some(next) = delta.next_link {
             url = graph_link(base, &next)?;
@@ -492,6 +510,151 @@ pub(crate) async fn sync_graph_folder(
         db.set_sync_cursor(account_id, &cursor_key, &link)?;
         return Ok(count);
     }
+}
+
+fn build_graph_upsert_input(
+    account_id: &str,
+    local_folder_id: &str,
+    role: &str,
+    m: GraphMessage,
+    attachments: Vec<AttachmentInfo>,
+) -> UpsertMessageInput {
+    let from = m
+        .from
+        .map(|r| Participant {
+            name: r.email_address.name.unwrap_or_default(),
+            email: r.email_address.address.unwrap_or_default(),
+        })
+        .unwrap_or(Participant {
+            name: "Unknown".into(),
+            email: String::new(),
+        });
+    let participants = |list: Option<Vec<GraphRecipient>>| {
+        list.unwrap_or_default()
+            .into_iter()
+            .map(|r| Participant {
+                name: r.email_address.name.unwrap_or_default(),
+                email: r.email_address.address.unwrap_or_default(),
+            })
+            .collect()
+    };
+    let reply_to = participants(m.reply_to);
+    let to = participants(m.to_recipients);
+    let cc = participants(m.cc_recipients);
+
+    let (html_body, text_body) = match m.body {
+        Some(b)
+            if b.content_type
+                .as_deref()
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("html")) =>
+        {
+            (
+                b.content.unwrap_or_default(),
+                m.body_preview.clone().unwrap_or_default(),
+            )
+        }
+        Some(b) => {
+            let txt = b.content.unwrap_or_default();
+            (
+                format!(
+                    "<pre>{}</pre>",
+                    txt.replace('&', "&amp;")
+                        .replace('<', "&lt;")
+                        .replace('>', "&gt;")
+                ),
+                txt,
+            )
+        }
+        None => (String::new(), String::new()),
+    };
+
+    let date = m
+        .received_date_time
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.timestamp_millis())
+        .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+
+    let is_starred = m
+        .flag
+        .and_then(|f| f.flag_status)
+        .map(|s| s == "flagged")
+        .unwrap_or(false);
+
+    let header = |name: &str| {
+        m.internet_message_headers
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case(name))
+            .map(|h| h.value.clone())
+    };
+    UpsertMessageInput {
+        id: format!("{account_id}:graph:{}", m.id),
+        account_id: account_id.to_string(),
+        folder_id: local_folder_id.to_string(),
+        remote_uid: None,
+        uid_validity: None,
+        provider_msg_id: Some(m.id),
+        provider_thread_id: m.conversation_id,
+        rfc_message_id: m.internet_message_id.unwrap_or_default(),
+        reply_to,
+        in_reply_to: String::new(),
+        references_header: String::new(),
+        subject: m.subject.unwrap_or_else(|| "(无主题)".into()),
+        snippet: m.body_preview.unwrap_or_default(),
+        from,
+        to,
+        cc,
+        bcc: vec![],
+        date,
+        is_unread: !m.is_read.unwrap_or(false),
+        is_starred,
+        is_answered: false,
+        is_draft: m.is_draft.unwrap_or(false),
+        is_sent: role == "sent",
+        is_trash: role == "trash",
+        is_spam: role == "spam",
+        in_inbox: role == "inbox",
+        html_body,
+        text_body,
+        list_unsubscribe: header("List-Unsubscribe"),
+        list_unsubscribe_post: header("List-Unsubscribe-Post"),
+        labels: vec![],
+        attachments,
+        local_state: None,
+    }
+}
+
+async fn flush_graph_page_batch(
+    db: &Database,
+    account_id: &str,
+    local_folder_id: &str,
+    role: &str,
+    pending: &mut Vec<(GraphMessage, Vec<AttachmentInfo>)>,
+) -> Result<usize, String> {
+    if pending.is_empty() {
+        return Ok(0);
+    }
+    let items = std::mem::take(pending);
+    let db = db.clone();
+    let account_id = account_id.to_string();
+    let local_folder_id = local_folder_id.to_string();
+    let role = role.to_string();
+    tokio::task::spawn_blocking(move || {
+        let writes = items
+            .into_iter()
+            .map(|(m, attachments)| {
+                (
+                    build_graph_upsert_input(&account_id, &local_folder_id, &role, m, attachments),
+                    None,
+                )
+            })
+            .collect();
+        db.upsert_received_messages_batch(writes)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn graph_get(client: &Client, access_token: &str, url: &str) -> reqwest::RequestBuilder {
@@ -597,57 +760,92 @@ pub async fn apply_graph_action(
     target: Option<&str>,
 ) -> Result<(), String> {
     let client = crate::http::mail_api()?;
-    for id in msg_ids {
-        let url = format!("https://graph.microsoft.com/v1.0/me/messages/{id}");
-        match action {
-            "read" | "unread" => {
-                client
-                    .patch(&url)
-                    .bearer_auth(access_token)
-                    .json(&serde_json::json!({ "isRead": action == "read" }))
-                    .timeout(std::time::Duration::from_secs(90))
-                    .send()
-                    .await
-                    .and_then(|r| r.error_for_status())
-                    .map_err(|e| e.to_string())?;
+    let dest = match action {
+        "archive" | "trash" | "spam" | "notSpam" | "unarchive" | "move" => Some(
+            match action {
+                "move" => target.ok_or("缺少目标文件夹")?,
+                "archive" => "archive",
+                "trash" => "deleteditems",
+                "spam" => "junkemail",
+                _ => "inbox",
             }
-            "star" | "unstar" => {
-                let status = if action == "star" {
-                    "flagged"
-                } else {
-                    "notFlagged"
-                };
-                client
-                    .patch(&url)
-                    .bearer_auth(access_token)
-                    .json(&serde_json::json!({ "flag": { "flagStatus": status } }))
-                    .timeout(std::time::Duration::from_secs(90))
-                    .send()
+            .to_string(),
+        ),
+        _ => None,
+    };
+    let mut in_flight = tokio::task::JoinSet::new();
+    let mut iter = msg_ids.iter();
+    loop {
+        while in_flight.len() < 4 {
+            let Some(id) = iter.next() else {
+                break;
+            };
+            let access_token = access_token.to_owned();
+            let action = action.to_owned();
+            let id = id.clone();
+            let dest = dest.clone();
+            in_flight.spawn(async move {
+                apply_single_graph_action(client, &access_token, &action, &id, dest.as_deref())
                     .await
-                    .and_then(|r| r.error_for_status())
-                    .map_err(|e| e.to_string())?;
-            }
-            "archive" | "trash" | "spam" | "notSpam" | "unarchive" | "move" => {
-                let dest = match action {
-                    "move" => target.ok_or("缺少目标文件夹")?,
-                    "archive" => "archive",
-                    "trash" => "deleteditems",
-                    "spam" => "junkemail",
-                    _ => "inbox",
-                };
-                let move_url = format!("{url}/move");
-                client
-                    .post(&move_url)
-                    .bearer_auth(access_token)
-                    .json(&serde_json::json!({ "destinationId": dest }))
-                    .timeout(std::time::Duration::from_secs(90))
-                    .send()
-                    .await
-                    .and_then(|r| r.error_for_status())
-                    .map_err(|e| e.to_string())?;
-            }
-            _ => {}
+            });
         }
+        let Some(joined) = in_flight.join_next().await else {
+            break;
+        };
+        joined.map_err(|e| e.to_string())??;
+    }
+    Ok(())
+}
+
+async fn apply_single_graph_action(
+    client: &Client,
+    access_token: &str,
+    action: &str,
+    id: &str,
+    dest: Option<&str>,
+) -> Result<(), String> {
+    let url = format!("https://graph.microsoft.com/v1.0/me/messages/{id}");
+    match action {
+        "read" | "unread" => {
+            client
+                .patch(&url)
+                .bearer_auth(access_token)
+                .json(&serde_json::json!({ "isRead": action == "read" }))
+                .timeout(std::time::Duration::from_secs(90))
+                .send()
+                .await
+                .and_then(|r| r.error_for_status())
+                .map_err(|e| e.to_string())?;
+        }
+        "star" | "unstar" => {
+            let status = if action == "star" {
+                "flagged"
+            } else {
+                "notFlagged"
+            };
+            client
+                .patch(&url)
+                .bearer_auth(access_token)
+                .json(&serde_json::json!({ "flag": { "flagStatus": status } }))
+                .timeout(std::time::Duration::from_secs(90))
+                .send()
+                .await
+                .and_then(|r| r.error_for_status())
+                .map_err(|e| e.to_string())?;
+        }
+        "archive" | "trash" | "spam" | "notSpam" | "unarchive" | "move" => {
+            let move_url = format!("{url}/move");
+            client
+                .post(&move_url)
+                .bearer_auth(access_token)
+                .json(&serde_json::json!({ "destinationId": dest.unwrap_or("inbox") }))
+                .timeout(std::time::Duration::from_secs(90))
+                .send()
+                .await
+                .and_then(|r| r.error_for_status())
+                .map_err(|e| e.to_string())?;
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -842,11 +1040,21 @@ pub async fn download_graph_attachment(
     provider_msg_id: &str,
     attachment_id: &str,
 ) -> Result<Vec<u8>, String> {
-    let url = format!(
-        "https://graph.microsoft.com/v1.0/me/messages/{provider_msg_id}/attachments/{attachment_id}"
-    );
+    download_graph_attachment_at(GRAPH_BASE, access_token, provider_msg_id, attachment_id).await
+}
+
+async fn download_graph_attachment_at(
+    base: &str,
+    access_token: &str,
+    provider_msg_id: &str,
+    attachment_id: &str,
+) -> Result<Vec<u8>, String> {
+    let mut url = url::Url::parse(base).map_err(|e| e.to_string())?;
+    url.path_segments_mut()
+        .map_err(|_| "Outlook 附件地址无效")?
+        .extend(["me", "messages", provider_msg_id, "attachments", attachment_id]);
     let resp = crate::http::mail_api()?
-        .get(&url)
+        .get(url.as_str())
         .bearer_auth(access_token)
         .timeout(std::time::Duration::from_secs(90))
         .send()
@@ -862,6 +1070,82 @@ pub async fn download_graph_attachment(
     BASE64
         .decode(&b64)
         .map_err(|e| format!("解码 Outlook 附件失败: {e}"))
+}
+
+const STREAM_HEAD_SNIFF_LIMIT: usize = 64 * 1024;
+
+/// Downloads an Outlook Graph attachment by streaming `/$value` directly to a
+/// [`crate::mail::files::StreamingNewFile`] without buffering the full file + base64 JSON in RAM.
+/// Falls back to JSON `contentBytes` when `/$value` returns HTTP 400 or 404.
+pub(crate) async fn download_graph_attachment_streaming(
+    access_token: &str,
+    provider_msg_id: &str,
+    attachment_id: &str,
+    dir: &std::path::Path,
+) -> Result<(crate::mail::files::StreamingNewFile, Vec<u8>), String> {
+    download_graph_attachment_streaming_at(
+        GRAPH_BASE,
+        access_token,
+        provider_msg_id,
+        attachment_id,
+        dir,
+    )
+    .await
+}
+
+pub(crate) async fn download_graph_attachment_streaming_at(
+    base: &str,
+    access_token: &str,
+    provider_msg_id: &str,
+    attachment_id: &str,
+    dir: &std::path::Path,
+) -> Result<(crate::mail::files::StreamingNewFile, Vec<u8>), String> {
+    let mut url = url::Url::parse(base).map_err(|e| e.to_string())?;
+    url.path_segments_mut()
+        .map_err(|_| "Outlook 附件地址无效")?
+        .extend(["me", "messages", provider_msg_id, "attachments", attachment_id, "$value"]);
+    let mut resp = crate::http::mail_api()?
+        .get(url.as_str())
+        .bearer_auth(access_token)
+        .timeout(std::time::Duration::from_secs(90))
+        .send()
+        .await
+        .map_err(|e| format!("下载 Outlook 附件失败: {e}"))?;
+
+    if matches!(resp.status().as_u16(), 400 | 404) {
+        let bytes =
+            download_graph_attachment_at(base, access_token, provider_msg_id, attachment_id).await?;
+        let head = bytes[..bytes.len().min(STREAM_HEAD_SNIFF_LIMIT)].to_vec();
+        let dir_buf = dir.to_path_buf();
+        let writer = tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let mut file =
+                crate::mail::files::StreamingNewFile::create(&dir_buf).map_err(|e| e.to_string())?;
+            file.write_all(&bytes).map_err(|e| e.to_string())?;
+            Ok(file)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        return Ok((writer, head));
+    }
+
+    if !resp.status().is_success() {
+        return Err(format!("Graph 附件接口返回 HTTP {}", resp.status()));
+    }
+
+    let mut file = crate::mail::files::StreamingNewFile::create(dir).map_err(|e| e.to_string())?;
+    let mut head = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("下载 Outlook 附件失败: {e}"))?
+    {
+        if head.len() < STREAM_HEAD_SNIFF_LIMIT {
+            let take = chunk.len().min(STREAM_HEAD_SNIFF_LIMIT - head.len());
+            head.extend_from_slice(&chunk[..take]);
+        }
+        file.write_all(&chunk).map_err(|e| e.to_string())?;
+    }
+    Ok((file, head))
 }
 
 pub(crate) const INLINE_IMAGE_LIMIT: usize = 2 * 1024 * 1024;
@@ -915,4 +1199,118 @@ pub(crate) async fn fetch_inline_image(
         return Err("内嵌图片大小无效".into());
     }
     Ok((cid.to_owned(), format!("data:{mime};base64,{}", BASE64.encode(data))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn streaming_download_writes_chunks_cleans_up_errors_and_falls_back_on_404() {
+        let dir = std::env::temp_dir().join(format!("waftmail-graph-stream-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 2048];
+                let n = sock.read(&mut req_buf).await.unwrap();
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                if req.contains("/att-stream/$value") {
+                    sock.write_all(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                    sock.write_all(b"a\r\nFrom: a@b\n\r\n").await.unwrap();
+                    sock.write_all(b"f\r\nSubject: Hello\n\r\n0\r\n\r\n").await.unwrap();
+                } else if req.contains("/att-drop/$value") {
+                    // Advertise 100 bytes but close after 5 bytes to trigger read error mid-stream.
+                    sock.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nhello",
+                    )
+                    .await
+                    .unwrap();
+                } else if req.contains("/att-json/$value") {
+                    sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await
+                        .unwrap();
+                } else if req.contains("/att-json ") {
+                    let body = format!(
+                        "{{\"contentBytes\":\"{}\"}}",
+                        BASE64.encode(b"fallback-bytes")
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                }
+            }
+        });
+
+        let base = format!("http://{addr}/v1.0");
+        // 1. Multi-chunk binary stream writes exact bytes and sniffs head.
+        let (writer, head) = download_graph_attachment_streaming_at(&base, "tok", "msg", "att-stream", &dir)
+            .await
+            .unwrap();
+        let saved = writer.finalize("fwd.eml").unwrap();
+        assert_eq!(std::fs::read(&saved).unwrap(), b"From: a@b\nSubject: Hello\n");
+        assert_eq!(head, b"From: a@b\nSubject: Hello\n");
+
+        // 2. Truncated stream removes its partial `.waft-part-*` file automatically.
+        let err = download_graph_attachment_streaming_at(&base, "tok", "msg", "att-drop", &dir)
+            .await
+            .err()
+            .expect("truncated stream should fail");
+        assert!(err.contains("下载 Outlook 附件失败"));
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".waft-part-"))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        // 3. Wait/accept server for both 404 on /$value and 200 on JSON fallback — note the loop
+        // accepts 1 connection per request, so spawn one more accept for /att-json fallback.
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let fallback_server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener2.accept().await.unwrap();
+                let mut req_buf = [0u8; 2048];
+                let n = sock.read(&mut req_buf).await.unwrap();
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                if req.contains("/$value") {
+                    sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await
+                        .unwrap();
+                } else {
+                    let body = format!("{{\"contentBytes\":\"{}\"}}", BASE64.encode(b"fallback-bytes"));
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                }
+            }
+        });
+        let base2 = format!("http://{addr2}/v1.0");
+        let (writer2, head2) =
+            download_graph_attachment_streaming_at(&base2, "tok", "msg", "att-json", &dir)
+                .await
+                .unwrap();
+        let saved2 = writer2.finalize("fallback.bin").unwrap();
+        assert_eq!(std::fs::read(&saved2).unwrap(), b"fallback-bytes");
+        assert_eq!(head2, b"fallback-bytes");
+
+        server.await.unwrap();
+        fallback_server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

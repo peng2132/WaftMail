@@ -483,12 +483,6 @@ async fn sync_folder(
     ).await.map_err(|_| "IMAP 打开目录超时")?.map_err(|e| e.to_string())?;
     let epoch = i64::from(mailbox.uid_validity.ok_or("服务器未返回 UIDVALIDITY")?);
     let (previous_epoch, previous_next) = db.get_folder_sync_info(account_id, &folder.remote_name)?;
-    let known = db.imap_flags(folder_id, epoch)?;
-
-    // A versioned fingerprint takes one fresh metadata pass for pre-existing Gmail caches.
-    // With a download range, mail outside it is not stored, so the snapshot also records the
-    // range and how many messages were stored when it was taken. Changing the range takes
-    // one fresh pass, which downloads whatever a longer range now includes.
     let snapshot_key = format!("imap_snapshot:{folder_id}");
     let fingerprint = mailbox.highest_modseq.filter(|modseq| *modseq > 0).zip(mailbox.uid_next)
         .map(|(modseq, next)| {
@@ -496,17 +490,30 @@ async fn sync_folder(
             let range = window.map(|window| format!(":last-{}-days", window.days)).unwrap_or_default();
             format!("{epoch}:{next}:{}:{modseq}{suffix}{range}", mailbox.exists)
         });
-    let saved = db.get_sync_cursor(account_id, &snapshot_key)?;
-    if let Some(current) = fingerprint.as_deref() {
-        let unchanged = match window {
-            None => known.len() == mailbox.exists as usize && saved.as_deref() == Some(current),
-            Some(_) => saved.as_deref().and_then(|saved| saved.rsplit_once('|'))
-                .is_some_and(|(saved, stored)| saved == current && stored == known.len().to_string()),
-        };
-        if settled && previous_next != 0 && unchanged {
-            return Ok((0, 0));
+    let saved = if settled && previous_next != 0 {
+        if let Some(current) = fingerprint.as_deref() {
+            let saved = db.get_sync_cursor(account_id, &snapshot_key)?;
+            let local_count = db.imap_message_count(folder_id, epoch)?;
+            let unchanged = match window {
+                None => local_count == mailbox.exists as usize && saved.as_deref() == Some(current),
+                Some(_) => saved.as_deref().and_then(|saved| saved.rsplit_once('|'))
+                    .is_some_and(|(saved, stored)| saved == current && stored == local_count.to_string()),
+            };
+            if unchanged {
+                return Ok((0, 0));
+            }
+            saved
+        } else {
+            None
         }
-    }
+    } else {
+        None
+    };
+    let saved = match saved {
+        Some(s) => Some(s),
+        None => db.get_sync_cursor(account_id, &snapshot_key)?,
+    };
+    let known = db.imap_flags(folder_id, epoch)?;
 
     if known.is_empty() && mailbox.exists > 0 && window.is_none() {
         progress(crate::models::SyncProgress {
@@ -649,6 +656,7 @@ async fn fetch_and_store_sequence(
     fallback_name: &mut Option<String>,
 ) -> Result<usize, String> {
     let mut missing = Vec::new();
+    let mut cached_writes = Vec::new();
     for &uid in batch {
         let cached = match gmail_ids.get(&uid) {
             Some((key, (_, _, false, _))) => db.cached_gmail_input(account_id, key)?,
@@ -671,69 +679,116 @@ async fn fetch_and_store_sequence(
         input.uid_validity = Some(uid_validity);
         apply_imap_location_flags(&mut input, role, *status);
         note_account_name(&input, role, account_email, sent_name, fallback_name);
-        db.upsert_message(input)?;
+        cached_writes.push((input, None));
     }
-    let reused = batch.len() - missing.len();
+    let reused = cached_writes.len();
+    if !cached_writes.is_empty() {
+        let db = db.clone();
+        tokio::task::spawn_blocking(move || db.upsert_received_messages_batch(cached_writes))
+            .await
+            .map_err(|e| e.to_string())??;
+    }
     if missing.is_empty() {
         return Ok(reused);
     }
-    let batch = &missing;
-    let query = "(UID FLAGS INTERNALDATE BODY.PEEK[])";
-    let range = batch.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
-    let mut stored = std::collections::HashSet::with_capacity(batch.len());
+    let mut fetched = Vec::with_capacity(missing.len());
+    {
+        let query = "(UID FLAGS INTERNALDATE BODY.PEEK[])";
+        let range = missing.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+        let mut seen_uids = std::collections::HashSet::with_capacity(missing.len());
 
-    let mut stream = tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        session.uid_fetch(&range, query),
-    )
-    .await
-    .map_err(|_| "IMAP 邮件读取超时")?
-    .map_err(|e| e.to_string())?;
-    let parser = MessageParser::default();
-    while let Some(row) = tokio::time::timeout(std::time::Duration::from_secs(90), stream.next())
+        let mut stream = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            session.uid_fetch(&range, query),
+        )
         .await
         .map_err(|_| "IMAP 邮件读取超时")?
-    {
-        let fetch = row.map_err(|e| e.to_string())?;
-        let uid = fetch.uid.ok_or("IMAP 邮件缺少 UID")?;
-        if !batch.contains(&uid) || stored.contains(&uid) {
-            continue;
-        }
-        let Some(raw_bytes) = fetch.body() else { continue };
-        let flags: Vec<Flag<'_>> = fetch.flags().collect();
-        let is_seen = flags.iter().any(|f| matches!(f, Flag::Seen));
-        let is_flagged = flags.iter().any(|f| matches!(f, Flag::Flagged));
-        let is_draft_flag = flags.contains(&Flag::Draft);
-        let is_answered = flags.contains(&Flag::Answered);
-
+        .map_err(|e| e.to_string())?;
+        while let Some(row) = tokio::time::timeout(std::time::Duration::from_secs(90), stream.next())
+            .await
+            .map_err(|_| "IMAP 邮件读取超时")?
         {
-            let Some(parsed) = parser.parse(raw_bytes) else { continue };
-            let msg_id = format!("{folder_id}:imap:{uid_validity}:{uid}");
+            let fetch = row.map_err(|e| e.to_string())?;
+            let uid = fetch.uid.ok_or("IMAP 邮件缺少 UID")?;
+            if !missing.contains(&uid) || !seen_uids.insert(uid) {
+                continue;
+            }
+            let Some(raw_bytes) = fetch.body() else {
+                seen_uids.remove(&uid);
+                continue;
+            };
+            let (is_seen, is_flagged, is_draft_flag, is_answered) = {
+                let flags: Vec<Flag<'_>> = fetch.flags().collect();
+                (
+                    flags.iter().any(|f| matches!(f, Flag::Seen)),
+                    flags.iter().any(|f| matches!(f, Flag::Flagged)),
+                    flags.contains(&Flag::Draft),
+                    flags.contains(&Flag::Answered),
+                )
+            };
             let received_at = fetch.internal_date().map(|date| date.timestamp_millis());
-            let mut input = super::mime::incoming_message(
-                &parsed,
-                msg_id,
-                account_id,
-                folder_id,
-                attachments_dir,
-                25 * 1024 * 1024,
-                received_at,
-            )?;
-
-            note_account_name(&input, role, account_email, sent_name, fallback_name);
-
-            input.remote_uid = Some(uid as i64);
-            input.uid_validity = Some(uid_validity);
-            input.provider_msg_id = Some(gmail_ids.get(&uid).map(|(key, _)| key.clone())
-                .unwrap_or_else(|| format!("{folder_id}:{uid_validity}:{uid}")));
-            apply_imap_location_flags(&mut input, role, (!is_seen, is_flagged, is_draft_flag, is_answered));
-            db.upsert_received_message(input, received_at)?;
-            stored.insert(uid);
+            fetched.push((uid, raw_bytes.to_vec(), received_at, (!is_seen, is_flagged, is_draft_flag, is_answered)));
         }
     }
 
-    if stored.len() < batch.len() {
-        let unreadable: Vec<_> = batch.iter().copied().filter(|uid| !stored.contains(uid)).collect();
+    let account_id_owned = account_id.to_owned();
+    let account_email_owned = account_email.to_owned();
+    let folder_id_owned = folder_id.to_owned();
+    let role_owned = role.to_owned();
+    let gmail_ids_owned = gmail_ids.clone();
+    let attachments_dir_owned = attachments_dir.to_path_buf();
+    let mut sent_owned = sent_name.clone();
+    let mut fallback_owned = fallback_name.clone();
+    let db_owned = db.clone();
+
+    let (stored, sent_out, fallback_out) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let parser = MessageParser::default();
+        let mut stored = std::collections::HashSet::with_capacity(fetched.len());
+        let mut writes = Vec::with_capacity(fetched.len());
+        for (uid, raw_bytes, received_at, status) in fetched {
+            let Some(parsed) = parser.parse(&raw_bytes) else {
+                continue;
+            };
+            let msg_id = format!("{folder_id_owned}:imap:{uid_validity}:{uid}");
+            let mut input = super::mime::incoming_message(
+                &parsed,
+                msg_id,
+                &account_id_owned,
+                &folder_id_owned,
+                &attachments_dir_owned,
+                25 * 1024 * 1024,
+                received_at,
+            )?;
+            note_account_name(
+                &input,
+                &role_owned,
+                &account_email_owned,
+                &mut sent_owned,
+                &mut fallback_owned,
+            );
+            input.remote_uid = Some(uid as i64);
+            input.uid_validity = Some(uid_validity);
+            input.provider_msg_id = Some(
+                gmail_ids_owned
+                    .get(&uid)
+                    .map(|(key, _)| key.clone())
+                    .unwrap_or_else(|| format!("{folder_id_owned}:{uid_validity}:{uid}")),
+            );
+            apply_imap_location_flags(&mut input, &role_owned, status);
+            writes.push((input, received_at));
+            stored.insert(uid);
+        }
+        db_owned.upsert_received_messages_batch(writes)?;
+        Ok((stored, sent_owned, fallback_owned))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    *sent_name = sent_out;
+    *fallback_name = fallback_out;
+
+    if stored.len() < missing.len() {
+        let unreadable: Vec<_> = missing.iter().copied().filter(|uid| !stored.contains(uid)).collect();
         tracing::warn!(folder_id, uid_validity, uids = ?unreadable, "IMAP messages left for retry");
     }
     Ok(reused + stored.len())
@@ -779,7 +834,9 @@ pub async fn download_attachment(
     index: usize,
 ) -> Result<Vec<u8>, String> {
     let mut session = connect_imap(cfg, email, secret, oauth).await?;
-    let bytes = read_location_bytes(&mut session, folder, epoch, uid).await?;
+    let res = read_location_bytes(&mut session, folder, epoch, uid).await;
+    close(Some(session)).await;
+    let bytes = res?;
     let msg = MessageParser::default().parse(&bytes).ok_or("无法解析附件")?;
     let part = msg.attachments().nth(index).ok_or("找不到远端附件")?;
     Ok(part.contents().to_vec())
@@ -905,8 +962,7 @@ pub(crate) async fn save_sent_copy(
     let matches = checked_uid_search(session, &query).await?
         .ok_or("无法核对服务器上的发件副本")?;
     if matches.is_empty() {
-        let request = super::files::hydrated(&copy.request)?;
-        let mut message = super::smtp::build_mime(&copy.sender.name, &copy.sender.email, &request, true)?;
+        let mut message = super::smtp::build_mime(&copy.sender.name, &copy.sender.email, &copy.request, true)?;
         super::smtp::identify_message(&mut message, &copy.rfc_message_id, copy.date);
         session.append(&folder.remote_name, Some(r"(\Seen)"), None, message.formatted())
             .await.map_err(|err| err.to_string())?;
