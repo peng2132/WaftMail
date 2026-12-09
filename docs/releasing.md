@@ -48,6 +48,8 @@ Windows 当前发布未做 Authenticode 签名的 x64 NSIS 安装包。验收时
 3. 工作流先验签，再把五个安装包、两个 macOS 更新归档、三个更新目标的签名、`latest.json`、`SHA256SUMS.txt` 和 `LICENSE` 上传到同一 Release。核对附件名称后公开，并从公开的 `Latest` 下载清单复查。
 4. 从 Release 重新下载安装包与更新附件，核对标签、更新说明和实际签名状态。在附件所在目录用 `shasum -a 256 -c SHA256SUMS.txt` 比对校验值。Windows 可用 `Get-FileHash -Algorithm SHA256 -LiteralPath .\Waft_0.1.1_x64-setup.exe` 核对指定版本的安装包。按[发布候选验收](testing.md#发布候选验收)记录平台实测。
 
+5. 用正式版的提交构建并部署官网。在两个域名核对五个安装包直链与同一个 GitHub Release 一致，并模拟发布接口不可用，核对下载入口仍可打开最新正式版。[官网下载与部署](../web/README.md#下载与发版)
+
 发布说明记录用户能感知的变更、安装包适用的系统与架构、签名状态，以及需要用户操作的迁移步骤。验收记录附版本、提交、Actions 运行记录和实际覆盖。
 
 ## 重试与修订

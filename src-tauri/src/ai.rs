@@ -56,7 +56,7 @@ pub async fn chat_completion(
 
     // Shared so a run of replies or translation batches reuses one connection. It follows
     // no redirects, and each request keeps the 35 second limit.
-    let client = crate::http::direct()?;
+    let client = crate::http::model(&endpoint)?;
 
     let mut body = json!({
         "model": clean_model,

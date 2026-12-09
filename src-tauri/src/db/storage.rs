@@ -20,6 +20,13 @@ pub(crate) struct CachedLocation {
     pub gmail_id: Option<String>,
 }
 
+pub(crate) struct CachedInlinePart {
+    pub id: String,
+    pub account_id: String,
+    pub mime_type: String,
+    pub path: String,
+}
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalStorageInfo {
@@ -65,6 +72,32 @@ pub(super) fn shared_gmail_body(
 }
 
 impl Database {
+    pub(crate) fn cached_inline_parts(
+        &self,
+        message_id: &str,
+        version: i64,
+        max_bytes: usize,
+    ) -> Result<Vec<CachedInlinePart>, String> {
+        let conn = self.quick.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn.prepare(
+            "SELECT a.id,m.account_id,a.mime_type,a.local_path
+               FROM attachments a JOIN messages m ON m.id=a.message_id
+               JOIN message_bodies b ON b.message_id=m.id
+              WHERE a.message_id=?1 AND b.body_version=?2 AND b.evicted=0
+                AND a.is_inline=1 AND a.content_id<>'' AND a.local_path IS NOT NULL
+                AND a.preview_data_url IS NULL AND a.size BETWEEN 1 AND ?3",
+        ).map_err(|e| e.to_string())?;
+        let parts = stmt.query_map(params![message_id, version, max_bytes as i64], |row| {
+            Ok(CachedInlinePart {
+                id: row.get(0)?,
+                account_id: row.get(1)?,
+                mime_type: row.get(2)?,
+                path: row.get(3)?,
+            })
+        }).map_err(|e| e.to_string())?;
+        parts.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
+    }
+
     pub(crate) fn cache_attachment_paths(&self, account: &str) -> Result<Vec<String>, String> {
         let conn = self.read.lock().map_err(|e| e.to_string())?;
         let sql = format!(

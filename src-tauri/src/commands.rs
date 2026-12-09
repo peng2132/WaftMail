@@ -51,16 +51,28 @@ pub async fn test_imap_connection(
     mut server_config: ServerConfig,
     email: String,
     password: String,
+    provider: Option<ProviderKind>,
 ) -> TestConnectionResult {
     let email = email.trim();
     server_config.resolve_mailbox_defaults(email);
-    check_password_connection(&server_config, email, password.trim()).await
+    verify_password_connection(
+        &mut server_config, email, password.trim(), provider == Some(ProviderKind::Gmail),
+    ).await
 }
 
 pub(crate) async fn check_password_connection(
     server_config: &ServerConfig,
     email: &str,
     password: &str,
+) -> TestConnectionResult {
+    verify_password_connection(&mut server_config.clone(), email, password, false).await
+}
+
+async fn verify_password_connection(
+    server_config: &mut ServerConfig,
+    email: &str,
+    password: &str,
+    allow_gmail_fallback: bool,
 ) -> TestConnectionResult {
     let configuration_error = if server_config.smtp_host.trim().is_empty() || server_config.smtp_port == 0 {
         Some("请填写有效的 SMTP 发信服务器和端口")
@@ -95,7 +107,12 @@ pub(crate) async fn check_password_connection(
     if !incoming.ok {
         return incoming;
     }
-    match smtp::test_smtp_connection(server_config, email, password).await {
+    let smtp = if allow_gmail_fallback {
+        smtp::test_gmail_smtp_connection(server_config, email, password).await
+    } else {
+        smtp::test_smtp_connection(server_config, email, password).await
+    };
+    match smtp {
         Ok(smtp_msg) => TestConnectionResult {
             ok: true,
             message: format!("收发验证均通过（{} · {smtp_msg}）", incoming.message),
@@ -119,7 +136,9 @@ pub async fn add_password_account(
     let email = req.email.trim().to_string();
     let password = req.password.trim().to_string();
     req.server_config.resolve_mailbox_defaults(&email);
-    let check = check_password_connection(&req.server_config, &email, &password).await;
+    let check = verify_password_connection(
+        &mut req.server_config, &email, &password, req.provider == ProviderKind::Gmail,
+    ).await;
     if !check.ok {
         return Err(check.message);
     }
@@ -2042,7 +2061,7 @@ mod tests {
             assert_eq!(socket.read(&mut byte).await.unwrap(), 0);
             assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err());
         };
-        let check = test_imap_connection(config, "fixture@example.invalid".into(), "fixture".into());
+        let check = test_imap_connection(config, "fixture@example.invalid".into(), "fixture".into(), None);
         let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(check, fixture) })
             .await.unwrap();
         assert!(!result.ok);

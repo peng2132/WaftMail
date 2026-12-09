@@ -100,12 +100,14 @@ export const api = {
   testImapConnection: (
     serverConfig: ServerConfig,
     email: string,
-    password: string
+    password: string,
+    provider?: ProviderKind
   ) =>
     invoke<TestConnectionResult>("test_imap_connection", {
       serverConfig,
       email,
       password,
+      provider,
     }),
   addPasswordAccount: (req: {
     provider: ProviderKind;

@@ -1117,6 +1117,52 @@ fn outlook_inline_preview_survives_a_flag_refresh_but_is_versioned_with_the_atta
 }
 
 #[tokio::test]
+async fn previously_cached_mislabeled_cid_images_display_without_downloading() {
+    use crate::mail::{cache, mime::INLINE_PNG_FIXTURE};
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    let root = scratch();
+    let db = Database::open_in_memory().unwrap();
+    let account = account(&db);
+    let folder = db.upsert_folder(&account, "Inbox", "INBOX", "inbox", None, 1).unwrap();
+    let mut input = source(&account, &folder, 1, "legacy-inline");
+    input.html_body = "<img src=\"CID:one\"><img src=\"cid:two\"><img src=\"cid:fake\"><img src=\"cid:outside\">".into();
+    let cache = root.join("attachments");
+    let owned = cache.join(files::cache_key(&account)).join(files::cache_key(&input.id));
+    std::fs::create_dir_all(&owned).unwrap();
+    let png = STANDARD.decode(INLINE_PNG_FIXTURE).unwrap();
+    for (cid, mime_type, path, bytes) in [
+        ("one", "application/octet-stream", owned.join("1.PNG"), png.as_slice()),
+        ("two", "application/png", owned.join("2.png"), png.as_slice()),
+        ("fake", "application/octet-stream", owned.join("fake.png"), b"<svg/>".as_slice()),
+        ("outside", "application/octet-stream", root.join("other.png"), png.as_slice()),
+    ] {
+        std::fs::write(&path, bytes).unwrap();
+        input.attachments.push(AttachmentInfo {
+            id: format!("{}:att:{cid}", input.id),
+            message_id: input.id.clone(),
+            filename: "logo.png".into(),
+            mime_type: mime_type.into(),
+            size: bytes.len() as i64,
+            is_inline: true,
+            content_id: Some(cid.into()),
+            local_path: Some(path.to_string_lossy().into_owned()),
+            preview_data_url: None,
+        });
+    }
+    let message_id = input.id.clone();
+    let thread = db.upsert_message(input).unwrap();
+    let version = db.get_thread_view(&thread, false).unwrap().unwrap().messages[0].body_version.unwrap();
+    let body = cache::read_body(&db, &cache, &message_id, version).await.unwrap().unwrap();
+    assert_eq!(body.inline_previews.len(), 2);
+    for cid in ["one", "two"] {
+        assert_eq!(body.inline_previews[&format!("{message_id}:att:{cid}")], format!("data:image/png;base64,{INLINE_PNG_FIXTURE}"));
+    }
+    assert!(db.get_message_body(&message_id, version).unwrap().unwrap().inline_previews.is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn graph_reply_sends_only_after_confirmed_addresses_match_the_remote_draft() {
     let matching = Arc::new(AtomicBool::new(true));
     let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
