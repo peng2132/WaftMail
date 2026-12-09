@@ -1,5 +1,5 @@
 import { uiDiagnostic, uiText, useUiLanguage } from "@/i18n";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import * as Popover from "@radix-ui/react-popover";
 import * as Tooltip from "@radix-ui/react-tooltip";
@@ -26,6 +26,8 @@ import {
   RotateCcw,
   ChevronDown,
   Save,
+  MoreHorizontal,
+  Trash2,
 } from "lucide-react";
 import { Toaster, toast } from "sonner";
 import { useWaftmailSelect, useWaftmailStore } from "@/store/useWaftmailStore";
@@ -38,6 +40,8 @@ import { MailConfirmation } from "@/components/MailConfirmation";
 import { EASE_APPLE, TRANSITION_FAST } from "@/lib/motion";
 import { confirmMailAction } from "@/lib/mailConfirmation";
 import { composeWindowTitle, reportComposeFinished, requestSettings } from "@/lib/composeWindow";
+import { extractComposeQuotedReply, quoteToInlineEditorHtml } from "@/lib/reply";
+import { appendQuotedHtml, appendQuotedText } from "@/lib/replyQuote";
 import { concernsRecipients, sendWarnings } from "@/lib/sendChecks";
 import { modelFlagsMissingAttachment } from "@/lib/triage";
 import { api } from "@/lib/tauri";
@@ -46,6 +50,7 @@ import type {
   ComposeAttachment,
   ComposeDraft,
   ComposeRequest,
+  QuotedReply,
 } from "@/types/mail";
 import { cn } from "@/lib/cn";
 
@@ -156,6 +161,9 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
   const [savingDraft, setSavingDraft] = useState(false);
   const [revision, setRevision] = useState(0);
   const [readingFiles, setReadingFiles] = useState(0);
+  const initialContent = useMemo(() => extractComposeQuotedReply(compose), [compose]);
+  const [quote, setQuote] = useState<QuotedReply | null>(initialContent.quotedReply);
+  const [quoteExpanded, setQuoteExpanded] = useState(false);
   const attachmentInput = useRef<HTMLInputElement>(null);
   // A second click on Send while the decision model is being asked does nothing.
   const checkingDraft = useRef(false);
@@ -180,7 +188,7 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
         return !clipboard.types.includes("text/plain") && !clipboard.types.includes("text/html");
       },
     },
-    content: compose.htmlBody || "",
+    content: initialContent.editorHtml || "",
     onUpdate: () => setRevision((n) => n + 1),
   });
   // The toolbar lights up the formats that apply at the caret. They are read after every
@@ -213,8 +221,8 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
     cc: withPendingAddresses(ccList, ccInput),
     bcc: withPendingAddresses(bccList, bccInput),
     subject,
-    htmlBody: editor?.getHTML() ?? compose.htmlBody,
-    textBody: editor?.getText() ?? "",
+    htmlBody: appendQuotedHtml(editor?.getHTML() ?? initialContent.editorHtml, quote),
+    textBody: appendQuotedText(editor?.getText() ?? "", quote),
     inReplyTo: compose.inReplyTo,
     references: compose.references,
     threadId: compose.threadId,
@@ -231,7 +239,8 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
     subject,
     attachments,
     editor,
-    compose.htmlBody,
+    initialContent.editorHtml,
+    quote,
     compose.inReplyTo,
     compose.references,
     compose.threadId,
@@ -434,6 +443,7 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
     }
 
     const { htmlBody, textBody } = request;
+    const authoredText = editor?.getText() ?? "";
 
     // One confirmation at most, and only when something is worth a second look; a plain
     // reply goes straight into the undo-send window.
@@ -453,7 +463,7 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
         cc: request.cc,
         bcc: request.bcc,
         subject,
-        text: textBody,
+        text: authoredText,
         attachmentCount: attachments.length,
       },
       accountEmail,
@@ -463,10 +473,10 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
     // turned on, it is asked whether the draft speaks of an attachment at all. It answers
     // within moments or not at all, and no answer never holds the message back.
     const alreadyWarned = warnings.some((w) => w.kind === "missingAttachment");
-    if (attachments.length === 0 && !alreadyWarned && textBody.trim()) {
+    if (attachments.length === 0 && !alreadyWarned && authoredText.trim()) {
       const requestSnapshot = draftFingerprint(request);
       checkingDraft.current = true;
-      const probability = await api.decisionCheckDraft(subject, textBody).catch(() => null);
+      const probability = await api.decisionCheckDraft(subject, authoredText).catch(() => null);
       checkingDraft.current = false;
       if (submitting.current) return;
       if (draftFingerprint(latestBuildRequest.current()) !== requestSnapshot) {
@@ -547,6 +557,22 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
       submitting.current = false;
       setSavingDraft(false);
     }
+  };
+
+  const handleInlineQuote = () => {
+    if (!quote || !editor) return;
+    const current = editor.getHTML();
+    editor.commands.setContent(`${current}${quoteToInlineEditorHtml(quote)}`);
+    setQuote(null);
+    setQuoteExpanded(false);
+    window.requestAnimationFrame(() => {
+      if (!editor.isDestroyed) editor.view.focus();
+    });
+  };
+
+  const handleRemoveQuote = () => {
+    setQuote(null);
+    setQuoteExpanded(false);
   };
 
   const activeAccount = accounts.find((a) => a.id === accountId) ?? accounts[0];
@@ -673,8 +699,68 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
       </div>
 
       {/* Body */}
-      <div className="flex-1 overflow-y-auto waftmail-scroll px-4 py-3 bg-[var(--waftmail-paper)]">
+      <div
+        data-has-reply-quote={quote ? "true" : undefined}
+        className="flex-1 overflow-y-auto waftmail-scroll px-4 py-3 bg-[var(--waftmail-paper)]"
+      >
         <EditorContent editor={editor} />
+
+        {quote && (
+          <div data-reply-quote className="mt-3 pt-2.5 border-t border-[var(--waftmail-border-subtle)]">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                aria-expanded={quoteExpanded}
+                onClick={() => setQuoteExpanded((open) => !open)}
+                className="inline-flex items-center gap-1.5 rounded-full border border-[var(--waftmail-border)] bg-[var(--waftmail-wash)] hover:bg-[var(--waftmail-wash-strong)] px-2.5 py-0.5 text-[11.5px] font-medium text-[var(--waftmail-ink-2)] transition-colors cursor-default"
+              >
+                <MoreHorizontal className="w-3.5 h-3.5 text-[var(--waftmail-ink-3)]" />
+                <span>{quoteExpanded ? uiText("收起引用原文") : uiText("展开引用原文")}</span>
+              </button>
+
+              <div className="ml-auto flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleInlineQuote}
+                  className="rounded-md px-2 py-0.5 text-[11px] text-[var(--waftmail-ink-3)] hover:bg-[var(--waftmail-wash)] hover:text-[var(--waftmail-ink)] transition-colors cursor-default"
+                >
+                  {uiText("移入正文编辑")}
+                </button>
+                <button
+                  type="button"
+                  aria-label={uiText("移除引用")}
+                  onClick={handleRemoveQuote}
+                  className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-[var(--waftmail-ink-3)] hover:bg-[var(--waftmail-wash)] hover:text-[var(--waftmail-ink)] transition-colors cursor-default"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  <span>{uiText("移除引用")}</span>
+                </button>
+              </div>
+            </div>
+
+            {quoteExpanded && (
+              <div
+                data-reply-quote-body
+                onClick={(event) => {
+                  if ((event.target as HTMLElement | null)?.closest("a")) {
+                    event.preventDefault();
+                  }
+                }}
+                className="mt-2.5 rounded-xl border border-[var(--waftmail-border-subtle)] bg-[var(--waftmail-surface)] px-3 py-2.5 text-[12.5px] leading-relaxed text-[var(--waftmail-ink-2)] waftmail-selectable"
+              >
+                {quote.attribution && (
+                  <div className="mb-1.5 text-[11.5px] text-[var(--waftmail-ink-3)]">
+                    {quote.attribution}
+                  </div>
+                )}
+                <blockquote
+                  className="waftmail-reply-quote-preview border-l-2 border-[var(--waftmail-border-strong)] pl-3 overflow-x-auto"
+                  dangerouslySetInnerHTML={{ __html: quote.html }}
+                />
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Attachments Strip */}

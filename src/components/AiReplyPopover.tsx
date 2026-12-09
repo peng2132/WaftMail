@@ -1,4 +1,5 @@
 import { uiDiagnostic, uiText, useUiLanguage } from "@/i18n";
+import { readMessageBody } from "@/lib/messageBody";
 import { replyFields } from "@/lib/reply";
 import type { MessageDetail } from "@/types/mail";
 import { useEffect, useState } from "react";
@@ -32,7 +33,7 @@ export function AiReplyPopover({
     "settings",
     "updateSettings"
   );
-  const reply = replyFields(message, "reply", ownEmail);
+  const reply = replyFields(message, "reply", ownEmail, { includeQuote: false });
   const prefs = aiReplyOf(settings);
   const [open, setOpen] = useState(false);
   // Null follows the default tone, which may have changed since this button was first drawn.
@@ -68,19 +69,23 @@ export function AiReplyPopover({
     }
     setGenerating(true);
     try {
-      const res = await api.aiGenerateReply({
-        threadId: message.threadId,
-        intent: choice?.id ?? "custom",
-        tone: tone?.id ?? "",
-        customInstruction: instruction,
-        intentPrompt: choice?.prompt ?? "",
-        tonePrompt: tone?.prompt ?? "",
-        guidance: prefs.guidance,
-      });
+      const [res, fullMessage] = await Promise.all([
+        api.aiGenerateReply({
+          threadId: message.threadId,
+          intent: choice?.id ?? "custom",
+          tone: tone?.id ?? "",
+          customInstruction: instruction,
+          intentPrompt: choice?.prompt ?? "",
+          tonePrompt: tone?.prompt ?? "",
+          guidance: prefs.guidance,
+        }),
+        readMessageBody(message).catch(() => message),
+      ]);
+      const fullReply = replyFields(fullMessage, "reply", ownEmail);
       setOpen(false);
       setCustomPrompt("");
       openCompose({
-        ...reply,
+        ...fullReply,
         subject: res.subject,
         htmlBody: res.htmlBody,
       });

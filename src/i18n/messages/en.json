@@ -1193,7 +1193,7 @@
   "这个链接直接指向公网 IP 地址。": "This link points directly to a public IP address.",
   "这个附件是可包含交互内容的网页。": "This attachment is a webpage that can contain interactive content.",
   "链接文字显示的网站与实际打开的网站不同。": "The website shown in the link text differs from the one it opens.",
-"链接显示的邮箱与实际收件地址不同。": "The email address shown in the link differs from the actual recipient.",
+  "链接显示的邮箱与实际收件地址不同。": "The email address shown in the link differs from the actual recipient.",
   "移除地址 {0}": "Remove {0}",
   "请补全收件地址，或从候选联系人中选择。": "Complete the email address or choose a suggested contact.",
   "请核对收件地址「{0}」": "Check the recipient address “{0}”.",
@@ -1299,5 +1299,10 @@
   "登录系统时自动启动 Waft": "Start Waft automatically when you sign in",
   "启动时最小化到后台": "Start minimized in background",
   "启动时不弹出主窗口，需要时点击程序坞图标打开": "Launch hidden without opening the main window; click the Dock icon when needed",
-  "启动时不弹出主窗口，直接在系统托盘后台收信": "Launch hidden without opening the main window and keep checking mail in the system tray"
+  "启动时不弹出主窗口，直接在系统托盘后台收信": "Launch hidden without opening the main window and keep checking mail in the system tray",
+  "在 {0}，{1} 写道：": "On {0}, {1} wrote:",
+  "展开引用原文": "Show quoted original",
+  "收起引用原文": "Hide quoted original",
+  "移入正文编辑": "Edit inline",
+  "移除引用": "Remove quote"
 }

@@ -1451,7 +1451,7 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
       const own = start.accounts.find((a) => a.id === msg.accountId)?.email ||
         thread?.summary.accountEmail || start.threads.find((t) => t.id === msg.threadId)?.accountEmail;
       if (mode !== "forward" && !own) throw new Error(uiText("找不到原邮件的发件账号，请刷新后重试"));
-      const original = mode === "forward" ? await readMessageBody(msg) : msg;
+      const original = await readMessageBody(msg);
       if (mode === "forward" && msg.attachments.length) loading = toast.loading(uiText("正在准备转发的原附件…"));
       const attachments = mode === "forward" ? await api.prepareForwardAttachments(msg.id) : [];
       const current = get();
@@ -1490,6 +1490,7 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
       bcc: partial?.bcc ?? [],
       subject: partial?.subject ?? "",
       htmlBody: newReply ? (partial?.htmlBody ?? "") + sigHtml : partial?.htmlBody ?? sigHtml,
+      quotedReply: partial?.quotedReply ?? null,
       inReplyTo: partial?.inReplyTo ?? null,
       references: partial?.references ?? null,
       threadId: partial?.threadId ?? null,

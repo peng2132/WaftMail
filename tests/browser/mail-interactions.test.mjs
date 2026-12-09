@@ -230,4 +230,72 @@ for (const engine of availableEngines()) {
       await browser.close();
     }
   });
+
+  test(engine.name + ": reply quote collapses by default, strips remote images, avoids false attachment warnings, and round-trips saved drafts", async (t) => {
+    if (!engine.path) {
+      if (process.env.WAFT_REQUIRE_BROWSER === "1") assert.fail(engine.missing);
+      return t.skip(engine.missing);
+    }
+    const browser = await engine.launch();
+    try {
+      const page = await browser.openPage();
+      const read = (expression) => page.evaluate(expression);
+      const run = (method, ...args) => read("fixture." + method + "(" + args.map(arg => JSON.stringify(arg)).join(",") + "); void 0");
+      const until = async (expression) => {
+        for (let attempt = 0; attempt < 120; attempt++) {
+          if (await read(expression)) return;
+          await delay(35);
+        }
+        assert.fail("Expected " + expression + "\n" + (await read("document.body.innerText")));
+      };
+
+      await read((await (bundle ??= buildTestBundle("mail-interactions.tsx", "fixture"))) + "\n;void 0");
+      await run("openReplyFixture", "zh-CN");
+      await until("!!document.querySelector('[data-reply-quote]') && !!document.querySelector('.tiptap')");
+      assert.equal(await read("!!document.querySelector('[data-reply-quote-body]')"), false);
+
+      await run("click", "展开引用原文");
+      await until("!!document.querySelector('[data-reply-quote-body]')");
+      const quoteBody = await read("document.querySelector('[data-reply-quote-body]').innerText");
+      assert.ok(quoteBody.includes("林知夏 <zhixia@example.test>"), quoteBody);
+      assert.ok(quoteBody.includes("请查阅附件中的报价单。"), quoteBody);
+      assert.equal(await read("document.querySelectorAll('[data-reply-quote-body] img').length"), 0);
+
+      await run("paste", ".tiptap", "收到，我们明天对齐。");
+      await until("document.querySelector('.tiptap').innerText.includes('收到，我们明天对齐。')");
+      await run("click", "发送");
+      await until("fixture.deliveries().length === 1");
+      assert.equal(await read("!!document.querySelector('dialog[open]')"), false);
+
+      const sent = (await read("fixture.deliveries()"))[0];
+      assert.ok(sent.htmlBody.includes("收到，我们明天对齐。"));
+      assert.ok(sent.htmlBody.includes('data-waftmail-reply-quote="1"'));
+      assert.ok(sent.htmlBody.includes('<blockquote type="cite" data-waftmail-quote-body="1"'));
+      assert.ok(sent.textBody.includes("收到，我们明天对齐。"));
+      assert.ok(sent.textBody.includes("> 请查阅附件中的报价单。"));
+
+      await run("reopenReplyDraftHtml", sent.htmlBody, "zh-CN");
+      await until("!!document.querySelector('[data-reply-quote]') && document.querySelector('.tiptap')?.innerText.includes('收到，我们明天对齐。')");
+      assert.equal(await read("document.querySelector('.tiptap').innerText.includes('报价单')"), false);
+
+      await run("click", "移入正文编辑");
+      await until("!document.querySelector('[data-reply-quote]') && !!document.querySelector('.tiptap blockquote')");
+      const inlineText = await read("document.querySelector('.tiptap blockquote').innerText");
+      assert.ok(inlineText.includes("项目 · 价格"), inlineText);
+
+      await run("openReplyFixture", "zh-CN");
+      await until("!!document.querySelector('[data-reply-quote]')");
+      await run("click", "移除引用");
+      await until("!document.querySelector('[data-reply-quote]')");
+      await run("paste", ".tiptap", "收到。");
+      await until("document.querySelector('.tiptap').innerText.includes('收到。')");
+      await run("click", "发送");
+      await until("fixture.deliveries().length === 1");
+      const withoutQuote = (await read("fixture.deliveries()"))[0];
+      assert.equal(withoutQuote.htmlBody.includes("data-waftmail-reply-quote"), false);
+      assert.equal(withoutQuote.textBody.includes("请查阅附件中的报价单"), false);
+    } finally {
+      await browser.close();
+    }
+  });
 }

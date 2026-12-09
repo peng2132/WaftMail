@@ -1299,5 +1299,10 @@
   "登录系统时自动启动 Waft": "Abre Waft automáticamente al iniciar sesión",
   "启动时最小化到后台": "Iniciar minimizado en segundo plano",
   "启动时不弹出主窗口，需要时点击程序坞图标打开": "Inicia sin mostrar la ventana principal; haz clic en el icono del Dock cuando lo necesites",
-  "启动时不弹出主窗口，直接在系统托盘后台收信": "Inicia sin mostrar la ventana principal y recibe correo en segundo plano desde la bandeja del sistema"
+  "启动时不弹出主窗口，直接在系统托盘后台收信": "Inicia sin mostrar la ventana principal y recibe correo en segundo plano desde la bandeja del sistema",
+  "在 {0}，{1} 写道：": "El {0}, {1} escribió:",
+  "展开引用原文": "Mostrar mensaje citado",
+  "收起引用原文": "Ocultar mensaje citado",
+  "移入正文编辑": "Editar en el cuerpo",
+  "移除引用": "Quitar cita"
 }
