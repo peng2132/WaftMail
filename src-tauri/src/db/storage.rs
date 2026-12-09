@@ -475,32 +475,57 @@ impl Database {
         } else {
             None
         };
-        let pragma = |name| conn.pragma_query_value(None, name, |row| row.get::<_, i64>(0));
-        let page_size = pragma("page_size").map_err(|e| e.to_string())?;
-        let before = pragma("page_count").map_err(|e| e.to_string())?;
-        // Compact FTS5 tombstone segments into the freelist before counting/reclaiming pages.
-        let _ = conn.execute(
-            "INSERT INTO message_search(message_search) VALUES('optimize')",
-            [],
-        );
-        let free = pragma("freelist_count").map_err(|e| e.to_string())?;
-        if free > 0 {
-            if pragma("auto_vacuum").map_err(|e| e.to_string())? == 2 {
-                let mut stmt = conn
-                    .prepare("PRAGMA incremental_vacuum")
-                    .map_err(|e| e.to_string())?;
-                let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
-                while rows.next().map_err(|e| e.to_string())?.is_some() {}
-            } else {
-                conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")
-                    .map_err(|e| e.to_string())?;
-            }
+        let unmap = |c: &Connection| {
+            let _ = c.execute_batch("PRAGMA shrink_memory; PRAGMA mmap_size = 0;");
+        };
+        let remap = |c: &Connection| {
+            let _ = c.execute_batch("PRAGMA mmap_size = 268435456;");
+        };
+        unmap(&conn);
+        if let Some(read) = _read.as_deref() {
+            unmap(read);
         }
-        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-            row.get::<_, i64>(0)
-        });
-        let after = pragma("page_count").map_err(|e| e.to_string())?;
-        Ok((before - after).max(0) as u64 * page_size.max(0) as u64)
+        if let Some(quick) = _quick.as_deref() {
+            unmap(quick);
+        }
+
+        let res = (|| -> Result<u64, String> {
+            let pragma = |name| conn.pragma_query_value(None, name, |row| row.get::<_, i64>(0));
+            let page_size = pragma("page_size").map_err(|e| e.to_string())?;
+            let before = pragma("page_count").map_err(|e| e.to_string())?;
+            // Compact FTS5 tombstone segments into the freelist before counting/reclaiming pages.
+            let _ = conn.execute(
+                "INSERT INTO message_search(message_search) VALUES('optimize')",
+                [],
+            );
+            let free = pragma("freelist_count").map_err(|e| e.to_string())?;
+            if free > 0 {
+                if pragma("auto_vacuum").map_err(|e| e.to_string())? == 2 {
+                    let mut stmt = conn
+                        .prepare("PRAGMA incremental_vacuum")
+                        .map_err(|e| e.to_string())?;
+                    let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+                    while rows.next().map_err(|e| e.to_string())?.is_some() {}
+                } else {
+                    conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                row.get::<_, i64>(0)
+            });
+            let after = pragma("page_count").map_err(|e| e.to_string())?;
+            Ok((before - after).max(0) as u64 * page_size.max(0) as u64)
+        })();
+
+        remap(&conn);
+        if let Some(read) = _read.as_deref() {
+            remap(read);
+        }
+        if let Some(quick) = _quick.as_deref() {
+            remap(quick);
+        }
+        res
     }
 
     pub(crate) fn share_cached_gmail_bodies(&self, account: &str) -> Result<(), String> {
