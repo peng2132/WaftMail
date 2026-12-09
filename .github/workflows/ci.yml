@@ -57,6 +57,11 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev libdbus-1-dev gnome-keyring xdg-utils xvfb xauth xdotool webkit2gtk-driver imagemagick fonts-noto-cjk
       - name: Install the pinned Rust toolchain
         run: rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri -> target
+          key: ${{ matrix.target }}
+          cache-on-failure: true
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
       - name: Verify interface translations
@@ -200,6 +205,7 @@ jobs:
 
   intel-installer:
     name: macOS (Intel DMG)
+    if: github.event_name != 'pull_request'
     runs-on: macos-26-intel
     timeout-minutes: 90
     env:
@@ -215,6 +221,13 @@ jobs:
           node-version-file: .nvmrc
           package-manager-cache: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - name: Install the pinned Rust toolchain
+        run: rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri -> target
+          shared-key: release-x86_64-apple-darwin
+          cache-on-failure: true
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
       - name: Build, install and launch the macOS test disk image
@@ -239,10 +252,20 @@ jobs:
     steps:
       - name: Require all platform jobs to pass
         env:
+          EVENT_NAME: ${{ github.event_name }}
           PLATFORM_RESULT: ${{ needs.platform.result }}
           INTEL_INSTALLER_RESULT: ${{ needs.intel-installer.result }}
         run: |
-          if [ "$PLATFORM_RESULT" != success ] || [ "$INTEL_INSTALLER_RESULT" != success ]; then
+          if [ "$PLATFORM_RESULT" != success ]; then
             echo "::error::The macOS, Windows and Linux checks must all pass."
+            exit 1
+          fi
+          if [ "$EVENT_NAME" = pull_request ]; then
+            if [ "$INTEL_INSTALLER_RESULT" != skipped ] && [ "$INTEL_INSTALLER_RESULT" != success ]; then
+              echo "::error::The Intel macOS DMG check failed ($INTEL_INSTALLER_RESULT)."
+              exit 1
+            fi
+          elif [ "$INTEL_INSTALLER_RESULT" != success ]; then
+            echo "::error::The Intel macOS DMG check must pass on main and manual runs."
             exit 1
           fi

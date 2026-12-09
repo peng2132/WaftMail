@@ -194,7 +194,28 @@ let otp = settled("Could not open the synthetic inbox") { lines in
 }
 click(otp.point)
 let greeting = settled("Could not find the selectable greeting") { lines in
-    lines.last { $0.name.lowercased().contains("alex") && $0.name.count < 19 && $0.point.x > otp.point.x }
+    if let onboarding = lines.first(where: {
+        ["get started", "skip tour", "开始使用", "跳过引导"].contains($0.name.lowercased())
+    }) {
+        click(onboarding.point)
+        return nil
+    }
+    if lines.contains(where: { ["add email account", "添加邮箱账号"].contains($0.name.lowercased()) }) {
+        key(53)
+        if let row = lines.first(where: { $0.name.contains("849201") && $0.name.contains("Linear") }) {
+            click(row.point)
+        } else {
+            click(otp.point)
+        }
+        return nil
+    }
+    if let found = lines.last(where: { $0.name.lowercased().contains("alex") && $0.name.count < 19 && $0.point.x > otp.point.x }) {
+        return found
+    }
+    if let row = lines.first(where: { $0.name.contains("849201") && $0.name.contains("Linear") }) {
+        click(row.point)
+    }
+    return nil
 }
 let start = CGPoint(x: greeting.box.minX + 0.5, y: greeting.point.y)
 let end = CGPoint(x: greeting.box.maxX + 0.5, y: greeting.point.y)
@@ -204,29 +225,46 @@ let word = CGPoint(x: greeting.box.minX + 0.75 * greeting.box.width, y: greeting
 print("Selecting the sample greeting at \(word) in \(greeting.box).")
 
 func copiedGreeting(since previous: Int) -> Bool {
-    NSPasteboard.general.changeCount > previous
-        && NSPasteboard.general.string(forType: .string)?.lowercased().contains("alex") == true
+    for _ in 0..<5 {
+        if NSPasteboard.general.changeCount > previous
+            && NSPasteboard.general.string(forType: .string)?.lowercased().contains("alex") == true {
+            return true
+        }
+        Thread.sleep(forTimeInterval: 0.05)
+    }
+    return false
 }
 
 func selectGreeting() {
-    mouse(.mouseMoved, start)
-    mouse(.leftMouseDown, start)
-    mouse(.leftMouseDragged, word, deltaX: Int64(word.x - start.x))
-    mouse(.leftMouseDragged, end, deltaX: Int64(end.x - word.x))
-    mouse(.leftMouseUp, end)
-    let dragCopy = NSPasteboard.general.changeCount
-    key(8, flags: .maskCommand)
-    if copiedGreeting(since: dragCopy) {
-        print("Confirmed the sample greeting after the pointer drag.")
-        return
-    }
+    for attempt in 1...3 {
+        _ = app.activate(options: [.activateAllWindows])
+        if attempt > 1 {
+            Thread.sleep(forTimeInterval: 0.25)
+            click(CGPoint(x: greeting.box.minX + 2, y: greeting.point.y))
+            Thread.sleep(forTimeInterval: 0.15)
+        }
 
-    click(word, count: 2)
-    let wordCopy = NSPasteboard.general.changeCount
-    key(8, flags: .maskCommand)
-    if copiedGreeting(since: wordCopy) {
-        print("Confirmed the sample greeting after the native double-click.")
-        return
+        mouse(.mouseMoved, start)
+        mouse(.leftMouseDown, start)
+        mouse(.leftMouseDragged, word, deltaX: Int64(word.x - start.x))
+        mouse(.leftMouseDragged, end, deltaX: Int64(end.x - word.x))
+        mouse(.leftMouseUp, end)
+        Thread.sleep(forTimeInterval: 0.12)
+        let dragCopy = NSPasteboard.general.changeCount
+        key(8, flags: .maskCommand)
+        if copiedGreeting(since: dragCopy) {
+            print("Confirmed the sample greeting after the pointer drag.")
+            return
+        }
+
+        click(word, count: 2)
+        Thread.sleep(forTimeInterval: 0.12)
+        let wordCopy = NSPasteboard.general.changeCount
+        key(8, flags: .maskCommand)
+        if copiedGreeting(since: wordCopy) {
+            print("Confirmed the sample greeting after the native double-click.")
+            return
+        }
     }
     _ = capture("macos-selection-failure", desktop: true)
     fail("Neither the pointer drag nor double-click selected the synthetic greeting.")
