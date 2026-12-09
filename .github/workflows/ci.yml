@@ -85,11 +85,11 @@ jobs:
         env:
           WAFT_REQUIRE_BROWSER: "1"
         run: WAFT_QA_SCREENSHOT_DIR="$RUNNER_TEMP/waft-community-ui/text-selection" node --test --test-name-pattern '^Chromium:' tests/browser/mail-text-actions.test.mjs
-      - name: Verify mail certificate diagnostics and retry
+      - name: Verify mail certificate diagnostics and reply quoting
         env:
           WAFT_REQUIRE_BROWSER: "1"
         run: |
-          node --test --test-name-pattern '^Chromium: certificate errors' tests/browser/mail-interactions.test.mjs
+          node --test --test-name-pattern '^Chromium: (certificate errors|reply quote)' tests/browser/mail-interactions.test.mjs
       - name: Verify unread navigation and reply indicators
         shell: bash
         env:

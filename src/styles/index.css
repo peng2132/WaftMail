@@ -466,6 +466,63 @@ body.waftmail-resizing iframe {
   user-select: text;
 }
 
+[data-has-reply-quote] .tiptap.ProseMirror {
+  min-height: 140px;
+}
+
+.waftmail-reply-quote-preview p {
+  margin: 0.35em 0;
+}
+
+.waftmail-reply-quote-preview blockquote {
+  border-left: 2px solid var(--waftmail-border-strong);
+  padding-left: 10px;
+  color: var(--waftmail-ink-3);
+  margin: 6px 0;
+}
+
+.waftmail-reply-quote-preview ul {
+  list-style: disc;
+  padding-left: 18px;
+}
+
+.waftmail-reply-quote-preview ol {
+  list-style: decimal;
+  padding-left: 18px;
+}
+
+.waftmail-reply-quote-preview pre,
+.waftmail-reply-quote-preview code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+}
+
+.waftmail-reply-quote-preview pre {
+  overflow-x: auto;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--waftmail-wash);
+}
+
+.waftmail-reply-quote-preview a {
+  color: var(--waftmail-accent-text);
+  text-decoration: underline;
+}
+
+.waftmail-reply-quote-preview table {
+  border-collapse: collapse;
+  max-width: 100%;
+  margin: 6px 0;
+}
+
+.waftmail-reply-quote-preview th,
+.waftmail-reply-quote-preview td {
+  border: 1px solid var(--waftmail-border-subtle);
+  padding: 4px 8px;
+  text-align: left;
+  vertical-align: top;
+}
+
 .tiptap.ProseMirror p.is-editor-empty:first-child::before {
   content: attr(data-placeholder);
   float: left;

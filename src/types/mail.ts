@@ -255,6 +255,12 @@ export interface ComposeRequest {
   attachments: ComposeAttachment[];
 }
 
+export interface QuotedReply {
+  attribution: string;
+  html: string;
+  text: string;
+}
+
 /** A message being written: what a compose window opens with. */
 export interface ComposeDraft {
   attachments: ComposeAttachment[];
@@ -266,6 +272,7 @@ export interface ComposeDraft {
   bcc: string[];
   subject: string;
   htmlBody: string;
+  quotedReply?: QuotedReply | null;
   inReplyTo?: string | null;
   references?: string | null;
   threadId?: string | null;
