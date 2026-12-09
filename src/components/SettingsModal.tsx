@@ -1504,10 +1504,12 @@ export function SettingsModal({ updater }: { updater: DesktopUpdater }) {
 
                           <div className="px-4 py-3.5 space-y-3">
                             <div className="space-y-1">
-                              <label className="text-[11.5px] text-[var(--waftmail-ink-3)]">
+                              <label htmlFor="assistant-api-address" className="text-[11.5px] text-[var(--waftmail-ink-3)]">
                                 {uiText("API 基础地址")}
                               </label>
                               <input
+                                id="assistant-api-address"
+                                aria-describedby={aiPreset === "custom" || aiPreset === "ollama" ? "assistant-api-address-hint" : undefined}
                                 value={aiBaseUrl}
                                 onChange={(e) => setAiBaseUrl(e.target.value)}
                                 onBlur={() => {
@@ -1516,6 +1518,11 @@ export function SettingsModal({ updater }: { updater: DesktopUpdater }) {
                                 placeholder="https://api.deepseek.com/v1"
                                 className="w-full h-8 rounded-[8px] border border-[var(--waftmail-border)] bg-[var(--waftmail-settings-bg)] px-2.5 text-[12.5px] text-[var(--waftmail-ink)] outline-none focus:border-[var(--waftmail-accent)]"
                               />
+                              {(aiPreset === "custom" || aiPreset === "ollama") && (
+                                <p id="assistant-api-address-hint" className="text-[11px] leading-snug text-[var(--waftmail-ink-3)]">
+                                  {uiText("本机模型可用 HTTP（例如 {0}），局域网和远程模型需用 HTTPS。", "http://localhost:11434/v1")}
+                                </p>
+                              )}
                             </div>
 
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

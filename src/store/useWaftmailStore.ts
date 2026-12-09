@@ -1450,6 +1450,7 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
       ? `<br/><br/><div style="color:#6e6e73;font-size:13px;">${escapeText(acc.signature).replace(/\n/g, "<br/>")}</div>`
       : "";
     const mode = partial?.mode ?? (partial?.inReplyTo != null ? "reply" : "new");
+    const newReply = (mode === "reply" || mode === "replyAll") && !partial?.draftId;
     const draft: ComposeDraft = {
       attachments: partial?.attachments ?? [],
       mode,
@@ -1459,7 +1460,7 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
       cc: partial?.cc ?? [],
       bcc: partial?.bcc ?? [],
       subject: partial?.subject ?? "",
-      htmlBody: partial?.htmlBody ?? sigHtml,
+      htmlBody: newReply ? (partial?.htmlBody ?? "") + sigHtml : partial?.htmlBody ?? sigHtml,
       inReplyTo: partial?.inReplyTo ?? null,
       references: partial?.references ?? null,
       threadId: partial?.threadId ?? null,

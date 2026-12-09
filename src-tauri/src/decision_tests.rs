@@ -623,6 +623,7 @@ fn a_known_service_keeps_its_own_address_and_a_custom_one_must_be_safe() {
     let custom = decision_config_from(&request("custom", " https://llm.example.invalid/v1 ", "systemone")).unwrap();
     assert_eq!((custom.base_url.as_str(), custom.protocol.as_str()), ("https://llm.example.invalid/v1", "systemone"));
     assert_eq!(decision_config_from(&request("custom", "http://127.0.0.1:11434/v1", "anything")).unwrap().protocol, "chat");
+    assert!(decision_config_from(&request("custom", "http://192.168.1.20:11434/v1", "chat")).is_err());
     assert!(decision_config_from(&request("custom", "http://llm.example.invalid/v1", "chat")).is_err());
     assert!(decision_config_from(&request("somewhere", "https://llm.example.invalid/v1", "chat")).is_err());
     // The same for a custom service: no address yet, nothing asked.

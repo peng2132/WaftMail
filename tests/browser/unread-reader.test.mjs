@@ -59,6 +59,19 @@ for (const engine of availableEngines()) {
           + replied + ".getBoundingClientRect().right, innerWidth]");
         assert.ok(badgeBounds[0] > 0 && badgeBounds[1] <= badgeBounds[2]);
         await capture("reply-status-reader");
+        if (width === 1250) {
+          for (const mode of ["reply", "replyAll"]) {
+            await read("fixture.reply(" + JSON.stringify(mode) + "); void 0");
+            await until("fixture.latestDraft()?.mode === " + JSON.stringify(mode));
+            const draft = await read("fixture.latestDraft()");
+            assert.equal(draft.mode, mode);
+            assert.equal(draft.accountId, "unread-fixture");
+            assert.deepEqual(draft.to, ["sender@example.test"]);
+            assert.equal(draft.htmlBody.split("Regards, &lt;Fixture&gt;").length, 2);
+          }
+          const reopened = await read("fixture.reopenReply()");
+          assert.equal(reopened.htmlBody, "<p>Edited reply</p>");
+        }
         if (width === 740) await read("fixture.goBack(); void 0");
         await until("!!fixture.mailRow(2)");
         await read("fixture.clickLetter(2); void 0");

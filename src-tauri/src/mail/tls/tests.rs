@@ -211,10 +211,18 @@ async fn serve(
                     .any(|line| line == "Subject: Fixture message"));
                 assert!(received.iter().any(|line| line == "Fixture body."));
                 reply(&mut peer, "250 2.0.0 accepted\r\n").await;
+                exchange(&mut peer, "QUIT", "221 goodbye\r\n").await;
             } else {
-                exchange(&mut peer, "NOOP", "250 OK\r\n").await;
+                // Some submission servers can authenticate and send even though NOOP fails.
+                // Respond as such so the verifier result, not the fixture, exposes the regression.
+                let mut command = read_line(&mut peer).await;
+                if command == "NOOP" {
+                    reply(&mut peer, "502 5.5.1 NOOP not implemented\r\n").await;
+                    command = read_line(&mut peer).await;
+                }
+                assert_eq!(command, "QUIT");
+                reply(&mut peer, "221 goodbye\r\n").await;
             }
-            exchange(&mut peer, "QUIT", "221 goodbye\r\n").await;
         }
     }
 }

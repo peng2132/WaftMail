@@ -4,13 +4,15 @@ import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { App } from "@/App";
 import { useWaftmailStore } from "@/store/useWaftmailStore";
-import type { ThreadDetail } from "@/types/mail";
+import type { ComposeDraft, ThreadDetail } from "@/types/mail";
+import type { ReplyMode } from "@/lib/reply";
 
 const account = { id: "unread-fixture", email: "reader@example.test", provider: "demo",
-  displayName: "Fixture", color: "#397afb", unreadCount: 3 };
+  displayName: "Fixture", color: "#397afb", unreadCount: 3, signature: "Regards, <Fixture>" };
 const sender = { name: "Fixture sender", email: "sender@example.test" };
 const letters = new Map<string, ThreadDetail>();
 const marked: string[] = [];
+const drafts: ComposeDraft[] = [];
 const subjects = ["Unread sample Alpha", "Unread sample Bravo", "Unread sample Charlie"];
 
 function letter(index: number): ThreadDetail {
@@ -35,6 +37,11 @@ function letter(index: number): ThreadDetail {
 }
 
 export function mount() {
+  // The blank browser-test page lacks secure-context APIs available in the desktop WebView.
+  let draftSequence = 0;
+  if (!crypto.randomUUID) {
+    Object.defineProperty(crypto, "randomUUID", { value: () => `fixture-draft-${++draftSequence}` });
+  }
   try {
     localStorage.setItem("waftmail.firstRun.intro", "1");
     localStorage.setItem("waftmail.firstRun.tour", "1");
@@ -52,6 +59,9 @@ export function mount() {
           .filter(summary => !(args as { onlyUnread: boolean }).onlyUnread || summary.isUnread);
       case "get_thread_detail":
         return letters.get((args as { threadId: string }).threadId) ?? null;
+      case "open_compose_window":
+        drafts.push((args as { draft: ComposeDraft }).draft);
+        return null;
       case "mutate_threads": {
         const { req } = args as { req: { threadIds: string[]; action: string } };
         if (req.action !== "read") throw new Error("Expected a mark-read operation");
@@ -91,6 +101,21 @@ export function clickLetter(index: number) {
 
 export function goBack() {
   void useWaftmailStore.getState().selectThread(null);
+}
+
+export function reply(mode: ReplyMode) {
+  const store = useWaftmailStore.getState();
+  void store.openReply(letters.get("1")!.messages[0], mode);
+}
+
+export function latestDraft() {
+  return drafts.at(-1);
+}
+
+export function reopenReply() {
+  const draft = drafts.at(-1)!;
+  useWaftmailStore.getState().openCompose({ ...draft, htmlBody: "<p>Edited reply</p>" });
+  return drafts.at(-1);
 }
 
 export function state() {
