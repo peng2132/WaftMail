@@ -2,7 +2,10 @@ use reqwest::{
     header::{ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH},
     Client, Method, RequestBuilder, Response, StatusCode, Url,
 };
+use std::sync::OnceLock;
 use std::time::Duration;
+
+static DAV_CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
 
 use super::crypto::MAX_FILE;
 
@@ -24,6 +27,11 @@ pub(super) struct Dav {
 pub(super) struct RemoteFile {
     pub etag: Option<String>,
     pub blob: Vec<u8>,
+}
+
+pub(super) enum ConditionalRead {
+    NotModified,
+    Fresh(Option<RemoteFile>),
 }
 
 pub(super) fn endpoint(raw: &str) -> Result<Url, String> {
@@ -55,14 +63,20 @@ impl Dav {
     }
 
     fn for_file(collection: Url, file: &str) -> Result<Self, String> {
-        let client = Client::builder()
-            .https_only(!cfg!(test))
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(8))
-            .timeout(Duration::from_secs(20))
-            .no_gzip()
-            .build()
-            .map_err(|_| CONNECTION_ERROR)?;
+        let client = DAV_CLIENT
+            .get_or_init(|| {
+                Client::builder()
+                    .https_only(!cfg!(test))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .connect_timeout(Duration::from_secs(8))
+                    .timeout(Duration::from_secs(20))
+                    .no_gzip()
+                    .build()
+                    .map_err(|_| CONNECTION_ERROR.to_string())
+            })
+            .as_ref()
+            .map_err(Clone::clone)?
+            .clone();
         let file = collection.join(file).map_err(|_| "WebDAV 地址无效")?;
         Ok(Self {
             client,
@@ -178,14 +192,39 @@ impl Dav {
         user: &str,
         password: &str,
     ) -> Result<Option<RemoteFile>, String> {
-        let request = self
+        match self.read_with_etag(user, password, None).await? {
+            ConditionalRead::Fresh(file) => Ok(file),
+            ConditionalRead::NotModified => Ok(None),
+        }
+    }
+
+    pub(super) async fn read_if_changed(
+        &self,
+        user: &str,
+        password: &str,
+        cached_etag: &str,
+    ) -> Result<ConditionalRead, String> {
+        self.read_with_etag(user, password, Some(cached_etag)).await
+    }
+
+    async fn read_with_etag(
+        &self,
+        user: &str,
+        password: &str,
+        cached_etag: Option<&str>,
+    ) -> Result<ConditionalRead, String> {
+        let mut request = self
             .client
             .get(self.file.clone())
             .header(ACCEPT_ENCODING, "identity")
             .header(CACHE_CONTROL, "no-cache");
+        if let Some(tag) = cached_etag {
+            request = request.header(IF_NONE_MATCH, tag);
+        }
         let mut response = Self::send(request, user, password).await?;
         match response.status() {
-            StatusCode::NOT_FOUND => return Ok(None),
+            StatusCode::NOT_MODIFIED => return Ok(ConditionalRead::NotModified),
+            StatusCode::NOT_FOUND => return Ok(ConditionalRead::Fresh(None)),
             StatusCode::OK => {}
             _ => return Err("无法读取 WebDAV 同步文件".into()),
         }
@@ -209,7 +248,7 @@ impl Dav {
             }
             blob.extend_from_slice(&chunk);
         }
-        Ok(Some(RemoteFile { etag, blob }))
+        Ok(ConditionalRead::Fresh(Some(RemoteFile { etag, blob })))
     }
 
     // False means another writer won.

@@ -305,30 +305,66 @@ fn addr_or_header_str(val: &mail_parser::HeaderValue<'_>) -> String {
 }
 
 fn build_snippet(text: &str, html: &str) -> String {
-    let source = if !text.trim().is_empty() {
-        text.to_string()
+    fn push_char(
+        out: &mut String,
+        chars_emitted: &mut usize,
+        pending_space: &mut bool,
+        c: char,
+    ) -> bool {
+        if c.is_whitespace() {
+            if !out.is_empty() {
+                *pending_space = true;
+            }
+            return true;
+        }
+        if *pending_space {
+            out.push(' ');
+            *chars_emitted += 1;
+            *pending_space = false;
+            if *chars_emitted >= 160 {
+                return false;
+            }
+        }
+        out.push(c);
+        *chars_emitted += 1;
+        *chars_emitted < 160
+    }
+
+    let mut out = String::with_capacity(256);
+    let mut chars_emitted = 0usize;
+    let mut pending_space = false;
+
+    if !text.trim().is_empty() {
+        for c in text.chars() {
+            if !push_char(&mut out, &mut chars_emitted, &mut pending_space, c) {
+                break;
+            }
+        }
     } else {
-        let mut out = String::new();
         let mut in_tag = false;
         for c in html.chars() {
             match c {
                 '<' => in_tag = true,
                 '>' => {
                     in_tag = false;
-                    out.push(' ');
+                    if !push_char(&mut out, &mut chars_emitted, &mut pending_space, ' ') {
+                        break;
+                    }
                 }
-                _ if !in_tag => out.push(c),
+                _ if !in_tag => {
+                    if !push_char(&mut out, &mut chars_emitted, &mut pending_space, c) {
+                        break;
+                    }
+                }
                 _ => {}
             }
         }
-        out
-    };
-    let normalized = source.split_whitespace().collect::<Vec<_>>().join(" ");
-    let clipped: String = normalized.chars().take(160).collect();
-    if clipped.is_empty() {
+    }
+
+    if out.is_empty() {
         "(无正文)".into()
     } else {
-        clipped
+        out
     }
 }
 
@@ -336,4 +372,55 @@ fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+#[cfg(test)]
+mod snippet_tests {
+    use super::build_snippet;
+
+    fn legacy_build_snippet(text: &str, html: &str) -> String {
+        let source = if !text.trim().is_empty() {
+            text.to_string()
+        } else {
+            let mut out = String::new();
+            let mut in_tag = false;
+            for c in html.chars() {
+                match c {
+                    '<' => in_tag = true,
+                    '>' => {
+                        in_tag = false;
+                        out.push(' ');
+                    }
+                    _ if !in_tag => out.push(c),
+                    _ => {}
+                }
+            }
+            out
+        };
+        let normalized = source.split_whitespace().collect::<Vec<_>>().join(" ");
+        let clipped: String = normalized.chars().take(160).collect();
+        if clipped.is_empty() {
+            "(无正文)".into()
+        } else {
+            clipped
+        }
+    }
+
+    #[test]
+    fn streaming_snippet_matches_legacy_across_edge_cases() {
+        let long_cjk = "中文测试内容".repeat(40);
+        let boundary_space = format!("{} next", "a".repeat(159));
+        let cases = [
+            ("", ""),
+            ("   \n\t  ", "<div><br><p>  </p></div>"),
+            ("  hello \n\t world  ", "<p>ignored</p>"),
+            ("", "<html><body><h1>标题</h1><p>第一段\n\n  第二段\t第三段</p></body></html>"),
+            (&long_cjk, ""),
+            (&boundary_space, ""),
+            ("", &format!("<p>{}</p><p>尾词</p>", "字".repeat(159))),
+        ];
+        for (text, html) in cases {
+            assert_eq!(build_snippet(text, html), legacy_build_snippet(text, html));
+        }
+    }
 }

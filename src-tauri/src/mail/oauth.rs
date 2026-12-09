@@ -403,6 +403,7 @@ pub async fn ensure_fresh_access_token(
             None
         };
         if refresh_requires_reauthorization(status, oauth_error.as_ref().map(|e| e.error.as_str())) {
+            crate::credentials::invalidate_account_secret(account_id);
             db.set_account_reauth(account_id, true)?;
             return Err(format!("OAuth 授权已失效 (HTTP {status})，请在设置中重新授权"));
         }

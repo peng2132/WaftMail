@@ -184,9 +184,33 @@ public static class WaftWindowFrame {
     Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 public static class WaftTray {
+    public delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr hwnd, StringBuilder text, int maxCount);
+    [DllImport("user32.dll")] public static extern int GetWindowLongW(IntPtr hwnd, int index);
+    public static IntPtr FindVisibleMainWindow(uint pid) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((hwnd, lParam) => {
+            uint owner = 0;
+            GetWindowThreadProcessId(hwnd, out owner);
+            if (owner != pid || !IsWindowVisible(hwnd)) return true;
+            // tauri-plugin-single-instance creates a 0x0 WS_VISIBLE | WS_EX_TOOLWINDOW IPC helper.
+            if ((GetWindowLongW(hwnd, -20) & 0x00000080) != 0) return true;
+            var title = new StringBuilder(64);
+            GetWindowTextW(hwnd, title, title.Capacity);
+            if (title.ToString() == "Waft") {
+                found = hwnd;
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
 }
 '@
     $app.Refresh()
@@ -198,6 +222,14 @@ public static class WaftTray {
     if ($app.HasExited) { throw 'Closing the window quit Waft instead of keeping it in the tray.' }
     if ([WaftTray]::IsWindowVisible($mainWindow)) { throw 'The main window is still visible after it was closed.' }
     Write-Host 'Closing the window hid it and kept Waft running in the tray.'
+    $secondMin = Start-Process -FilePath $binary -ArgumentList '--minimized' -PassThru
+    if (!$secondMin.WaitForExit(30000)) {
+        $secondMin.Kill()
+        throw 'A duplicate --minimized launch kept running instead of handing over.'
+    }
+    if ([WaftTray]::IsWindowVisible($mainWindow)) {
+        throw 'A duplicate --minimized launch unhid the background window.'
+    }
     $second = Start-Process -FilePath $binary -PassThru
     if (!$second.WaitForExit(30000)) {
         $second.Kill()
@@ -211,6 +243,84 @@ public static class WaftTray {
     $app.Refresh()
     if ($app.HasExited) { throw 'The running Waft exited when it was launched again.' }
     Write-Host 'Launching Waft again showed the running window; no second copy stayed open.'
+
+    if ($VisualDirectory) {
+        $regHelper = @'
+const port = process.argv[2];
+const launchAtLogin = process.argv[3] === "true";
+const startMinimized = process.argv[4] === "true";
+const targets = await (await fetch("http://127.0.0.1:" + port + "/json/list")).json();
+const page = targets.find((t) => t.type === "page" && /^(?:https?:\/\/tauri\.localhost(?:\/|$)|tauri:)/.test(t.url));
+const socket = new WebSocket(page.webSocketDebuggerUrl);
+await new Promise((res, rej) => { socket.addEventListener("open", res, { once: true }); socket.addEventListener("error", rej, { once: true }); });
+socket.send(JSON.stringify({
+  id: 1,
+  method: "Runtime.evaluate",
+  params: {
+    awaitPromise: true,
+    returnByValue: true,
+    expression: `(async () => {
+      const ipc = window.__TAURI_INTERNALS__;
+      const cur = await ipc.invoke("get_settings");
+      await ipc.invoke("save_settings", { settings: { ...cur, launchAtLogin: ${launchAtLogin}, startMinimized: ${startMinimized} } });
+      return true;
+    })()`,
+  },
+}));
+const msg = await new Promise((res) => socket.addEventListener("message", (e) => res(JSON.parse(e.data)), { once: true }));
+socket.close();
+if (msg.result?.exceptionDetails) { throw new Error(JSON.stringify(msg.result.exceptionDetails)); }
+'@
+        $regScript = Join-Path ([IO.Path]::GetTempPath()) 'waft-reg-autostart.mjs'
+        Set-Content -LiteralPath $regScript -Value $regHelper -Encoding UTF8
+        try {
+            node $regScript $port true true
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to enable launchAtLogin via installed WebView.' }
+            $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+            $expectedCmd = "`"$binary`" --minimized"
+            $actualCmd = Get-ItemPropertyValue -LiteralPath $runKey -Name 'Waft' -ErrorAction Stop
+            if ($actualCmd -ne $expectedCmd) {
+                throw "Expected Run registry entry '$expectedCmd', found '$actualCmd'."
+            }
+            Write-Host "Verified Windows autostart registry entry: $actualCmd"
+            node $regScript $port false false
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to disable launchAtLogin via installed WebView.' }
+            $afterDisable = (Get-Item -LiteralPath $runKey).GetValue('Waft', $null)
+            if ($null -ne $afterDisable) {
+                throw "Expected Waft Run registry entry to be removed, still found '$afterDisable'."
+            }
+        } finally {
+            Remove-Item -LiteralPath $regScript -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    # Verify cold `--minimized` launch stays alive in tray with no visible window until opened.
+    $app.Kill()
+    $app.WaitForExit()
+    $minLaunch = @{ FilePath = $binary; ArgumentList = '--minimized'; PassThru = $true }
+    $app = Start-Process @minLaunch
+    Start-Sleep -Seconds 4
+    $app.Refresh()
+    if ($app.HasExited) {
+        throw "Waft exited during --minimized launch (exit code $($app.ExitCode))."
+    }
+    if ([WaftTray]::FindVisibleMainWindow([uint32]$app.Id) -ne [IntPtr]::Zero) {
+        throw 'Cold --minimized launch opened a visible main window.'
+    }
+    Write-Host 'Verified cold --minimized launch stayed hidden in tray.'
+    $wake = Start-Process -FilePath $binary -PassThru
+    if (!$wake.WaitForExit(30000)) {
+        $wake.Kill()
+        throw 'Normal launch did not hand over to the --minimized instance.'
+    }
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while ([WaftTray]::FindVisibleMainWindow([uint32]$app.Id) -eq [IntPtr]::Zero -and $timer.Elapsed.TotalSeconds -lt 15) {
+        Start-Sleep -Milliseconds 250
+    }
+    if ([WaftTray]::FindVisibleMainWindow([uint32]$app.Id) -eq [IntPtr]::Zero) {
+        throw 'Normal launch did not reveal the --minimized background instance.'
+    }
+    Write-Host 'Verified normal launch wakes the --minimized background Waft window.'
 }
 finally {
     if ($null -ne $browserPolicy) {

@@ -99,7 +99,7 @@ impl Database {
     pub fn triage_candidates(&self, limit: i64, automatic_since: Option<i64>) -> Result<Vec<TriageSource>, String> {
         let conn = self.read.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "WITH recent AS (
                    SELECT id, last_date FROM threads
                    WHERE in_inbox=1 AND is_trash=0 AND is_spam=0
@@ -230,7 +230,7 @@ impl Database {
             )
             .map_err(|e| e.to_string())?;
         let mut stmt = conn
-            .prepare(&format!(
+            .prepare_cached(&format!(
                 "SELECT triage_category, count(*) FROM threads
                  WHERE {scope} AND triage_category IS NOT NULL GROUP BY triage_category"
             ))

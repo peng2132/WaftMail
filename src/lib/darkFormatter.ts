@@ -129,8 +129,29 @@ export function rgbToHsl(r: number, g: number, b: number): [number, number, numb
   return [h, s, l];
 }
 
+const COLOR_CACHE_LIMIT = 512;
+const parsedColorCache = new Map<string, Rgba | null>();
+const darkenedBgCache = new Map<string, Rgba>();
+const liftedFgCache = new Map<string, Rgba>();
+
+function setBoundedCache<V>(cache: Map<string, V>, key: string, value: V) {
+  if (cache.size >= COLOR_CACHE_LIMIT) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, value);
+}
+
 export function parseCssColor(raw: string): Rgba | null {
   const s = raw.trim().toLowerCase();
+  const cached = parsedColorCache.get(s);
+  if (cached !== undefined) return cached ? { ...cached } : null;
+  const parsed = parseCssColorImpl(s);
+  setBoundedCache(parsedColorCache, s, parsed);
+  return parsed ? { ...parsed } : null;
+}
+
+function parseCssColorImpl(s: string): Rgba | null {
   if (!s || s === "transparent" || s === "inherit" || s === "initial" || s === "currentcolor") {
     if (s === "transparent") return { r: 0, g: 0, b: 0, a: 0 };
     return null;
@@ -291,6 +312,15 @@ function formatCssColor(c: Rgba): string {
  * Softly darkens a light background surface while keeping brand hue.
  */
 export function darkenLightBackground(bg: Rgba): Rgba {
+  const key = `${bg.r},${bg.g},${bg.b},${bg.a}`;
+  const cached = darkenedBgCache.get(key);
+  if (cached) return { ...cached };
+  const result = darkenLightBackgroundImpl(bg);
+  setBoundedCache(darkenedBgCache, key, result);
+  return { ...result };
+}
+
+function darkenLightBackgroundImpl(bg: Rgba): Rgba {
   if (bg.a <= 0.12) return bg;
   const lum = relativeLuminance(bg);
   if (lum <= 0.28) return bg;
@@ -306,6 +336,19 @@ export function darkenLightBackground(bg: Rgba): Rgba {
  * hue identity (or keeping high-contrast white/light text untouched on dark/colored badges).
  */
 export function liftForegroundForBackground(
+  fg: Rgba,
+  effBg: Rgba,
+  minContrast?: number
+): Rgba {
+  const key = `${fg.r},${fg.g},${fg.b},${fg.a}|${effBg.r},${effBg.g},${effBg.b},${effBg.a}|${minContrast ?? ""}`;
+  const cached = liftedFgCache.get(key);
+  if (cached) return { ...cached };
+  const result = liftForegroundForBackgroundImpl(fg, effBg, minContrast);
+  setBoundedCache(liftedFgCache, key, result);
+  return { ...result };
+}
+
+function liftForegroundForBackgroundImpl(
   fg: Rgba,
   effBg: Rgba,
   minContrast?: number

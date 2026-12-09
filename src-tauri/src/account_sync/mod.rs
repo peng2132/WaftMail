@@ -288,6 +288,7 @@ pub(crate) struct WebDavSync {
     gate: Mutex<()>,
     pending: SyncMutex<Option<Prepared>>,
     issue: SyncMutex<Option<String>>,
+    last_etag: SyncMutex<Option<(String, String)>>,
     credentials: vault::Session,
 }
 
@@ -451,9 +452,56 @@ async fn run_connected(
         connection.verified_writes = true;
     }
     for _ in 0..2 {
-        let remote = dav.read(&connection.username, &secret.password).await?;
-        let snapshot = read_snapshot(remote.as_ref(), &secret, &previous.salt, Some(&previous))?;
         let local = db.account_sync_local()?;
+        let cached_etag = (!review).then(|| {
+            sync.last_etag
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .as_ref()
+                .filter(|(url, _)| url == &connection.url)
+                .map(|(_, tag)| tag.clone())
+        }).flatten();
+        let (remote, snapshot) = match cached_etag {
+            Some(ref tag) => match dav
+                .read_if_changed(&connection.username, &secret.password, tag)
+                .await?
+            {
+                dav::ConditionalRead::NotModified => {
+                    let local_profiles: Profiles = local
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.profile.clone()))
+                        .collect();
+                    if local_profiles == previous.local {
+                        (None, previous.remote.clone())
+                    } else {
+                        let remote = dav.read(&connection.username, &secret.password).await?;
+                        if let Some(etag) = remote.as_ref().and_then(|f| f.etag.clone()) {
+                            *sync.last_etag.lock().unwrap_or_else(|err| err.into_inner()) =
+                                Some((connection.url.clone(), etag));
+                        }
+                        let snapshot = read_snapshot(remote.as_ref(), &secret, &previous.salt, Some(&previous))?;
+                        (remote, snapshot)
+                    }
+                }
+                dav::ConditionalRead::Fresh(remote) => {
+                    if let Some(etag) = remote.as_ref().and_then(|f| f.etag.clone()) {
+                        *sync.last_etag.lock().unwrap_or_else(|err| err.into_inner()) =
+                            Some((connection.url.clone(), etag));
+                    }
+                    let snapshot = read_snapshot(remote.as_ref(), &secret, &previous.salt, Some(&previous))?;
+                    (remote, snapshot)
+                }
+            },
+            None => {
+                let remote = dav.read(&connection.username, &secret.password).await?;
+                if let Some(etag) = remote.as_ref().and_then(|f| f.etag.clone()) {
+                    *sync.last_etag.lock().unwrap_or_else(|err| err.into_inner()) =
+                        Some((connection.url.clone(), etag));
+                }
+                let snapshot = read_snapshot(remote.as_ref(), &secret, &previous.salt, Some(&previous))?;
+                (remote, snapshot)
+            }
+        };
         let plan = plan::build(Some(&previous), &local, &snapshot.profiles, &Choices::new());
         let prepared = Prepared {
             token: Uuid::new_v4().to_string(),
@@ -476,6 +524,7 @@ async fn run_connected(
             let _ = app.emit(EVENT, changed);
             return Ok(None);
         }
+        *sync.last_etag.lock().unwrap_or_else(|err| err.into_inner()) = None;
         secret = prepared.secret;
     }
     Err(dav::REMOTE_CHANGED.into())

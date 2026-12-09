@@ -735,7 +735,7 @@ export const MessageList = memo(function MessageList() {
 
   useEffect(() => {
     virtualizer.measure();
-  }, [virtualizer, isCompact, rows]);
+  }, [virtualizer, isCompact]);
 
   // Follow the selection (keyboard navigation), but never pull the list back to it when
   // the data merely refreshes while the user has scrolled elsewhere.

@@ -1,5 +1,5 @@
 import { uiDiagnostic, uiText, useUiLanguage } from "@/i18n";
-import { Fragment, useEffect, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import * as Popover from "@radix-ui/react-popover";
 import * as ContextMenu from "@radix-ui/react-context-menu";
@@ -29,7 +29,7 @@ import {
   EyeOff,
   ListTodo,
 } from "lucide-react";
-import { SIDEBAR_WIDTH, useWaftmailSelect } from "@/store/useWaftmailStore";
+import { SIDEBAR_WIDTH, useWaftmailSelect, useWaftmailStore } from "@/store/useWaftmailStore";
 import { AccountIcon } from "@/components/ProviderIcon";
 import { PressButton } from "@/components/motion/PressButton";
 import { PRIMARY_MODIFIER } from "@/components/KeyCap";
@@ -97,7 +97,6 @@ export function Sidebar({ updater }: { updater: DesktopUpdater }) {
     setSettingsOpen,
     openCompose,
     settings,
-    syncStatus,
     updateSettings,
     refreshAll,
   } = useWaftmailSelect(
@@ -116,9 +115,19 @@ export function Sidebar({ updater }: { updater: DesktopUpdater }) {
     "setSettingsOpen",
     "openCompose",
     "settings",
-    "syncStatus",
     "updateSettings",
     "refreshAll"
+  );
+  const syncingIdsKey = useWaftmailStore((s) =>
+    Object.values(s.syncStatus)
+      .filter((st) => st.state === "syncing")
+      .map((st) => st.accountId)
+      .sort()
+      .join("\n")
+  );
+  const syncingIds = useMemo(
+    () => new Set(syncingIdsKey ? syncingIdsKey.split("\n") : []),
+    [syncingIdsKey]
   );
   const showTodos = viewMode === "todos";
 
@@ -516,7 +525,7 @@ export function Sidebar({ updater }: { updater: DesktopUpdater }) {
                 <div key={group}>
                   {group && <div className="truncate px-2.5 pb-0.5 pt-2 text-[10.5px] font-semibold text-[var(--waftmail-ink-3)]" title={group}>{group}</div>}
                   {members.map((acc) => {
-                const st = syncStatus[acc.id];
+                const isAccountSyncing = syncingIds.has(acc.id);
                 return (
                   <button
                     key={acc.id}
@@ -539,7 +548,7 @@ export function Sidebar({ updater }: { updater: DesktopUpdater }) {
                         {acc.needsReauth && (
                           <span className="w-1.5 h-1.5 rounded-full bg-[var(--waftmail-amber)] shrink-0" title={uiText("需要重新授权")} />
                         )}
-                        {st?.state === "syncing" && (
+                        {isAccountSyncing && (
                           <span className="w-1.5 h-1.5 rounded-full bg-[var(--waftmail-accent)] animate-pulse shrink-0" />
                         )}
                       </div>

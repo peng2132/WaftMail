@@ -1,5 +1,5 @@
 use std::error::Error;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio_rustls::TlsConnector;
 
 #[cfg(test)]
@@ -7,7 +7,9 @@ mod tests;
 #[cfg(windows)]
 mod windows;
 
-pub(crate) fn connector() -> Result<TlsConnector, String> {
+static CLIENT_CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+
+fn build_client_config() -> Result<Arc<rustls::ClientConfig>, String> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
@@ -28,7 +30,15 @@ pub(crate) fn connector() -> Result<TlsConnector, String> {
         config.with_root_certificates(root_store)
     };
 
-    Ok(TlsConnector::from(Arc::new(config.with_no_client_auth())))
+    Ok(Arc::new(config.with_no_client_auth()))
+}
+
+pub(crate) fn connector() -> Result<TlsConnector, String> {
+    let config = CLIENT_CONFIG
+        .get_or_init(build_client_config)
+        .as_ref()
+        .map_err(Clone::clone)?;
+    Ok(TlsConnector::from(Arc::clone(config)))
 }
 
 pub(crate) fn connection_error(

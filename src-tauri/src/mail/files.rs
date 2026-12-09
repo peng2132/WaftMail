@@ -1,7 +1,7 @@
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, OpenOptions},
-    io::{self, Read},
+    fs::{self, File, OpenOptions},
+    io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -71,6 +71,114 @@ pub fn write_new(dir: &Path, name: &str, mut source: impl Read) -> io::Result<Pa
     Err(io::Error::other("无法生成唯一文件名"))
 }
 
+/// Writes an attachment stream into a temporary `.waft-part-*` file under `dir` and
+/// atomically promotes it to a collision-free final filename on [`Self::finalize`].
+/// If dropped without calling [`Self::finalize`], the temporary file is deleted.
+pub struct StreamingNewFile {
+    dir: PathBuf,
+    temp_path: PathBuf,
+    writer: Option<BufWriter<File>>,
+    finalized: bool,
+}
+
+impl StreamingNewFile {
+    pub fn create(dir: &Path) -> io::Result<Self> {
+        fs::create_dir_all(dir)?;
+        let token = uuid::Uuid::new_v4().as_hyphenated().to_string();
+        let temp_path = dir.join(format!(".waft-part-{token}"));
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            temp_path,
+            writer: Some(BufWriter::with_capacity(64 * 1024, file)),
+            finalized: false,
+        })
+    }
+
+    pub fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let writer = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| io::Error::other("附件临时写入器已关闭"))?;
+        writer.write_all(bytes)
+    }
+
+    pub fn finalize(mut self, name: &str) -> io::Result<PathBuf> {
+        let mut writer = self
+            .writer
+            .take()
+            .ok_or_else(|| io::Error::other("附件临时写入器已关闭"))?;
+        writer.flush()?;
+        let file = writer.into_inner().map_err(|e| e.into_error())?;
+        file.sync_all()?;
+        drop(file);
+
+        let safe = filename(name);
+        let base = Path::new(&safe);
+        let stem = base
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("attachment");
+        let ext = base
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| format!(".{s}"))
+            .unwrap_or_default();
+
+        for seq in 0_u32.. {
+            let target = self.dir.join(if seq == 0 {
+                safe.clone()
+            } else {
+                format!("{stem} ({seq}){ext}")
+            });
+            match fs::hard_link(&self.temp_path, &target) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&self.temp_path);
+                    self.finalized = true;
+                    return Ok(target);
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                    // Fallback for filesystems without hard links: copy into a newly created file.
+                    let dest = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&target);
+                    match dest {
+                        Ok(mut out) => {
+                            let mut src = File::open(&self.temp_path)?;
+                            if let Err(err) = io::copy(&mut src, &mut out).and_then(|_| out.sync_all()) {
+                                drop(out);
+                                let _ = fs::remove_file(&target);
+                                return Err(err);
+                            }
+                            let _ = fs::remove_file(&self.temp_path);
+                            self.finalized = true;
+                            return Ok(target);
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                        Err(err) => return Err(err),
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::other("无法生成唯一文件名"))
+    }
+}
+
+impl Drop for StreamingNewFile {
+    fn drop(&mut self) {
+        if !self.finalized {
+            self.writer.take();
+            let _ = fs::remove_file(&self.temp_path);
+        }
+    }
+}
+
 // ---- Staged compose attachments -------------------------------------------------------
 //
 // A file picked in the compose window is written here once and referred to by a token from
@@ -138,6 +246,18 @@ pub fn attachment_base64(att: &crate::models::ComposeAttachment) -> Result<Strin
     }
 }
 
+/// Returns the raw decoded bytes of an attachment directly from staged disk storage or inline base64.
+pub(crate) fn attachment_bytes(att: &crate::models::ComposeAttachment) -> Result<Vec<u8>, String> {
+    use base64::Engine;
+    match att.staged_id.as_deref() {
+        Some(id) if att.data_base64.is_empty() => fs::read(staged_path(id)?)
+            .map_err(|e| format!("附件「{}」的文件已无法读取: {e}", att.filename)),
+        _ => base64::engine::general_purpose::STANDARD
+            .decode(&att.data_base64)
+            .map_err(|_| format!("无法读取附件 {}", att.filename)),
+    }
+}
+
 pub(crate) fn attachment_size(att: &crate::models::ComposeAttachment) -> Result<u64, String> {
     if let Some(id) = att.staged_id.as_deref().filter(|_| att.data_base64.is_empty()) {
         return fs::metadata(staged_path(id)?)
@@ -183,5 +303,42 @@ pub fn sweep_staged(referenced: &std::collections::HashSet<String>) {
         if old && !referenced.contains(&name) {
             let _ = fs::remove_file(entry.path());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_new_file_handles_collisions_and_cleans_up_on_drop() {
+        let dir = std::env::temp_dir().join(format!("waftmail-files-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Successful write + collision numbering.
+        let mut s1 = StreamingNewFile::create(&dir).unwrap();
+        s1.write_all(b"first-content").unwrap();
+        let p1 = s1.finalize("report.pdf").unwrap();
+        assert_eq!(p1.file_name().unwrap(), "report.pdf");
+        assert_eq!(fs::read(&p1).unwrap(), b"first-content");
+
+        let mut s2 = StreamingNewFile::create(&dir).unwrap();
+        s2.write_all(b"second-content").unwrap();
+        let p2 = s2.finalize("report.pdf").unwrap();
+        assert_eq!(p2.file_name().unwrap(), "report (1).pdf");
+        assert_eq!(fs::read(&p2).unwrap(), b"second-content");
+
+        // Dropped unfinalized stream leaves no leftover `.waft-part-*` file.
+        {
+            let mut abandoned = StreamingNewFile::create(&dir).unwrap();
+            abandoned.write_all(b"partial").unwrap();
+        }
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!entries.iter().any(|name| name.starts_with(".waft-part-")));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

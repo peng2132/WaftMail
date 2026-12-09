@@ -1258,6 +1258,22 @@ export function SettingsModal({ updater }: { updater: DesktopUpdater }) {
                             checked={settings.closeToTray}
                             onChange={(v) => void updateSettings({ closeToTray: v })}
                           />
+                          <SettingsToggleRow
+                            title={uiText("开机自动启动")}
+                            description={uiText("登录系统时自动启动 Waft")}
+                            checked={settings.launchAtLogin}
+                            onChange={(v) => void updateSettings({ launchAtLogin: v })}
+                          />
+                          <SettingsToggleRow
+                            title={uiText("启动时最小化到后台")}
+                            description={
+                              USES_DOCK
+                                ? uiText("启动时不弹出主窗口，需要时点击程序坞图标打开")
+                                : uiText("启动时不弹出主窗口，直接在系统托盘后台收信")
+                            }
+                            checked={settings.startMinimized}
+                            onChange={(v) => void updateSettings({ startMinimized: v })}
+                          />
                         </SettingsCard>
                       </>
                     )}

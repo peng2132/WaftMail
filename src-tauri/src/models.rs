@@ -527,6 +527,12 @@ pub struct AppSettings {
     /// on macOS) instead of quitting.
     #[serde(default = "default_close_to_tray")]
     pub close_to_tray: bool,
+    /// Launch Waft automatically when the user logs into the operating system.
+    #[serde(default)]
+    pub launch_at_login: bool,
+    /// Hide Waft to the notification area (or Dock on macOS) on startup instead of opening the main window.
+    #[serde(default)]
+    pub start_minimized: bool,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub account_organization: std::collections::BTreeMap<String, AccountOrganization>,
     #[serde(default)]
@@ -613,6 +619,8 @@ impl Default for AppSettings {
             ai_reply: None,
             sync_window_days: None,
             close_to_tray: default_close_to_tray(),
+            launch_at_login: false,
+            start_minimized: false,
             account_organization: Default::default(),
             auto_extract_todos: false,
             todo_scan_hours: default_todo_scan_hours(),

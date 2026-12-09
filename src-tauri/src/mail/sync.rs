@@ -187,7 +187,9 @@ pub async fn sync_account_now(
     account_id: &str,
 ) -> Result<usize, String> {
     let _guard = account_lock(account_id).await;
-    sync_locked(app, db, account_id).await
+    let res = sync_locked(app, db, account_id).await;
+    db.shrink_memory();
+    res
 }
 
 pub(crate) async fn refresh_account(
@@ -474,6 +476,7 @@ async fn push_locked(app: &AppHandle, db: &Database, account_id: &str) -> Result
             emit_problem(app, db, account_id, None, pending);
         }
         Err(e) => {
+            crate::credentials::invalidate_account_secret(account_id);
             note_rejected_password(db, &account, e);
             emit_problem(app, db, account_id, Some(e.clone()), pending);
         }
@@ -616,6 +619,7 @@ async fn sync_locked(app: &AppHandle, db: &Database, account_id: &str) -> Result
     }
     .unwrap_or_else(|_| Err("同步已到本轮时限，已保存的邮件将在下一轮继续核对".into()));
     if let Err(e) = &res {
+        crate::credentials::invalidate_account_secret(account_id);
         note_rejected_password(db, &account, e);
     }
     // How long a round takes and how much it stored, for anyone measuring sync speed
@@ -905,12 +909,11 @@ pub async fn send_message_now(
         });
     }
 
-    // Attachments staged on disk are loaded only now, for the wire. What gets stored with
-    // the sent copy below stays the light request that merely refers to them.
+    // Attachments staged on disk are loaded only when Outlook Graph JSON upload requires base64;
+    // MIME-based senders stream staged attachment bytes directly without extra base64 copies.
     if account.provider == ProviderKind::Outlook && account.auth_method == AuthMethod::Oauth {
         graph::validate_send_attachments(req)?;
     }
-    let outgoing = super::files::hydrated(req)?;
     let mut secret = load_secret(&account.id)?;
     let resp = match (&account.provider, &account.auth_method) {
         (ProviderKind::Gmail, AuthMethod::Oauth) => {
@@ -927,7 +930,7 @@ pub async fn send_message_now(
             } else {
                 None
             };
-            gmail::send_gmail_message(&tok, &account.display_name, &account.email, &outgoing, thread_id).await
+            gmail::send_gmail_message(&tok, &account.display_name, &account.email, req, thread_id).await
         }
         (ProviderKind::Outlook, AuthMethod::Oauth) => {
             let tok = oauth::ensure_fresh_access_token(
@@ -938,8 +941,9 @@ pub async fn send_message_now(
             )
             .await?;
             if let Some(original) = db.reply_provider_message(req, "graph")? {
-                graph::send_graph_reply(&tok, &original, &account.display_name, &account.email, &outgoing).await
+                graph::send_graph_reply(&tok, &original, &account.display_name, &account.email, req).await
             } else {
+                let outgoing = super::files::hydrated(req)?;
                 graph::send_graph_message(&tok, &outgoing).await
             }
         }
@@ -950,7 +954,7 @@ pub async fn send_message_now(
                 &account.display_name,
                 &account.email,
                 pwd,
-                &outgoing,
+                req,
                 server_copy.then_some((rfc_id.as_str(), now)),
             )
             .await

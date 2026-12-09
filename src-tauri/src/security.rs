@@ -628,6 +628,84 @@ fn contains_outside_exclusions(text_lower: &str, kw_lower: &str) -> bool {
     cleaned.contains(kw_lower)
 }
 
+struct CompiledOfficialDomain {
+    raw: &'static str,
+    needle: String,
+    dot_needle: String,
+    label: String,
+    label_char_len: usize,
+    folded_label: String,
+}
+
+struct CompiledKeyword {
+    raw: &'static str,
+    lower: String,
+    is_ascii: bool,
+}
+
+struct CompiledBrand {
+    entry: BrandEntry,
+    officials_joined: String,
+    officials: Vec<CompiledOfficialDomain>,
+    keywords: Vec<CompiledKeyword>,
+}
+
+static COMPILED_BRANDS: Lazy<Vec<CompiledBrand>> = Lazy::new(|| {
+    KNOWN_BRANDS
+        .iter()
+        .copied()
+        .map(|entry| {
+            let officials_joined = entry.official_domains.join(" / ");
+            let officials = entry
+                .official_domains
+                .iter()
+                .map(|&raw| {
+                    let needle = format!("{raw}.");
+                    let dot_needle = format!(".{raw}.");
+                    let label = registrable_label(raw);
+                    let label_char_len = label.chars().count();
+                    let folded_label = fold_leet(&label);
+                    CompiledOfficialDomain {
+                        raw,
+                        needle,
+                        dot_needle,
+                        label,
+                        label_char_len,
+                        folded_label,
+                    }
+                })
+                .collect();
+            let keywords = entry
+                .keywords
+                .iter()
+                .map(|&raw| {
+                    let lower = raw.to_lowercase();
+                    let is_ascii = lower.is_ascii();
+                    CompiledKeyword {
+                        raw,
+                        lower,
+                        is_ascii,
+                    }
+                })
+                .collect();
+            CompiledBrand {
+                entry,
+                officials_joined,
+                officials,
+                keywords,
+            }
+        })
+        .collect()
+});
+
+fn keyword_in_text_compiled(text_lower: &str, kw: &CompiledKeyword) -> bool {
+    if kw.is_ascii {
+        kw.lower.len() >= 4 && contains_keyword_with_boundary(text_lower, &kw.lower)
+    } else {
+        contains_outside_exclusions(text_lower, &kw.lower)
+    }
+}
+
 fn keyword_in_text(text_lower: &str, kw: &str) -> bool {
     let kw_lower = kw.to_lowercase();
     if kw_lower.is_ascii() {
@@ -637,22 +715,29 @@ fn keyword_in_text(text_lower: &str, kw: &str) -> bool {
     }
 }
 
+fn text_mentions_compiled_brand(text_lower: &str, brand: &CompiledBrand) -> bool {
+    brand
+        .keywords
+        .iter()
+        .any(|kw| keyword_in_text_compiled(text_lower, kw))
+}
+
 fn text_mentions_brand(text_lower: &str, brand: &BrandEntry) -> bool {
     brand.keywords.iter().any(|kw| keyword_in_text(text_lower, kw))
 }
 
 /// A near-miss spelling of an official label. Short labels have too many innocent
 /// neighbours (mail/gmail, line/live, sigma/figma), so they are never matched on their own.
-fn is_near_miss(candidate: &str, official_label: &str) -> bool {
-    let len = official_label.chars().count();
+fn is_near_miss_with_len(candidate: &str, official_label: &str, len: usize) -> bool {
     if len < 5 || candidate.is_empty() || candidate == official_label {
         return false;
     }
-    match damerau_levenshtein(candidate, official_label) {
-        1 => true,
-        2 => len >= 8,
-        _ => false,
+    let max_dist = if len >= 8 { 2 } else { 1 };
+    let cand_len = candidate.chars().count();
+    if cand_len.abs_diff(len) > max_dist {
+        return false;
     }
+    damerau_levenshtein(candidate, official_label) <= max_dist
 }
 
 struct BrandSignal {
@@ -686,19 +771,18 @@ fn domain_brand_signal(
         }
     };
 
-    for brand in KNOWN_BRANDS {
+    for compiled in COMPILED_BRANDS.iter() {
+        let brand = &compiled.entry;
         if matches_any_official(ascii_domain, brand) {
             continue;
         }
-        let officials = brand.official_domains.join(" / ");
+        let officials = compiled.officials_joined.as_str();
 
-        for off in brand.official_domains {
-            let off_label = registrable_label(off);
-
+        for off in &compiled.officials {
             // 1. Digit / homoglyph clone of the official name (paypa1.com, rnicrosoft.com).
-            if off_label.chars().count() >= 4
-                && raw_label != off_label
-                && folded_label == fold_leet(&off_label)
+            if off.label_char_len >= 4
+                && raw_label != off.label
+                && folded_label == off.folded_label
             {
                 offer(BrandSignal {
                     brand: *brand,
@@ -706,8 +790,8 @@ fn domain_brand_signal(
                     score: 50,
                     severity: "danger",
                     detail: format!(
-                        "发件域名 {raw_domain} 用形似字符拼出了 {} 的官方域名 {off}，属于典型仿冒。",
-                        brand.name
+                        "发件域名 {raw_domain} 用形似字符拼出了 {} 的官方域名 {}，属于典型仿冒。",
+                        brand.name, off.raw
                     ),
                     soft: false,
                 });
@@ -715,13 +799,12 @@ fn domain_brand_signal(
 
             // 2. Official domain used as a prefix of someone else's domain
             //    (icloud.com.verify-account.top).
-            let needle = format!("{off}.");
-            let rest = if let Some(rest) = ascii_domain.strip_prefix(needle.as_str()) {
+            let rest = if let Some(rest) = ascii_domain.strip_prefix(off.needle.as_str()) {
                 Some(rest)
             } else {
                 ascii_domain
-                    .find(&format!(".{needle}"))
-                    .map(|idx| &ascii_domain[idx + needle.len() + 1..])
+                    .find(off.dot_needle.as_str())
+                    .map(|idx| &ascii_domain[idx + off.needle.len() + 1..])
             };
             if let Some(rest) = rest {
                 let regional_suffix =
@@ -733,8 +816,9 @@ fn domain_brand_signal(
                         score: 50,
                         severity: "danger",
                         detail: format!(
-                            "发件域名 {raw_domain} 把 {} 的官方域名 {off} 放在前面做伪装，真实归属是 {}。",
+                            "发件域名 {raw_domain} 把 {} 的官方域名 {} 放在前面做伪装，真实归属是 {}。",
                             brand.name,
+                            off.raw,
                             organizational_domain(ascii_domain)
                         ),
                         soft: false,
@@ -743,9 +827,12 @@ fn domain_brand_signal(
             }
 
             // 3. Near-miss spelling, only when the mail itself claims to be that brand.
-            if is_near_miss(&raw_label, &off_label) || is_near_miss(&folded_label, &off_label) {
-                let claims = text_mentions_brand(claim_text_lower, brand)
-                    || contains_keyword_with_boundary(claim_text_lower, &off_label);
+            if is_near_miss_with_len(&raw_label, &off.label, off.label_char_len)
+                || (folded_label != raw_label
+                    && is_near_miss_with_len(&folded_label, &off.label, off.label_char_len))
+            {
+                let claims = text_mentions_compiled_brand(claim_text_lower, compiled)
+                    || contains_keyword_with_boundary(claim_text_lower, &off.label);
                 if claims {
                     offer(BrandSignal {
                         brand: *brand,
@@ -753,8 +840,8 @@ fn domain_brand_signal(
                         score: 50,
                         severity: "danger",
                         detail: format!(
-                            "邮件自称 {}，但发件域名 {raw_domain} 只是与官方域名 {off} 拼写相近，疑似拼写仿冒。",
-                            brand.name
+                            "邮件自称 {}，但发件域名 {raw_domain} 只是与官方域名 {} 拼写相近，疑似拼写仿冒。",
+                            brand.name, off.raw
                         ),
                         soft: true,
                     });
@@ -763,29 +850,29 @@ fn domain_brand_signal(
         }
 
         // 4. Brand word used as a real token of a non-official domain.
-        for kw in brand.keywords {
-            if !kw.is_ascii() {
-                if contains_outside_exclusions(&unicode_lower, kw) {
+        for kw in &compiled.keywords {
+            if !kw.is_ascii {
+                if contains_outside_exclusions(&unicode_lower, &kw.lower) {
                     offer(BrandSignal {
                         brand: *brand,
                         id: "brand-domain_brand_keyword",
                         score: 50,
                         severity: "danger",
                         detail: format!(
-                            "发件域名 {raw_domain} 含有品牌词 {kw}，并非 {} 官方域名（{officials}）。",
-                            brand.name
+                            "发件域名 {raw_domain} 含有品牌词 {}，并非 {} 官方域名（{officials}）。",
+                            kw.raw, brand.name
                         ),
                         soft: false,
                     });
                 }
                 continue;
             }
-            if kw.len() < 4 {
+            if kw.raw.len() < 4 {
                 continue;
             }
-            let plain = domain_keyword_hit(ascii_domain, kw);
+            let plain = domain_keyword_hit(ascii_domain, kw.raw);
             let obfuscated = if plain.is_none() {
-                domain_keyword_hit(&folded_domain, kw)
+                domain_keyword_hit(&folded_domain, kw.raw)
             } else {
                 None
             };
@@ -802,20 +889,20 @@ fn domain_brand_signal(
                     score: 50,
                     severity: "danger",
                     detail: format!(
-                        "发件域名 {raw_domain} 把品牌词 {kw} 与登录 / 验证类词汇拼在一起，并非 {} 官方域名（{officials}）。",
-                        brand.name
+                        "发件域名 {raw_domain} 把品牌词 {} 与登录 / 验证类词汇拼在一起，并非 {} 官方域名（{officials}）。",
+                        kw.raw, brand.name
                     ),
                     soft: false,
                 });
-            } else if kw.len() >= 5 {
+            } else if kw.raw.len() >= 5 {
                 offer(BrandSignal {
                     brand: *brand,
                     id: "brand-domain-mention",
                     score: 26,
                     severity: "warn",
                     detail: format!(
-                        "发件域名 {raw_domain} 含有品牌词 {kw}，但不在已知的 {} 官方域名（{officials}）之内，请留意是否为第三方。",
-                        brand.name
+                        "发件域名 {raw_domain} 含有品牌词 {}，但不在已知的 {} 官方域名（{officials}）之内，请留意是否为第三方。",
+                        kw.raw, brand.name
                     ),
                     soft: true,
                 });
@@ -843,21 +930,21 @@ fn display_name_claim(name_lower: &str, ascii_domain: &str) -> Option<(BrandEntr
         || NAME_SERVICE_WORDS_CJK.iter().any(|w| name_lower.contains(w));
 
     let mut weak: Option<BrandEntry> = None;
-    for brand in KNOWN_BRANDS {
+    for compiled in COMPILED_BRANDS.iter() {
+        let brand = &compiled.entry;
         if matches_any_official(ascii_domain, brand) {
             continue;
         }
-        for kw in brand.keywords {
-            let kw_lower = kw.to_lowercase();
-            if !keyword_in_text(name_lower, kw) {
+        for kw in &compiled.keywords {
+            if !keyword_in_text_compiled(name_lower, kw) {
                 continue;
             }
-            if GENERIC_NAME_KEYWORDS.contains(&kw_lower.as_str())
-                && first_word != Some(kw_lower.as_str())
+            if GENERIC_NAME_KEYWORDS.contains(&kw.lower.as_str())
+                && first_word != Some(kw.lower.as_str())
             {
                 continue;
             }
-            if name_lower.trim() == kw_lower || has_service_word {
+            if name_lower.trim() == kw.lower || has_service_word {
                 return Some((*brand, true));
             }
             weak.get_or_insert(*brand);
@@ -873,19 +960,30 @@ pub struct ExtractedLink {
     pub host: String,
 }
 
+struct ParsedLink {
+    link: ExtractedLink,
+    url: Url,
+}
+
 /// Inspect the same HTML body the reader displays. Provider previews and text/plain
 /// alternatives may omit entire paragraphs. Keep links in quoted material guarded on click.
-fn inspect_body(html: &str, plain: &str) -> (String, Vec<ExtractedLink>) {
+fn inspect_body_from_doc(
+    html_doc: Option<dom_query::Document>,
+    plain: &str,
+) -> (String, Vec<ParsedLink>) {
     let mut links = Vec::new();
     let mut seen = HashSet::new();
     let mut add_link = |href: &str, display: &str| {
         if let Ok(url) = Url::parse(href) {
             if let Some(host) = url.host_str() {
                 if seen.insert((url.as_str().to_owned(), display.to_owned())) {
-                    links.push(ExtractedLink {
-                        href: url.as_str().into(),
-                        display: display.into(),
-                        host: host.into(),
+                    links.push(ParsedLink {
+                        link: ExtractedLink {
+                            href: url.as_str().into(),
+                            display: display.into(),
+                            host: host.into(),
+                        },
+                        url,
                     });
                 }
             }
@@ -893,8 +991,7 @@ fn inspect_body(html: &str, plain: &str) -> (String, Vec<ExtractedLink>) {
     };
     let mut text = plain.to_string();
     let mut bare_text = None;
-    if !html.trim().is_empty() {
-        let mut document = dom_query::Document::from(html);
+    if let Some(mut document) = html_doc {
         document.select("head, script, style, template").remove();
         let mut visible = document.formatted_text();
         const QUOTES: &str = "blockquote, .gmail_quote, .yahoo_quoted";
@@ -950,12 +1047,18 @@ fn inspect_body(html: &str, plain: &str) -> (String, Vec<ExtractedLink>) {
     (text, links)
 }
 
+fn inspect_body(html: &str, plain: &str) -> (String, Vec<ExtractedLink>) {
+    let doc = (!html.trim().is_empty()).then(|| dom_query::Document::from(html));
+    let (text, links) = inspect_body_from_doc(doc, plain);
+    (text, links.into_iter().map(|item| item.link).collect())
+}
+
 fn is_safety_advisory(text: &str) -> bool {
     let lower = text.to_lowercase().replace('’', "'");
     lower.lines().any(|line| {
         line.contains("phishing example")
-            || (phrases::matches(line, phrases::ADVISORY_ACTION)
-                && phrases::matches(line, phrases::ADVISORY_CONTEXT))
+            || (phrases::matches(line, &phrases::ADVISORY_ACTION)
+                && phrases::matches(line, &phrases::ADVISORY_CONTEXT))
     })
 }
 
@@ -1339,10 +1442,40 @@ pub fn analyze_deterministic(msg: &MessageDetail, domain_health: DomainHealth) -
     analyze_with_context(msg, domain_health, AnalysisContext::default())
 }
 
+pub fn analyze_and_scan_trackers(
+    msg: &MessageDetail,
+    domain_health: DomainHealth,
+    ctx: AnalysisContext,
+) -> (SecurityAnalysis, crate::privacy::TrackerScanResult) {
+    let html_doc = (!msg.html_body.trim().is_empty())
+        .then(|| dom_query::Document::from(msg.html_body.as_str()));
+    let trackers = match (&html_doc, msg.html_body.as_bytes().contains(&b'<')) {
+        (Some(doc), true) => crate::privacy::scan_trackers_in_doc(doc),
+        (None, true) => crate::privacy::scan_trackers(&msg.html_body),
+        (_, false) => crate::privacy::TrackerScanResult {
+            count: 0,
+            vendors: Vec::new(),
+        },
+    };
+    let analysis = analyze_with_context_and_doc(msg, domain_health, ctx, html_doc);
+    (analysis, trackers)
+}
+
 pub fn analyze_with_context(
     msg: &MessageDetail,
     domain_health: DomainHealth,
     ctx: AnalysisContext,
+) -> SecurityAnalysis {
+    let html_doc = (!msg.html_body.trim().is_empty())
+        .then(|| dom_query::Document::from(msg.html_body.as_str()));
+    analyze_with_context_and_doc(msg, domain_health, ctx, html_doc)
+}
+
+fn analyze_with_context_and_doc(
+    msg: &MessageDetail,
+    domain_health: DomainHealth,
+    ctx: AnalysisContext,
+    html_doc: Option<dom_query::Document>,
 ) -> SecurityAnalysis {
     let now = Utc::now().timestamp_millis();
     let mut findings: Vec<SecurityFinding> = Vec::new();
@@ -1572,7 +1705,7 @@ pub fn analyze_with_context(
     }
 
     // 5. Link inspection (mismatch, raw IP, look-alike IDN)
-    let (body_text, links) = inspect_body(&msg.html_body, &msg.text_body);
+    let (body_text, links) = inspect_body_from_doc(html_doc, &msg.text_body);
     let mut flagged_link_mismatch = false;
     let mut flagged_link_rewrite = false;
     let mut flagged_ip_link = false;
@@ -1585,15 +1718,16 @@ pub fn analyze_with_context(
         .unwrap_or(false);
 
     let mut flagged_brand_action = false;
-    for original in &links {
-        let Ok(url) = Url::parse(&original.href) else { continue };
-        let decoded = embedded_target(&url);
+    for item in &links {
+        let original = &item.link;
+        let url = &item.url;
+        let decoded = embedded_target(url);
         let resolved = decoded.as_ref().and_then(|target| Some(ExtractedLink {
             href: target.to_string(), host: target.host_str()?.into(), display: original.display.clone(),
         }));
         let link = resolved.as_ref().unwrap_or(original);
         if !flagged_brand_action && displayed_url(&link.display).is_none() {
-            if let Some(reason) = brand_action_warning(&url, &link.display, &msg.from) {
+            if let Some(reason) = brand_action_warning(url, &link.display, &msg.from) {
                 flagged_brand_action = true;
                 score += 38;
                 findings.push(SecurityFinding {
@@ -1645,7 +1779,7 @@ pub fn analyze_with_context(
                 let disp_org = host_org(&disp_host);
                 let href_org = host_org(&link.host);
                 let differs = !disp_host.is_empty() && !link.host.is_empty() && disp_org != href_org;
-                if gateway(decoded.as_ref().unwrap_or(&url)) {
+                if gateway(decoded.as_ref().unwrap_or(url)) {
                     if differs && sensitive_link(&link.display) && !flagged_link_rewrite {
                         flagged_link_rewrite = true;
                         score += 25;
@@ -1745,7 +1879,7 @@ pub fn analyze_with_context(
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    let requests_payment_change = phrases::matches(&combined_text, phrases::PAYMENT_CHANGE);
+    let requests_payment_change = phrases::matches(&combined_text, &phrases::PAYMENT_CHANGE);
     if requests_payment_change && !sender_org.is_empty() {
         if let Some(reply) = msg.reply_to.iter().flatten().find(|p| {
             let domain = split_email(&p.email).1;
@@ -1757,8 +1891,8 @@ pub fn analyze_with_context(
                 detail: format!("邮件从 {} 发出，要求变更收款账户，回复将发往 {}。请用已有联系方式核实。", msg.from.email, reply.email) });
         }
     }
-    let has_urgency = phrases::matches(&combined_text, phrases::URGENT);
-    let asks_credentials = phrases::matches(&combined_text, phrases::CREDENTIALS);
+    let has_urgency = phrases::matches(&combined_text, &phrases::URGENT);
+    let asks_credentials = phrases::matches(&combined_text, &phrases::CREDENTIALS);
 
     if has_urgency && asks_credentials {
         score += 22;
@@ -1774,7 +1908,7 @@ pub fn analyze_with_context(
     // A blank credential field plus a request to supply the fields is stronger than mentions
     // of passwords in an invoice or a security-awareness message.
     if has_urgency
-        && phrases::matches(&combined_text, phrases::FORM_REQUEST)
+        && phrases::matches(&combined_text, &phrases::FORM_REQUEST)
         && body_text.lines().any(|line| {
             line.trim_end().strip_suffix([':', '：']).is_some_and(|field| {
                 phrases::CREDENTIAL_FIELDS.contains(&field.trim().to_lowercase().as_str())
@@ -1927,6 +2061,7 @@ async fn doh_query(client: &reqwest::Client, name: &str, rr_type: &str) -> Optio
     for resolver in ["https://cloudflare-dns.com/dns-query", "https://dns.google/resolve"] {
         let res = client
             .get(resolver)
+            .timeout(Duration::from_secs(3))
             .query(&[("name", name), ("type", rr_type)])
             .header("Accept", "application/dns-json")
             .send()
@@ -2049,19 +2184,12 @@ pub async fn probe_domain_health(raw_domain: &str) -> DomainHealth {
         }
     }
 
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => {
-            return DomainHealth {
-                domain,
-                punycode,
-                ..Default::default()
-            }
-        }
+    let Ok(client) = crate::http::direct() else {
+        return DomainHealth {
+            domain,
+            punycode,
+            ..Default::default()
+        };
     };
 
     let DnsProbe {
@@ -2069,7 +2197,7 @@ pub async fn probe_domain_health(raw_domain: &str) -> DomainHealth {
         has_spf,
         dmarc_policy,
         dmarc_found,
-    } = probe_single_dns(&client, &ascii_domain).await;
+    } = probe_single_dns(client, &ascii_domain).await;
     let checked_live = has_mx.is_some() || has_spf.is_some() || dmarc_found.is_some();
 
     let health = DomainHealth {

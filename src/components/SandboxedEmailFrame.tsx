@@ -73,7 +73,8 @@ function renderedLinks(doc: Document): RenderedLink[] {
   const links: RenderedLink[] = [];
   for (const node of doc.querySelectorAll("a[data-waftmail-link], area[data-waftmail-link]")) {
     const href = node.getAttribute("data-waftmail-link")!;
-    const visibleText = (node as HTMLElement).innerText?.trim() ?? node.textContent?.trim();
+    const el = node as HTMLElement;
+    const visibleText = (el.childElementCount === 0 ? el.textContent : el.innerText)?.trim() ?? node.textContent?.trim();
     const label = visibleText || node.getAttribute("alt") || node.querySelector("img")?.alt || href;
     const style = doc.defaultView?.getComputedStyle(node);
     if (style?.visibility === "hidden" || style?.opacity === "0" || style?.pointerEvents === "none") continue;
