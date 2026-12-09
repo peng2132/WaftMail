@@ -624,7 +624,8 @@ export const SandboxedEmailFrame = memo(function SandboxedEmailFrame({
           if (!doc) return;
           perfMeasureSince("waft:mail-frame-load", srcDocBuiltAt.current);
           perfMeasureFromMark("waft:thread-open-to-body", "waft:thread-open");
-          attachDocument();
+          if (!attachDocument()) return;
+          recomputeScale(doc);
         }}
         sandbox="allow-same-origin"
         style={{ height: `${height}px`, colorScheme }}

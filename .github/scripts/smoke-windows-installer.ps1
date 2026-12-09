@@ -261,7 +261,7 @@ if (msg.result?.exceptionDetails) { throw new Error(JSON.stringify(msg.result.ex
             Write-Host "Verified Windows autostart registry entry: $actualCmd"
             node $regScript $port false false
             if ($LASTEXITCODE -ne 0) { throw 'Failed to disable launchAtLogin via installed WebView.' }
-            $afterDisable = Get-ItemPropertyValue -LiteralPath $runKey -Name 'Waft' -ErrorAction SilentlyContinue
+            $afterDisable = (Get-Item -LiteralPath $runKey).GetValue('Waft', $null)
             if ($null -ne $afterDisable) {
                 throw "Expected Waft Run registry entry to be removed, still found '$afterDisable'."
             }
