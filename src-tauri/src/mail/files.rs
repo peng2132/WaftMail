@@ -9,6 +9,55 @@ pub fn cache_key(id: &str) -> String {
     format!("{:x}", Sha256::digest(id.as_bytes()))
 }
 
+pub fn write_cached_blob(
+    attachments_dir: &Path,
+    account_id: &str,
+    raw_filename: &str,
+    data: &[u8],
+) -> Result<PathBuf, String> {
+    let hash = format!("{:x}", Sha256::digest(data));
+    let safe = filename(raw_filename);
+    let dir = attachments_dir
+        .join(cache_key(account_id))
+        .join("blobs")
+        .join(&hash[..2])
+        .join(&hash);
+    let dest = dir.join(&safe);
+    if dest.is_file()
+        && dest
+            .metadata()
+            .is_ok_and(|meta| meta.len() == data.len() as u64)
+    {
+        return Ok(dest);
+    }
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let tmp = dir.join(format!(".waft-part-{}", uuid::Uuid::new_v4()));
+    if let Err(e) = fs::write(&tmp, data).and_then(|_| fs::rename(&tmp, &dest)) {
+        let _ = fs::remove_file(&tmp);
+        if dest.is_file()
+            && dest
+                .metadata()
+                .is_ok_and(|meta| meta.len() == data.len() as u64)
+        {
+            return Ok(dest);
+        }
+        return Err(e.to_string());
+    }
+    Ok(dest)
+}
+
+pub fn prune_empty_ancestors(mut dir: Option<&Path>, stop_at: &Path) {
+    while let Some(current) = dir {
+        if current == stop_at || !current.starts_with(stop_at) {
+            break;
+        }
+        if fs::remove_dir(current).is_err() {
+            break;
+        }
+        dir = current.parent();
+    }
+}
+
 pub fn filename(raw: &str) -> String {
     let leaf = raw.rsplit(['/', '\\']).next().unwrap_or("");
     let mut name = String::new();

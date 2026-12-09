@@ -842,6 +842,46 @@ pub async fn download_attachment(
     Ok(part.contents().to_vec())
 }
 
+pub(crate) async fn fetch_attachment_parts_from_session(
+    session: &mut ImapSession,
+    folder: &str,
+    epoch: i64,
+    uid: u32,
+    indices: &[usize],
+) -> Result<Vec<(usize, Vec<u8>)>, String> {
+    if indices.is_empty() {
+        return Ok(Vec::new());
+    }
+    let bytes = read_location_bytes(session, folder, epoch, uid).await?;
+    let msg = MessageParser::default().parse(&bytes).ok_or("无法解析附件")?;
+    let mut found = Vec::with_capacity(indices.len());
+    for &idx in indices {
+        if let Some(part) = msg.attachments().nth(idx) {
+            found.push((idx, part.contents().to_vec()));
+        }
+    }
+    Ok(found)
+}
+
+pub(crate) async fn fetch_attachment_parts(
+    cfg: &ServerConfig,
+    email: &str,
+    secret: &str,
+    oauth: bool,
+    folder: &str,
+    epoch: i64,
+    uid: u32,
+    indices: &[usize],
+) -> Result<Vec<(usize, Vec<u8>)>, String> {
+    if indices.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut session = connect_imap(cfg, email, secret, oauth).await?;
+    let res = fetch_attachment_parts_from_session(&mut session, folder, epoch, uid, indices).await;
+    close(Some(session)).await;
+    res
+}
+
 pub(crate) async fn read_location_bytes(
     session: &mut ImapSession, folder: &str, epoch: i64, uid: u32,
 ) -> Result<Vec<u8>, String> {

@@ -1000,12 +1000,24 @@ impl Database {
     pub fn cache_inline_preview(&self, image: &AttachmentInfo, version: i64) -> Result<bool, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
-            "UPDATE attachments SET content_id=?3,preview_data_url=?4
-             WHERE id=?1 AND message_id=?2 AND is_inline=1 AND EXISTS (
-                SELECT 1 FROM message_bodies b WHERE b.message_id=?2 AND b.body_version=?5
-             )",
-            params![image.id, image.message_id, image.content_id, image.preview_data_url, version],
-        ).map(|count| count == 1).map_err(|e| e.to_string())
+            "UPDATE attachments
+                SET content_id = COALESCE(?3, content_id),
+                    local_path = COALESCE(?4, local_path),
+                    preview_data_url = ?5
+              WHERE id=?1 AND message_id=?2 AND is_inline=1 AND EXISTS (
+                 SELECT 1 FROM message_bodies b WHERE b.message_id=?2 AND b.body_version=?6
+              )",
+            params![
+                image.id,
+                image.message_id,
+                image.content_id,
+                image.local_path,
+                image.preview_data_url,
+                version
+            ],
+        )
+        .map(|count| count == 1)
+        .map_err(|e| e.to_string())
     }
 
     pub fn cache_eml_attachment(&self, id: &str, name: &str, path: &Path) -> Result<(), String> {
@@ -1020,6 +1032,11 @@ impl Database {
     pub fn delete_account(&self, account_id: &str) -> Result<(), String> {
         let guard = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = guard.unchecked_transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM translations WHERE message_id IN (SELECT id FROM messages WHERE account_id=?1)",
+            [account_id],
+        )
+        .map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM accounts WHERE id=?1", [account_id])
             .map_err(|e| e.to_string())?;
         tx.execute(

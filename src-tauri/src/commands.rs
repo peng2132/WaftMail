@@ -360,7 +360,11 @@ pub(crate) fn retire_demo_mailbox(
             tracing::warn!("示例邮箱的缓存文件未能全部删除: {e}");
         }
     }
-    Ok(!ids.is_empty() && !db.remove_demo_data()?.is_empty())
+    if !ids.is_empty() && !db.remove_demo_data()?.is_empty() {
+        let _ = db.reclaim_database_pages();
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Deletes the attachment files cached for one account. Only files inside `dir` are touched.
@@ -453,7 +457,16 @@ pub async fn remove_account(
         .join("attachments");
     remove_cached_files(&state.db, &dir, &account_id)?;
     delete_secret(&account_id)?;
-    state.db.delete_account(&account_id)
+    state.db.delete_account(&account_id)?;
+    let db = state.db.clone();
+    if let Err(error) = tauri::async_runtime::spawn_blocking(move || db.reclaim_database_pages())
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|res| res)
+    {
+        tracing::warn!("删除账号后未能收缩数据库: {error}");
+    }
+    Ok(())
 }
 
 #[tauri::command(async)]
@@ -713,65 +726,21 @@ pub async fn get_message_body(
 
 #[tauri::command]
 pub async fn load_inline_images(
+    app: AppHandle,
     state: State<'_, AppState>,
     message_id: String,
     body_version: i64,
     attachment_ids: Vec<String>,
 ) -> Result<Vec<AttachmentInfo>, String> {
-    use futures::StreamExt;
-
-    let db = &state.db;
-    let mut images = Vec::new();
-    let mut requests = Vec::new();
-    let mut account_id = None;
-    let mut remaining = 4 * 1024 * 1024;
-    let mut seen = std::collections::HashSet::new();
-    for id in attachment_ids.into_iter().take(8) {
-        if !seen.insert(id.clone()) {
-            continue;
-        }
-        let Some((image, account, Some(remote))) = db.get_attachment_for_open(&id)? else { continue };
-        let Some(provider_attachment) = id.strip_prefix(&format!("{message_id}:att:")) else { continue };
-        if !message_id.starts_with(&format!("{account}:graph:")) || message_id != image.message_id
-            || !image.is_inline || graph::inline_image_type(&image.mime_type).is_none()
-            || image.size <= 0 || image.size > graph::INLINE_IMAGE_LIMIT as i64 || image.size > remaining
-        {
-            continue;
-        }
-        remaining -= image.size;
-        if image.preview_data_url.is_some() && image.content_id.is_some() {
-            images.push(image);
-            continue;
-        }
-        account_id = Some(account);
-        requests.push((image, remote, provider_attachment.to_owned()));
-    }
-
-    if let Some(account_id) = account_id {
-        let account = db.get_account(&account_id)?.ok_or("找不到所属账号")?;
-        if account.provider != ProviderKind::Outlook || account.auth_method != AuthMethod::Oauth {
-            return Ok(images);
-        }
-        let mut secret = load_secret(&account_id)?;
-        let token = oauth::ensure_fresh_access_token(db, &account_id, &account.provider, &mut secret).await?;
-        let mut downloads = futures::stream::iter(requests.into_iter().map(|(mut image, remote, attachment)| {
-            let token = &token;
-            async move {
-                let (content_id, preview) = graph::inline_image(token, &remote, &attachment).await.ok()?;
-                image.content_id = Some(content_id);
-                image.preview_data_url = Some(preview);
-                Some(image)
-            }
-        })).buffer_unordered(2);
-        while let Some(image) = downloads.next().await {
-            if let Some(image) = image {
-                if db.cache_inline_preview(&image, body_version)? {
-                    images.push(image);
-                }
-            }
-        }
-    }
-    Ok(images)
+    let root = attachment_dir(&app)?;
+    crate::mail::cache::load_inline_images_for_message(
+        &state.db,
+        &root,
+        &message_id,
+        body_version,
+        attachment_ids,
+    )
+    .await
 }
 
 #[tauri::command(async)]
@@ -1304,7 +1273,13 @@ pub async fn translate_segments(
 
 #[tauri::command(async)]
 pub fn clear_translation_cache(state: State<'_, AppState>) -> Result<usize, String> {
-    state.db.clear_translation_cache()
+    let removed = state.db.clear_translation_cache()?;
+    if removed > 0 {
+        if let Err(error) = state.db.reclaim_database_pages() {
+            tracing::warn!("清空翻译缓存后未能收缩数据库: {error}");
+        }
+    }
+    Ok(removed)
 }
 
 #[tauri::command(async)]
