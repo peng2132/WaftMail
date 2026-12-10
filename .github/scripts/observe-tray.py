@@ -177,8 +177,8 @@ if expected_unread_icons == 1:
     for result in (unread, again):
         dot, total = dots(result)
         # The shell reports the icon's whole cell; the icon inside is 16 px at 100% scaling,
-        # so a dot close to half its width is some forty pixels. The old one was about ten.
-        assert dot >= 25, f"no clear red mark with unread mail: {result}"
+        # where a dot three eighths of its width is some twenty-eight pixels with soft edges.
+        assert dot >= 14, f"no clear red mark with unread mail: {result}"
     print("TRAY_SINGLE_ICON_WITH_UNREAD_MARK verified")
 else:
     print("TRAY_SECOND_ICON reproduced with the v0.4.3 tray code")
