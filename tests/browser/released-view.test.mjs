@@ -1,0 +1,98 @@
+import assert from "node:assert/strict";
+import { readFileSync, readdirSync } from "node:fs";
+import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { availableEngines, buildTestBundle } from "./engines.mjs";
+
+let bundle;
+const cssDir = new URL("../../dist/assets/", import.meta.url);
+const [width, height] = [1250, 660];
+
+for (const engine of availableEngines()) {
+  test(engine.name + ": a page released in the background comes back where it was", async (t) => {
+    if (!engine.path) {
+      if (process.env.WAFT_REQUIRE_BROWSER === "1") assert.fail(engine.missing);
+      return t.skip(engine.missing);
+    }
+    const browser = await engine.launch();
+    try {
+      const page = await browser.openPage();
+      const css = readdirSync(cssDir).filter((file) => file.endsWith(".css"))
+        .map((file) => readFileSync(new URL(file, cssDir), "utf8")).join("\n");
+      assert.ok(css.length > 10_000);
+      await page.setViewport?.(width, height);
+      const read = (expression) => page.evaluate("document.querySelector('iframe').contentWindow.eval("
+        + JSON.stringify(expression) + ")");
+      const until = async (condition) => {
+        for (let i = 0; i < 200; i++) {
+          if (await read(condition)) return;
+          await delay(35);
+        }
+        assert.fail("Expected " + condition + " " + JSON.stringify(await read("fixture.state()"))
+          + " " + JSON.stringify(await read("fixture.released()")));
+      };
+      // A fresh frame is a fresh page: nothing of the previous one survives but what it handed over.
+      const freshPage = async (handover) => {
+        await page.evaluate("document.body.replaceChildren(); document.body.style.margin='0';"
+          + "var f = document.createElement('iframe'); f.style.border='0'; f.width=" + width
+          + "; f.height=" + height + "; document.body.append(f); void 0");
+        await read("document.head.appendChild(document.createElement('style')).textContent = "
+          + JSON.stringify(css) + "; void 0");
+        await read((await (bundle ??= buildTestBundle("released-view.tsx", "fixture"))) + "\n;void 0");
+        await read("void fixture.mount(" + JSON.stringify(handover) + ")");
+      };
+
+      await freshPage(null);
+      await until("fixture.state().status === 'ready' && fixture.state().rows === 120");
+      await read("fixture.showUnreadOnly(); void 0");
+      await until("fixture.state().unread && fixture.state().rows === 40");
+      await read("fixture.open(27); void 0");
+      await until("fixture.state().opened === '27' && fixture.state().readerHeight > 1200");
+      await read("fixture.scroll('list', 1100); fixture.scroll('reader', 420); void 0");
+      await until("fixture.state().listTop === 1100 && fixture.state().readerTop === 420");
+
+      // With a dialog open the page stays, whatever the web view believes about being seen
+      // (hiding a window does not reach the page on every desktop).
+      for (const hidden of [false, true]) {
+        await read("fixture.setHidden(" + hidden + "); fixture.setSettingsOpen(true); fixture.requestRelease(6); void 0");
+        await delay(250);
+        assert.equal((await read("fixture.released()")).releases, 0, "a page with settings open was released");
+        await read("fixture.setSettingsOpen(false); void 0");
+        await delay(400);
+      }
+
+      // At rest it hands over what it shows, naming the request it answers.
+      await read("fixture.setHidden(false); fixture.requestRelease(7); void 0");
+      await until("fixture.released().releases === 1");
+      const { view, turn } = await read("fixture.released()");
+      assert.equal(turn, 7);
+      assert.equal(view.selectedThreadId, "27");
+      assert.equal(view.onlyUnread, true);
+      assert.equal(view.listScrollTop, 1100);
+      assert.equal(view.readerScrollTop, 420);
+
+      // The page built later starts from that view (it travels as JSON through the backend).
+      await freshPage(JSON.parse(JSON.stringify(view)));
+      await until("fixture.state().status === 'ready' && fixture.state().opened === '27'");
+      const restored = await read("fixture.state()");
+      assert.equal(restored.selected, "27");
+      assert.equal(restored.unread, true);
+      assert.equal(restored.rows, 40);
+      assert.ok(restored.rendered.includes("Synthetic letter 27"), "the open mail is not shown");
+      await until("fixture.state().listTop === 1100");
+      await until("fixture.state().readerTop === 420");
+      // The view was taken once: nothing keeps pulling the page back to it afterwards.
+      await read("fixture.scroll('reader', 80); void 0");
+      await delay(400);
+      assert.equal((await read("fixture.state()")).readerTop, 80, "the reader was pulled back");
+
+      // Without a handed-over view a page starts as it always did.
+      await freshPage(null);
+      await until("fixture.state().status === 'ready' && fixture.state().rows === 120");
+      assert.equal((await read("fixture.state()")).unread, false);
+      assert.equal((await read("fixture.state()")).listTop, 0);
+    } finally {
+      await browser.close();
+    }
+  });
+}

@@ -27,6 +27,7 @@ pub mod translate;
 mod tray;
 mod todos;
 mod mail_notifications;
+mod main_window;
 #[cfg(target_os = "windows")]
 mod windows_appearance;
 
@@ -195,8 +196,9 @@ pub fn run() {
             {
                 window.transparent = false;
             }
+            // A background start builds no window until someone asks for it (see `setup`).
             if cli_minimized && window.label == tray::MAIN_WINDOW {
-                window.visible = false;
+                window.create = false;
             }
         }
         context
@@ -205,6 +207,11 @@ pub fn run() {
     builder
         .manage(compose_window::ComposeWindows::default())
         .setup(move |app| {
+            app.manage(main_window::MainWindow::new(app.handle()));
+            // A background start built no window; the first request for one does.
+            if app.get_webview_window(tray::MAIN_WINDOW).is_none() {
+                main_window::start_released(app.handle());
+            }
             #[cfg(target_os = "windows")]
             apply_window_theme(app.handle(), "system");
             let storage = app.path().app_data_dir()
@@ -352,25 +359,28 @@ pub fn run() {
                 }
             }
             if cli_minimized || saved_settings.start_minimized {
-                if let Some(window) = app.get_webview_window(tray::MAIN_WINDOW) {
-                    if cfg!(target_os = "macos") || tray::is_ready() {
+                // Out of sight where there is a way back (the Dock, the tray icon);
+                // otherwise minimized in the taskbar.
+                let way_back = cfg!(target_os = "macos") || tray::is_ready();
+                match app.get_webview_window(tray::MAIN_WINDOW) {
+                    Some(window) if way_back => {
+                        main_window::remember_frame(app.handle());
                         let _ = window.hide();
-                    } else {
+                        main_window::hidden(app.handle());
+                    }
+                    Some(window) => {
                         let _ = window.show();
                         let _ = window.minimize();
+                    }
+                    None if way_back => {}
+                    None => {
+                        let _ = main_window::open(app.handle(), main_window::Then::Minimize);
                     }
                 }
             }
 
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            if let Some(window) = app.get_webview_window("main") {
-                context_menu::install(&window);
-            }
-
-            #[cfg(target_os = "macos")]
-            if let Some(window) = app.get_webview_window("main") {
-                use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial};
-                let _ = apply_vibrancy(&window, NSVisualEffectMaterial::Sidebar, None, None);
+            if let Some(window) = app.get_webview_window(tray::MAIN_WINDOW) {
+                main_window::prepare(&window);
             }
 
             tauri::async_runtime::spawn(mail::sync::background_sync(app.handle().clone(), db.clone()));
@@ -400,6 +410,8 @@ pub fn run() {
             mail_notifications::permission::request_notification_permission,
             mail_notifications::permission::open_notification_settings,
             get_startup_issue,
+            main_window::release_main_window,
+            main_window::take_released_view,
             account_sync::webdav_status,
             account_sync::preview_webdav_sync,
             account_sync::confirm_webdav_sync,
@@ -510,6 +522,13 @@ pub fn run() {
         .build(context)
         .expect("error while running Waft")
         .run(|app, event| {
+            // The last window going away asks the app to quit (`code` is only set when
+            // something called for an exit). Not when Waft released that window itself.
+            if let tauri::RunEvent::ExitRequested { code: None, api, .. } = &event {
+                if main_window::is_released(app) {
+                    api.prevent_exit();
+                }
+            }
             // macOS: clicking the Dock icon while the window is hidden brings it back.
             #[cfg(target_os = "macos")]
             match event {
@@ -522,7 +541,5 @@ pub fn run() {
                 }
                 _ => {}
             }
-            #[cfg(not(target_os = "macos"))]
-            let _ = (app, event);
         });
 }

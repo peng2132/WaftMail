@@ -4,6 +4,7 @@
 
 import {
   applyDarkLuminanceInversion,
+  clearDarkHtmlCache,
   transformHtmlForDarkMode,
   transformHtmlForDarkModeCached,
 } from "@/lib/darkFormatter";
@@ -235,6 +236,18 @@ function darkLayer1Suite(): SuiteResult {
       check(transformHtmlForDarkModeCached(input, false) === transformHtmlForDarkMode(input, false), () => `after eviction: input ${index}`);
     }
     check(transformHtmlForDarkModeCached("", false) === "", () => "empty input");
+    // Clearing (the window went out of sight) forgets the result, never changes it.
+    const kept = prepared.find((html) => html.length > 0);
+    if (kept) {
+      const expected = transformHtmlForDarkMode(kept, false);
+      transformHtmlForDarkModeCached(kept, false);
+      const before = measureCount("waft:dark-layer1");
+      check(transformHtmlForDarkModeCached(kept, false) === expected, () => "before clearing");
+      check(measureCount("waft:dark-layer1") === before, () => "the kept result was not reused");
+      clearDarkHtmlCache();
+      check(transformHtmlForDarkModeCached(kept, false) === expected, () => "after clearing");
+      check(measureCount("waft:dark-layer1") === before + 1, () => "clearing did not forget the kept result");
+    }
     notes.inputs = prepared.length;
     notes.layer1Runs = computed;
   });

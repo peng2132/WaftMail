@@ -3,6 +3,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { formatListTime } from "@/lib/listTime";
 import { AnimatePresence, motion } from "motion/react";
 import { useVirtualizer } from "@tanstack/react-virtual";
+import { takeRestoredListScroll } from "@/lib/releasedView";
 import * as ContextMenu from "@radix-ui/react-context-menu";
 import {
   Star,
@@ -751,6 +752,16 @@ export const MessageList = memo(function MessageList() {
     }
   }, [selectedThreadId, virtualizer]);
 
+  // A page rebuilt after a background release puts the list back where it was, once the
+  // rows it had loaded are there again.
+  const placeRestored = useRef(false);
+  useEffect(() => {
+    if (placeRestored.current || listStatus !== "ready") return;
+    placeRestored.current = true;
+    const top = takeRestoredListScroll();
+    if (top > 0) virtualizer.scrollToOffset(top);
+  }, [listStatus, virtualizer]);
+
   // Keep the moving end of a Shift+↑/↓ range in view.
   useEffect(() => {
     if (!selectionCursor) return;
@@ -1194,6 +1205,7 @@ export const MessageList = memo(function MessageList() {
                 // Nothing under the pointer: show no menu at all.
                 else e.preventDefault();
               }}
+              data-waft-scroll="list"
               className="flex-1 overflow-y-auto waftmail-scroll px-2 py-1.5"
             >
               <div

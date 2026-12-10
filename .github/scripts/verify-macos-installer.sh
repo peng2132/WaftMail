@@ -117,6 +117,65 @@ if (( $# == 3 )); then
           }
         ' "$app_pid"
         echo 'Verified cold --minimized launch on macOS stayed hidden without opening a window.'
+
+        # Asked for (as a click on the Dock icon does), the background Waft builds its window.
+        window_tool="$repo/.github/scripts/macos-app-window.js"
+        fail_background() {
+          tail -60 "$install_dir/launch.log"
+          echo "::error::$1"
+          exit 1
+        }
+        await_window() {
+          local seen=0
+          for ((tick=0; tick<120; tick++)); do
+            seen=$(osascript -l JavaScript "$window_tool" windows "$app_pid")
+            if [[ "$seen" == "$1" ]] || { [[ "$1" == some ]] && (( seen > 0 )); }; then return 0; fi
+            sleep 0.25
+          done
+          return 1
+        }
+        reopen() {
+          local answer
+          answer=$(osascript -l JavaScript "$window_tool" reopen "$app_pid" 2>&1) || true
+          echo "Asked the running Waft to reopen: $answer"
+          # Where scripts may not message other apps, ask through Launch Services instead.
+          [[ "$answer" == sent ]] || open "$install_dir/Waft.app"
+        }
+        reopen || fail_background 'Could not ask the background Waft to reopen.'
+        await_window some || fail_background 'The background Waft did not build its window when reopened.'
+        grep -q 'main window rebuilt' "$install_dir/launch.log" ||
+          fail_background 'Reopening the background Waft did not go through the rebuilt window.'
+        echo 'Verified reopening the background Waft builds its window.'
+        kill "$app_pid"
+        wait "$app_pid" 2>/dev/null || true
+
+        # Hidden for a while, Waft lets go of its window and page, keeps running, and builds
+        # the window again when it is asked for.
+        start_minimized() {
+          /usr/bin/sqlite3 "$database" "UPDATE kv_settings SET value_json = json_set(value_json, '$.startMinimized', json('$1')) WHERE key='app_settings'"
+        }
+        start_minimized true
+        WAFT_RELEASE_HIDDEN_WINDOW_AFTER_SECS=3 "$install_dir/Waft.app/Contents/MacOS/Waft" > "$install_dir/launch.log" 2>&1 &
+        app_pid=$!
+        for ((tick=0; tick<240; tick++)); do
+          if grep -q 'main window released in the background' "$install_dir/launch.log" ||
+              ! kill -0 "$app_pid" 2>/dev/null; then break; fi
+          sleep 0.25
+        done
+        kill -0 "$app_pid" 2>/dev/null || fail_background 'Waft quit instead of releasing its hidden window.'
+        grep -q 'main window released in the background' "$install_dir/launch.log" ||
+          fail_background 'The hidden Waft window was not released within 60 seconds.'
+        await_window 0 || fail_background 'A Waft window is on screen after its page was released.'
+        sleep 2
+        kill -0 "$app_pid" 2>/dev/null || fail_background 'Waft quit after releasing its hidden window.'
+        reopen || fail_background 'Could not ask the released Waft to reopen.'
+        await_window some || fail_background 'The released Waft did not build its window when reopened.'
+        grep -q 'main window rebuilt' "$install_dir/launch.log" ||
+          fail_background 'Reopening the released Waft did not rebuild its window.'
+        kill "$app_pid"
+        wait "$app_pid" 2>/dev/null || true
+        start_minimized false
+        echo 'Verified the hidden Waft window is released in the background and rebuilt when reopened.'
         exit 0
       fi
     fi

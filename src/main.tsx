@@ -5,7 +5,8 @@ import { api, type StartupIssue } from "@/lib/tauri";
 import { installIntroDevTools, startLaunchIntro } from "@/lib/launchIntro";
 import { forgetFirstRun, useFirstRun } from "@/lib/firstRun";
 import { isComposeWindow } from "@/lib/composeWindow";
-import { loadSettings } from "@/store/useWaftmailStore";
+import { loadSettings, restoreView } from "@/store/useWaftmailStore";
+import { parseReleasedView } from "@/lib/releasedView";
 import { applyWindowsAppearance } from "@/lib/windowsAppearance";
 import "./styles/index.css";
 
@@ -67,10 +68,13 @@ function StartupGate() {
     let cancelled = false;
     void Promise.all([
       api.getStartupIssue(),
+      // The page this one replaces, if it was released in the background, left its view.
+      api.takeReleasedView().then(parseReleasedView, () => null),
       loadSettings().catch(() => {}),
     ]).then(
-      ([result]) => {
+      ([result, released]) => {
         if (cancelled) return;
+        if (released) restoreView(released);
         if (!result) {
           const firstRun = useFirstRun.getState();
           if (firstRun.phase === "intro") startLaunchIntro(firstRun.finishIntro);

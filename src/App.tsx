@@ -37,6 +37,7 @@ import {
   NARROW_BREAKPOINT,
   getLastRefreshStartedAt,
   refreshSyncedAccountSettings,
+  captureView,
   trimInactiveCaches,
   useWaftmailStore,
   type SettingsTab,
@@ -46,6 +47,8 @@ import { useDesktopUpdater } from "@/hooks/useDesktopUpdater";
 import { api } from "@/lib/tauri";
 import { closeComposeWindows, onComposeFinished, onSettingsRequested } from "@/lib/composeWindow";
 import { installDesktopContextMenu } from "@/lib/desktopContextMenu";
+import { canReleasePage, restoredShowCompletedTodos } from "@/lib/releasedView";
+import { readPagePlaces, pageHasOverlay, pageHasTypedText, pageIsWorking } from "@/lib/pageAtRest";
 import { EASE_APPLE } from "@/lib/motion";
 import { cn } from "@/lib/cn";
 import type { SyncDataChange } from "@/types/mail";
@@ -73,7 +76,7 @@ export function App() {
   const [moveLoaded, setMoveLoaded] = useState(false);
   const [addAccountLoaded, setAddAccountLoaded] = useState(false);
   const [tourLoaded, setTourLoaded] = useState(() => tourActive);
-  const [showCompletedTodos, setShowCompletedTodos] = useState(false);
+  const [showCompletedTodos, setShowCompletedTodos] = useState(restoredShowCompletedTodos);
   const extractMessageTodos = useCallback(async (accountId: string, messageId: string) => {
     const store = useWaftmailStore.getState();
     if (!store.aiConfig?.enabled) {
@@ -94,6 +97,15 @@ export function App() {
   const listPaneRef = useRef<HTMLDivElement>(null);
   // Before an update restarts the app, every compose window saves its draft and closes.
   const updater = useDesktopUpdater(closeComposeWindows);
+  // Read by the release request below, which is subscribed once.
+  const releaseContext = useRef({ updatePending: false, showCompletedTodos: false });
+  releaseContext.current = {
+    updatePending:
+      updater.checking ||
+      updater.installing ||
+      (updater.notice !== null && updater.notice.phase !== "downloadFailed"),
+    showCompletedTodos,
+  };
 
   useHotkeys(updater.installing);
   useEffect(installDesktopContextMenu, []);
@@ -206,8 +218,37 @@ export function App() {
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
 
+    // Hidden for a while: the backend asks whether this page can be released. It goes only
+    // at rest, handing over what it shows; otherwise it stays and is asked again later.
+    const releaseRequested = api.onReleaseRequested((turn) => {
+      if (stopped) return;
+      const state = useWaftmailStore.getState();
+      const atRest = canReleasePage({
+        listLoading: state.listStatus === "loading",
+        overlayOpen:
+          state.settingsOpen ||
+          state.commandOpen ||
+          state.addAccountOpen ||
+          state.movePicker !== null ||
+          pageHasOverlay(document),
+        tourActive: useFirstRun.getState().phase !== "done",
+        signingIn: state.reauthorizingId !== null,
+        selectionCount: state.selectedIds.length,
+        working: state.flowActionPending || pageIsWorking(document),
+        updatePending: releaseContext.current.updatePending,
+        typedText: pageHasTypedText(document),
+      });
+      if (!atRest) return;
+      const view = captureView({
+        showCompletedTodos: releaseContext.current.showCompletedTodos,
+        ...readPagePlaces(document),
+      });
+      void api.releaseMainWindow(view, turn).catch(() => {});
+    });
+
     return () => {
       stopped = true;
+      void releaseRequested.then((off) => off()).catch(() => {});
       void delivery.then((off) => off());
       void composeFinished.then((off) => off());
       void settingsRequested.then((off) => off());
