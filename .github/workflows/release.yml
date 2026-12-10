@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   preflight:
-    name: Verify tag, project versions and main CI
+    name: Verify tag and project versions
     if: github.event_name == 'push' || github.ref == 'refs/heads/main'
     outputs:
       tag: ${{ steps.candidate.outputs.tag }}
@@ -100,16 +100,59 @@ jobs:
             echo "::error::$tag already points to a different commit."
             exit 1
           fi
-          # Read the run conclusions directly because the status search index can lag.
-          runs="$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
-            -f branch=main -f event=push -f "head_sha=$sha")"
-          if ! jq -e --arg sha "$sha" 'any(.workflow_runs[];
-            .head_sha == $sha and .head_branch == "main" and .event == "push"
-              and .status == "completed" and .conclusion == "success")' >/dev/null <<< "$runs"; then
-            echo "::error::The release commit must pass CI on main before release."
-            exit 1
-          fi
+          # CI on main may still be running: the installers build meanwhile, and nothing is
+          # published until the "CI on main" job below has seen it pass.
+          # Straight after a merge the run can take a moment to appear.
+          for attempt in 1 2 3 4; do
+            state="$(bash .github/scripts/main-ci-state.sh "$sha" || true)"
+            if [[ "$state" == passed || "$state" == running ]]; then break; fi
+            if [[ "$attempt" == 4 ]]; then
+              echo "::error::CI on main has not passed for the release commit and is not running. Run it again, then start the release."
+              exit 1
+            fi
+            sleep 15
+          done
           printf 'tag=%s\ncommit=%s\n' "$tag" "$sha" >> "$GITHUB_OUTPUT"
+
+  main-ci:
+    name: CI on main
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Wait for the release commit to pass CI on main
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_COMMIT: ${{ needs.preflight.outputs.commit }}
+        run: |
+          set -u
+          # A failed run can be started again; give that ten minutes before giving up, so
+          # one repeated CI job does not cost a second release build.
+          missing=0
+          while true; do
+            state="$(bash .github/scripts/main-ci-state.sh "$RELEASE_COMMIT" || true)"
+            case "$state" in
+              passed)
+                echo "CI on main passed for $RELEASE_COMMIT."
+                exit 0 ;;
+              running)
+                missing=0 ;;
+              *)
+                missing=$((missing + 1))
+                if [ "$missing" -ge 20 ]; then
+                  echo "::error::CI on main did not pass for $RELEASE_COMMIT. Run it again; once it passes, start this workflow with resume_run=$GITHUB_RUN_ID to publish the installers this run built."
+                  exit 1
+                fi ;;
+            esac
+            sleep 30
+          done
 
   build:
     name: ${{ matrix.name }}
@@ -308,8 +351,8 @@ jobs:
 
   publish:
     name: Publish the verified installers to Releases
-    needs: [preflight, build]
-    if: always() && needs.preflight.result == 'success' && (needs.build.result == 'success' || (needs.build.result == 'skipped' && inputs.resume_run != ''))
+    needs: [preflight, main-ci, build]
+    if: always() && needs.preflight.result == 'success' && needs.main-ci.result == 'success' && (needs.build.result == 'success' || (needs.build.result == 'skipped' && inputs.resume_run != ''))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     concurrency:

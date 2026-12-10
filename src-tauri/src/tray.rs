@@ -10,11 +10,26 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{AppHandle, Manager, Runtime, Window};
 
 pub const MAIN_WINDOW: &str = "main";
+/// Waft's one notification-area icon.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
-pub const UNREAD_TRAY_ID: &str = "waft-unread";
+const TRAY_ID: &str = "waft";
+/// The unread dot, in sixteenths of the icon's shorter side: the grid of the 16-pixel icon
+/// Windows shows at 100% scaling, so the dot's edge falls on whole pixels there. It sits
+/// flush in the bottom-right corner, clear of the envelope, with a gap around it.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+const UNREAD_DOT_CENTER: (f32, f32) = (13.0, 13.0);
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+const UNREAD_DOT_RADIUS: f32 = 3.0;
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+const UNREAD_GAP_RADIUS: f32 = 4.0;
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+const UNREAD_DOT_COLOR: [u8; 3] = [255, 59, 48];
 
 /// Whether a tray icon exists to bring the window back.
 static TRAY_READY: AtomicBool = AtomicBool::new(false);
+/// Whether the tray icon currently carries the unread mark.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+static UNREAD_MARKED: AtomicBool = AtomicBool::new(false);
 
 pub fn is_ready() -> bool {
     TRAY_READY.load(Ordering::SeqCst)
@@ -40,9 +55,18 @@ pub fn labels(language: &str) -> (&'static str, &'static str) {
     }
 }
 
-/// Tooltip shown on the dedicated unread-mail tray icon when unread messages exist.
+/// The tray icon's tooltip: the app name, saying so while the inbox has unread mail.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
-pub fn unread_tooltip(language: &str) -> &'static str {
+pub fn tooltip(language: &str, unread: bool) -> &'static str {
+    if unread {
+        unread_tooltip(language)
+    } else {
+        "Waft"
+    }
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn unread_tooltip(language: &str) -> &'static str {
     match language {
         "en" => "Waft — Unread mail",
         "zh-Hant" => "Waft — 有未讀郵件",
@@ -127,8 +151,8 @@ fn build<R: Runtime>(app: &AppHandle<R>, language: &str) -> tauri::Result<()> {
     let quit = MenuItem::with_id(app, "tray-quit", quit_label, true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let menu = Menu::with_items(app, &[&open, &separator, &quit])?;
-    let mut tray = TrayIconBuilder::with_id("waft")
-        .tooltip("Waft")
+    let mut tray = TrayIconBuilder::with_id(TRAY_ID)
+        .tooltip(tooltip(language, false))
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
@@ -151,30 +175,28 @@ fn build<R: Runtime>(app: &AppHandle<R>, language: &str) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Shows a separate high-contrast mail envelope icon next to Waft's main tray icon while
-/// any real account has unread mail in the inbox, matching Outlook's notification-area cue.
-/// The `"waft-unread"` icon is created once on first unread mail and toggled with
-/// `set_visible` so Windows remembers its taskbar placement instead of hiding recreated icons.
+/// Marks Waft's own tray icon while any real account has unread mail in the inbox.
+///
+/// The mark is drawn on the one icon Waft already shows: a second notification-area icon
+/// reads as a second program. The database event is emitted by sync and local changes even
+/// with the window hidden or its page released.
 #[cfg(any(not(target_os = "macos"), test))]
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn track_unread<R: Runtime>(app: &AppHandle<R>, db: &crate::db::Database) {
     use std::sync::Arc;
-    use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
     use tauri::Listener;
     use tokio::sync::Notify;
 
-    if !is_ready() || app.tray_by_id("waft").is_none() {
+    if !is_ready() {
         return;
     }
-
-    let icon_size = app
-        .default_window_icon()
-        .map(|icon| icon.width().min(icon.height()).clamp(32, 48))
-        .unwrap_or(32);
-    let envelope = unread_envelope_icon(icon_size);
+    let (Some(tray), Some(icon)) = (app.tray_by_id(TRAY_ID), app.default_window_icon()) else {
+        return;
+    };
+    let icon = icon.clone().to_owned();
+    let marked = unread_icon(&icon);
     let wake = Arc::new(Notify::new());
     let db = db.clone();
-    let app = app.clone();
 
     app.listen_any("waftmail://data-changed", {
         let wake = wake.clone();
@@ -183,176 +205,78 @@ pub fn track_unread<R: Runtime>(app: &AppHandle<R>, db: &crate::db::Database) {
     wake.notify_one();
 
     tauri::async_runtime::spawn(async move {
-        let mut unread_tray: Option<TrayIcon<R>> = None;
-        let mut visible = false;
         loop {
             wake.notified().await;
             let Ok(unread) = db.has_unread_inbox() else {
                 continue;
             };
-            if unread == visible {
+            if unread == UNREAD_MARKED.load(Ordering::SeqCst) {
                 continue;
             }
-            if unread {
-                if let Some(tray) = unread_tray.as_ref() {
-                    match tray.set_visible(true) {
-                        Ok(()) => visible = true,
-                        Err(err) => tracing::debug!("显示托盘未读邮件图标失败: {err}"),
-                    }
-                    continue;
+            let next = if unread { &marked } else { &icon };
+            match tray.set_icon(Some(next.clone())) {
+                Ok(()) => {
+                    UNREAD_MARKED.store(unread, Ordering::SeqCst);
+                    let language = db.get_settings().map(|settings| settings.language).unwrap_or_default();
+                    let _ = tray.set_tooltip(Some(tooltip(&language, unread)));
                 }
-                let language = db
-                    .get_settings()
-                    .map(|settings| settings.language)
-                    .unwrap_or_default();
-                let builder = TrayIconBuilder::with_id(UNREAD_TRAY_ID)
-                    .icon(envelope.clone())
-                    .tooltip(unread_tooltip(&language))
-                    .show_menu_on_left_click(false)
-                    .on_tray_icon_event(|tray, event| {
-                        if let TrayIconEvent::Click {
-                            button: MouseButton::Left,
-                            button_state: MouseButtonState::Up,
-                            ..
-                        }
-                        | TrayIconEvent::DoubleClick {
-                            button: MouseButton::Left,
-                            ..
-                        } = event
-                        {
-                            show_main(tray.app_handle());
-                        }
-                    });
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| builder.build(&app)))
-                {
-                    Ok(Ok(tray)) => {
-                        unread_tray = Some(tray);
-                        visible = true;
-                    }
-                    Ok(Err(err)) => tracing::debug!("创建托盘未读邮件图标失败: {err}"),
-                    Err(_) => tracing::debug!("系统不支持创建独立的托盘未读邮件图标"),
-                }
-            } else if let Some(tray) = unread_tray.as_ref() {
-                match tray.set_visible(false) {
-                    Ok(()) => visible = false,
-                    Err(err) => tracing::debug!("隐藏托盘未读邮件图标失败: {err}"),
-                }
+                Err(err) => tracing::debug!("更新托盘未读标记失败: {err}"),
             }
         }
     });
 }
 
+/// The tray icon with a red dot in its bottom-right corner.
+///
+/// The dot is kept apart from the icon by a gap cut out of it rather than by a ring of
+/// its own, so it reads as part of the icon on a light or a dark taskbar alike.
 #[cfg(any(not(target_os = "macos"), test))]
 #[cfg_attr(target_os = "macos", allow(dead_code))]
-fn point_to_segment_distance(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    let dx = bx - ax;
-    let dy = by - ay;
-    let len_sq = dx * dx + dy * dy;
-    if len_sq == 0.0 {
-        return (px - ax).hypot(py - ay);
-    }
-    let t = (((px - ax) * dx + (py - ay) * dy) / len_sq).clamp(0.0, 1.0);
-    let proj_x = ax + t * dx;
-    let proj_y = ay + t * dy;
-    (px - proj_x).hypot(py - proj_y)
-}
+pub(crate) fn unread_icon(icon: &tauri::image::Image<'_>) -> tauri::image::Image<'static> {
+    const SAMPLES: u32 = 4;
 
-#[cfg(any(not(target_os = "macos"), test))]
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-fn rounded_rect_sdf(px: f32, py: f32, half_w: f32, half_h: f32, radius: f32) -> f32 {
-    let qx = px.abs() - (half_w - radius);
-    let qy = py.abs() - (half_h - radius);
-    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius
-}
-
-/// Renders a crisp, high-contrast landscape mail envelope icon (warm golden-amber body with
-/// dark umber outline and V-flap creases) visible on both light and dark taskbars.
-#[cfg(any(not(target_os = "macos"), test))]
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-pub(crate) fn unread_envelope_icon(size: u32) -> tauri::image::Image<'static> {
-    let size = size.max(16);
-    let mut rgba = vec![0u8; (size * size * 4) as usize];
-    const SUB: usize = 4;
-    let total_samples = (SUB * SUB) as f32;
-
-    // Envelope box centered horizontally at (0.50, 0.51), width 0.88, height 0.66.
-    let cx = 0.50f32;
-    let cy = 0.51f32;
-    let half_w = 0.44f32;
-    let half_h = 0.33f32;
-    let corner_r = 0.08f32;
-    let border_half = 0.038f32;
-    let flap_half = 0.042f32;
-    let crease_half = 0.026f32;
-
-    for y in 0..size {
-        for x in 0..size {
-            let mut acc_r = 0.0f32;
-            let mut acc_g = 0.0f32;
-            let mut acc_b = 0.0f32;
-            let mut covered = 0usize;
-
-            for sy in 0..SUB {
-                for sx in 0..SUB {
-                    let u = (x as f32 + (sx as f32 + 0.5) / SUB as f32) / size as f32;
-                    let v = (y as f32 + (sy as f32 + 0.5) / SUB as f32) / size as f32;
-
-                    let d_outer = rounded_rect_sdf(u - cx, v - cy, half_w, half_h, corner_r);
-                    if d_outer > 0.0 {
-                        continue;
-                    }
-
-                    // Gradient fill across the envelope body (lighter top flap -> richer amber base).
-                    let grad_t = ((v - (cy - half_h)) / (2.0 * half_h)).clamp(0.0, 1.0);
-                    let mut r = 254.0 - grad_t * 9.0; // 254 -> 245
-                    let mut g = 240.0 - grad_t * 78.0; // 240 -> 162
-                    let mut b = 138.0 - grad_t * 124.0; // 138 -> 14
-
-                    // Bright upper flap highlight inside the V.
-                    let v_flap_y = 0.22 + (0.56 - 0.22) * (1.0 - (u - 0.5).abs() / 0.41);
-                    if v < v_flap_y && (u - 0.5).abs() <= 0.41 {
-                        r = 255.0;
-                        g = 247.0;
-                        b = 186.0;
-                    }
-
-                    let d_left_flap = point_to_segment_distance(u, v, 0.09, 0.22, 0.50, 0.56);
-                    let d_right_flap = point_to_segment_distance(u, v, 0.91, 0.22, 0.50, 0.56);
-                    let d_flap = d_left_flap.min(d_right_flap);
-
-                    let d_left_crease = point_to_segment_distance(u, v, 0.10, 0.80, 0.37, 0.48);
-                    let d_right_crease = point_to_segment_distance(u, v, 0.90, 0.80, 0.63, 0.48);
-                    let d_crease = d_left_crease.min(d_right_crease);
-
-                    if d_outer > -border_half * 2.0 || d_flap < flap_half {
-                        r = 120.0;
-                        g = 53.0;
-                        b = 15.0;
-                    } else if d_crease < crease_half {
-                        r = 161.0;
-                        g = 82.0;
-                        b = 22.0;
-                    }
-
-                    acc_r += r;
-                    acc_g += g;
-                    acc_b += b;
-                    covered += 1;
+    let (width, height) = (icon.width(), icon.height());
+    let unit = width.min(height) as f32 / 16.0;
+    let (cx, cy) = (UNREAD_DOT_CENTER.0 * unit, UNREAD_DOT_CENTER.1 * unit);
+    let (dot_radius, gap_radius) = (UNREAD_DOT_RADIUS * unit, UNREAD_GAP_RADIUS * unit);
+    let mut rgba = icon.rgba().to_vec();
+    for y in 0..height {
+        for x in 0..width {
+            if (x as f32 + 0.5 - cx).hypot(y as f32 + 0.5 - cy) > gap_radius + 1.0 {
+                continue;
+            }
+            // How much of the pixel the dot covers, and how much the gap around it clears.
+            let (mut in_dot, mut in_gap) = (0u32, 0u32);
+            for sy in 0..SAMPLES {
+                for sx in 0..SAMPLES {
+                    let px = x as f32 + (sx as f32 + 0.5) / SAMPLES as f32;
+                    let py = y as f32 + (sy as f32 + 0.5) / SAMPLES as f32;
+                    let distance = (px - cx).hypot(py - cy);
+                    in_dot += u32::from(distance <= dot_radius);
+                    in_gap += u32::from(distance > dot_radius && distance <= gap_radius);
                 }
             }
-
-            let offset = ((y * size + x) * 4) as usize;
-            if covered > 0 {
-                let count = covered as f32;
-                rgba[offset] = (acc_r / count).round().clamp(0.0, 255.0) as u8;
-                rgba[offset + 1] = (acc_g / count).round().clamp(0.0, 255.0) as u8;
-                rgba[offset + 2] = (acc_b / count).round().clamp(0.0, 255.0) as u8;
-                rgba[offset + 3] = ((count / total_samples) * 255.0).round().clamp(0.0, 255.0) as u8;
+            if in_dot + in_gap == 0 {
+                continue;
             }
+            let total = (SAMPLES * SAMPLES) as f32;
+            let dot = in_dot as f32 / total;
+            let kept = 1.0 - (in_dot + in_gap) as f32 / total;
+            let offset = ((y * width + x) * 4) as usize;
+            let under = rgba[offset + 3] as f32 / 255.0 * kept;
+            let alpha = dot + under;
+            if alpha <= 0.0 {
+                rgba[offset..offset + 4].copy_from_slice(&[0; 4]);
+                continue;
+            }
+            for channel in 0..3 {
+                let mixed = UNREAD_DOT_COLOR[channel] as f32 * dot + rgba[offset + channel] as f32 * under;
+                rgba[offset + channel] = (mixed / alpha).round().clamp(0.0, 255.0) as u8;
+            }
+            rgba[offset + 3] = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
         }
     }
-
-    tauri::image::Image::new_owned(rgba, size, size)
+    tauri::image::Image::new_owned(rgba, width, height)
 }
 
 /// Puts the tray menu and unread tooltip in the interface language after it changes.
@@ -366,8 +290,8 @@ pub fn relabel<R: Runtime>(app: &AppHandle<R>, language: &str) {
             let _ = menu.open.set_text(open);
             let _ = menu.quit.set_text(quit);
         }
-        if let Some(unread) = app.tray_by_id(UNREAD_TRAY_ID) {
-            let _ = unread.set_tooltip(Some(unread_tooltip(language)));
+        if let Some(tray) = app.tray_by_id(TRAY_ID) {
+            let _ = tray.set_tooltip(Some(tooltip(language, UNREAD_MARKED.load(Ordering::SeqCst))));
         }
     }
 }
@@ -376,33 +300,92 @@ pub fn relabel<R: Runtime>(app: &AppHandle<R>, language: &str) {
 mod tests {
     use super::*;
 
+    /// A plain icon of one colour, standing in for the app icon.
+    fn plain_icon(size: u32, color: [u8; 4]) -> tauri::image::Image<'static> {
+        tauri::image::Image::new_owned(color.repeat((size * size) as usize), size, size)
+    }
+
     #[test]
-    fn unread_envelope_icon_renders_crisp_envelope_across_standard_tray_sizes() {
-        for size in [16, 20, 24, 32, 48] {
-            let icon = unread_envelope_icon(size);
-            let pixel = |x, y| {
+    fn unread_mark_is_a_crisp_dot_in_the_bottom_right_corner_at_every_tray_size() {
+        const BLUE: [u8; 4] = [28, 99, 232, 255];
+        const RED: [u8; 4] = [UNREAD_DOT_COLOR[0], UNREAD_DOT_COLOR[1], UNREAD_DOT_COLOR[2], 255];
+        for size in [16u32, 20, 24, 32, 48, 64, 256] {
+            let unread = unread_icon(&plain_icon(size, BLUE));
+            let pixel = |x: u32, y: u32| {
                 let offset = ((y * size + x) * 4) as usize;
-                &icon.rgba()[offset..offset + 4]
+                &unread.rgba()[offset..offset + 4]
             };
-            assert_eq!((icon.width(), icon.height()), (size, size));
-            // Top & bottom outer margins outside the landscape envelope are transparent.
-            assert_eq!(pixel(size / 2, 0)[3], 0);
-            assert_eq!(pixel(0, 0)[3], 0);
-            assert_eq!(pixel(size / 2, size - 1)[3], 0);
-            // Center-bottom body is opaque warm gold/amber.
-            let body = pixel(size / 2, size * 70 / 100);
-            assert_eq!(body[3], 255);
-            assert!(body[0] > 200 && body[1] > 140 && body[2] < 120);
-            // Center V-flap vertex area displays crisp dark-umber contrast.
-            let mut has_dark_flap = false;
-            for yy in (size * 50 / 100)..=(size * 58 / 100) {
-                let flap_px = pixel(size / 2, yy);
-                if flap_px[3] == 255 && flap_px[0] < 165 && flap_px[1] < 105 {
-                    has_dark_flap = true;
+            assert_eq!((unread.width(), unread.height()), (size, size));
+            let unit = size as f32 / 16.0;
+            let (cx, cy) = (UNREAD_DOT_CENTER.0 * unit, UNREAD_DOT_CENTER.1 * unit);
+            for y in 0..size {
+                for x in 0..size {
+                    let distance = (x as f32 + 0.5 - cx).hypot(y as f32 + 0.5 - cy);
+                    let at = pixel(x, y);
+                    if distance <= (UNREAD_DOT_RADIUS - 0.75) * unit {
+                        assert_eq!(at, &RED, "size {size}: the dot at {x},{y}");
+                    } else if distance >= (UNREAD_DOT_RADIUS + 0.75) * unit && distance <= (UNREAD_GAP_RADIUS - 0.75) * unit {
+                        assert_eq!(at[3], 0, "size {size}: the gap at {x},{y}");
+                    } else if distance >= (UNREAD_GAP_RADIUS + 0.75) * unit {
+                        // Everything else, the envelope included, is the app icon untouched.
+                        assert_eq!(at, &BLUE, "size {size}: the icon at {x},{y}");
+                    }
                 }
             }
-            assert!(has_dark_flap, "size {size} should show clear dark envelope flap lines");
+            // Three eighths of the icon across: seen at a glance, without hiding the envelope.
+            let across = (0..size).filter(|x| pixel(*x, cy as u32)[..3] == RED[..3] && pixel(*x, cy as u32)[3] >= 128).count() as f32;
+            assert!(across >= size as f32 * 0.3 && across <= size as f32 * 0.4, "size {size}: {across} px wide");
+            let touched = unread.rgba().chunks_exact(4).filter(|pixel| *pixel != BLUE).count() as f32;
+            assert!(touched / ((size * size) as f32) < 0.22, "size {size}: the mark takes {touched} px");
         }
+    }
+
+    #[test]
+    fn unread_mark_edges_fall_between_pixels_of_the_sixteen_pixel_icon() {
+        // Windows halves the 32-pixel icon for a 100% taskbar. The dot then spans columns
+        // and rows 10..16 of that small icon exactly, with no red bleeding into the ninth.
+        const BLUE: [u8; 4] = [28, 99, 232, 255];
+        const RED: [u8; 4] = [UNREAD_DOT_COLOR[0], UNREAD_DOT_COLOR[1], UNREAD_DOT_COLOR[2], 255];
+        let unread = unread_icon(&plain_icon(32, BLUE));
+        let pixel = |x: u32, y: u32| {
+            let offset = ((y * 32 + x) * 4) as usize;
+            &unread.rgba()[offset..offset + 4]
+        };
+        // One pixel of the small icon: four of the large one.
+        let block = |x: u32, y: u32| [pixel(x * 2, y * 2), pixel(x * 2 + 1, y * 2), pixel(x * 2, y * 2 + 1), pixel(x * 2 + 1, y * 2 + 1)];
+        for y in 0..32 {
+            for x in 0..32 {
+                if x < 20 || y < 20 {
+                    assert!(pixel(x, y)[3] == 0 || pixel(x, y)[..3] == BLUE[..3], "red outside the dot's square at {x},{y}");
+                }
+            }
+        }
+        for (x, y) in [(11, 11), (12, 12), (13, 13), (14, 14), (12, 11), (11, 13), (14, 12)] {
+            assert!(block(x, y).iter().all(|pixel| *pixel == RED), "inside the dot at {x},{y}");
+        }
+        // The dot reaches its square's edges: top, left, right and bottom.
+        for (x, y) in [(12, 10), (13, 10), (10, 12), (10, 13), (15, 12), (12, 15)] {
+            assert!(block(x, y).iter().filter(|pixel| pixel[..3] == RED[..3] && pixel[3] >= 128).count() >= 2, "the dot's edge at {x},{y}");
+        }
+        for (x, y) in [(12, 7), (7, 12), (0, 0), (15, 0), (0, 15), (8, 8)] {
+            assert!(block(x, y).iter().all(|pixel| *pixel == BLUE), "the icon at {x},{y}");
+        }
+    }
+
+    #[test]
+    fn unread_mark_keeps_the_transparent_corners_of_a_rounded_icon() {
+        let size = 32;
+        let unread = unread_icon(&plain_icon(size, [0, 0, 0, 0]));
+        let pixel = |x: u32, y: u32| {
+            let offset = ((y * size + x) * 4) as usize;
+            &unread.rgba()[offset..offset + 4]
+        };
+        // On a fully transparent icon only the dot is drawn, fading at its edge.
+        for (x, y) in [(0, 0), (size - 1, 0), (0, size - 1), (size / 2, size / 2), (size - 1, size - 1)] {
+            assert_eq!(pixel(x, y)[3], 0, "{x},{y}");
+        }
+        assert!(unread.rgba().chunks_exact(4).any(|pixel| pixel[3] > 0 && pixel[3] < 255));
+        assert!(unread.rgba().chunks_exact(4).all(|pixel| pixel[3] == 0 || pixel[..3] == UNREAD_DOT_COLOR));
     }
 
     #[test]
@@ -411,12 +394,13 @@ mod tests {
             let (open, quit) = labels(language);
             assert!(open.contains("Waft") && quit.contains("Waft"), "{language}");
             assert_ne!(open, quit);
-            let tip = unread_tooltip(language);
+            let tip = tooltip(language, true);
             assert!(tip.contains("Waft"), "{language}");
             assert_ne!(tip, "Waft");
+            assert_eq!(tooltip(language, false), "Waft");
         }
         assert_eq!(labels(""), labels("zh-CN"));
-        assert_eq!(unread_tooltip(""), unread_tooltip("zh-CN"));
+        assert_eq!(tooltip("", true), tooltip("zh-CN", true));
     }
 
     #[test]
