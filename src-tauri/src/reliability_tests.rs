@@ -4596,3 +4596,356 @@ fn delete_account_removes_translations_and_reclaims_pages() {
     assert_eq!(freelist_after, 0);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+// ---- Drafts removed on their own, and mail taken back out of the Trash ----
+
+fn listed(db: &Database, account: &str, role: &str, folder: Option<&str>) -> Vec<String> {
+    db.list_threads(Some(account), role, folder, false, false, 50, None)
+        .unwrap()
+        .into_iter()
+        .map(|thread| thread.id)
+        .collect()
+}
+
+fn act(db: &Database, thread: &str, action: &str) -> Vec<PendingOp> {
+    db.mutate_threads(&ThreadMutationRequest {
+        thread_ids: vec![thread.into()],
+        action: action.into(),
+        target_folder_id: None,
+        snooze_until: None,
+    })
+    .unwrap()
+}
+
+fn payload_of(op: &PendingOp) -> crate::db::MutationOpPayload {
+    serde_json::from_str(&op.payload_json).unwrap()
+}
+
+/// A reply written in Waft to the given received message.
+fn reply_draft(db: &Database, a: &str, thread: &str, answered: &str) -> String {
+    let mut reply = req(a);
+    reply.thread_id = Some(thread.into());
+    reply.in_reply_to = Some(answered.into());
+    reply.references = Some(answered.into());
+    persist_draft(db, reply, None).unwrap()
+}
+
+#[test]
+fn discarding_a_reply_draft_leaves_the_mail_it_answers() {
+    let db = Database::open_in_memory().unwrap();
+    let a = account(&db);
+    let thread = inbox_message(&db, &a, 7, "question");
+    let draft = reply_draft(&db, &a, &thread, "<question-7@example.invalid>");
+    let detail = db.get_thread_detail(&thread).unwrap().unwrap();
+    assert_eq!(detail.messages.len(), 2, "the reply draft sits in the conversation it answers");
+    assert!(listed(&db, &a, "drafts", None).contains(&thread));
+
+    // From the Drafts list: every draft of the conversation goes, nothing else.
+    let done = db.discard_drafts(std::slice::from_ref(&thread), None).unwrap();
+    assert_eq!(done.requests.len(), 1);
+    assert!(done.trashed_messages.is_empty() && done.trashed_threads.is_empty() && done.ops.is_empty());
+    let detail = db.get_thread_detail(&thread).unwrap().unwrap();
+    assert_eq!(detail.messages.len(), 1);
+    assert!(!detail.messages[0].is_draft);
+    assert!(detail.summary.in_inbox && !detail.summary.is_trash && !detail.summary.is_draft);
+    assert!(listed(&db, &a, "inbox", None).contains(&thread));
+    assert!(!listed(&db, &a, "drafts", None).contains(&thread));
+    assert!(!listed(&db, &a, "trash", None).contains(&thread));
+    assert_eq!(db.count_pending_ops(Some(&a)).unwrap(), 0, "nothing is sent to the server for a draft it never had");
+    assert!(db.draft_request(&draft).unwrap().is_none());
+
+    // Undo saves the returned request again: same draft, same recipients and attachment.
+    assert_eq!(persist_draft(&db, done.requests[0].clone(), None).unwrap(), draft);
+    let detail = db.get_thread_detail(&thread).unwrap().unwrap();
+    assert_eq!(detail.messages.len(), 2);
+    let restored = detail.messages.iter().find(|message| message.is_draft).unwrap();
+    assert_eq!(restored.attachments.len(), 1);
+    assert_eq!(restored.bcc[0].email, "private@example.invalid");
+
+    // From the reader: the one draft that was clicked.
+    let done = db.discard_drafts(&[], Some(&draft)).unwrap();
+    assert_eq!(done.requests.len(), 1);
+    assert_eq!(db.get_thread_detail(&thread).unwrap().unwrap().messages.len(), 1);
+    // Asking again, or for mail that is not a draft, changes nothing.
+    let nothing = db.discard_drafts(&[], Some(&draft)).unwrap();
+    assert!(nothing.requests.is_empty() && nothing.trashed_messages.is_empty() && nothing.trashed_threads.is_empty());
+    let received = db.get_thread_detail(&thread).unwrap().unwrap().messages[0].id.clone();
+    let nothing = db.discard_drafts(&[], Some(&received)).unwrap();
+    assert!(nothing.requests.is_empty() && nothing.trashed_messages.is_empty() && nothing.trashed_threads.is_empty());
+    assert_eq!(db.get_thread_detail(&thread).unwrap().unwrap().messages.len(), 1);
+
+    // A message already on its way out is not a draft to throw away.
+    let mut queued = req(&a);
+    queued.thread_id = Some(thread.clone());
+    persist_draft(&db, queued, Some(i64::MAX)).unwrap();
+    assert!(db.discard_drafts(std::slice::from_ref(&thread), None).is_err());
+    assert_eq!(db.get_thread_detail(&thread).unwrap().unwrap().messages.len(), 2);
+}
+
+#[test]
+fn a_conversation_of_only_drafts_goes_to_the_trash_and_comes_back() {
+    let db = Database::open_in_memory().unwrap();
+    let a = account(&db);
+    let draft = persist_draft(&db, req(&a), None).unwrap();
+    let thread = db.get_message_for_security(&draft).unwrap().unwrap().thread_id;
+
+    let done = db.discard_drafts(std::slice::from_ref(&thread), None).unwrap();
+    assert_eq!(done.trashed_threads, [thread.clone()]);
+    assert!(done.requests.is_empty() && done.trashed_messages.is_empty());
+    assert!(listed(&db, &a, "trash", None).contains(&thread));
+    assert!(!listed(&db, &a, "drafts", None).contains(&thread));
+    // A draft that exists on no server is not named to it.
+    for op in &done.ops {
+        assert!(payload_of(op).provider_msg_ids.is_empty(), "{}", op.payload_json);
+    }
+
+    act(&db, &thread, "restore");
+    assert!(listed(&db, &a, "drafts", None).contains(&thread));
+    assert!(!listed(&db, &a, "trash", None).contains(&thread));
+    assert_eq!(db.edit_draft(&draft, false).unwrap().unwrap().subject, "report");
+}
+
+#[test]
+fn a_draft_kept_on_the_server_moves_to_its_trash_alone() {
+    let db = Database::open_in_memory().unwrap();
+    let a = account(&db);
+    let thread = inbox_message(&db, &a, 7, "question");
+    let drafts = format!("{a}:drafts");
+    let mut draft = source(&a, &drafts, 10, "answer");
+    draft.id = format!("{drafts}:10:3");
+    draft.provider_msg_id = Some(draft.id.clone());
+    draft.remote_uid = Some(3);
+    draft.in_reply_to = "<question-7@example.invalid>".into();
+    draft.references_header = "<question-7@example.invalid>".into();
+    draft.is_draft = true;
+    draft.is_unread = false;
+    draft.in_inbox = false;
+    let draft_id = draft.id.clone();
+    assert_eq!(db.upsert_message(draft).unwrap(), thread, "the server's draft is part of the conversation");
+
+    let done = db.discard_drafts(std::slice::from_ref(&thread), None).unwrap();
+    assert_eq!(done.trashed_messages, [draft_id.clone()]);
+    assert!(done.requests.is_empty() && done.trashed_threads.is_empty());
+    assert_eq!(done.ops.len(), 1);
+    let sent = payload_of(&done.ops[0]);
+    assert_eq!(sent.action, "trash");
+    assert_eq!(sent.message_id.as_deref(), Some(draft_id.as_str()));
+    assert_eq!(sent.remote_uids, [(db.remote_folder(&a, &drafts).unwrap().unwrap(), 3)], "only the draft is moved on the server");
+    let detail = db.get_thread_detail(&thread).unwrap().unwrap();
+    assert_eq!(detail.messages.len(), 1, "the discarded draft is no longer shown in the conversation");
+    assert!(detail.summary.in_inbox && !detail.summary.is_trash && !detail.summary.is_draft);
+    assert!(!listed(&db, &a, "drafts", None).contains(&thread));
+
+    // Undo puts that one message back into Drafts.
+    let ops = db.restore_messages(std::slice::from_ref(&draft_id)).unwrap();
+    assert_eq!(ops.len(), 1);
+    let sent = payload_of(&ops[0]);
+    assert_eq!((sent.action.as_str(), sent.target_folder_id.as_deref()), ("restore", Some(drafts.as_str())));
+    assert_eq!(sent.rfc_message_ids, ["<answer@example.invalid>"]);
+    let detail = db.get_thread_detail(&thread).unwrap().unwrap();
+    assert_eq!(detail.messages.len(), 2);
+    assert!(detail.summary.is_draft && detail.summary.in_inbox);
+}
+
+#[test]
+fn restoring_puts_mail_back_where_it_was_before_the_trash() {
+    let db = Database::open_in_memory().unwrap();
+    let a = account(&db);
+    let inbox = format!("{a}:inbox");
+    let projects = db.upsert_catalog_folder(&a, "Projects", "Projects", "label", None, 20, None, None).unwrap();
+
+    // From a folder of the user's: back into that folder, not the Inbox.
+    let mut filed = source(&a, &projects, 10, "filed");
+    filed.in_inbox = false;
+    let filed = db.upsert_message(filed).unwrap();
+    assert_eq!(listed(&db, &a, "label", Some(&projects)), [filed.clone()]);
+    act(&db, &filed, "trash");
+    assert!(listed(&db, &a, "label", Some(&projects)).is_empty());
+    assert_eq!(listed(&db, &a, "trash", None), [filed.clone()]);
+    let ops = act(&db, &filed, "restore");
+    assert_eq!(ops.len(), 1);
+    let sent = payload_of(&ops[0]);
+    assert_eq!((sent.action.as_str(), sent.target_folder_id.as_deref()), ("restore", Some(projects.as_str())));
+    assert_eq!(listed(&db, &a, "label", Some(&projects)), [filed.clone()]);
+    assert!(listed(&db, &a, "trash", None).is_empty());
+    let summary = db.get_thread_detail(&filed).unwrap().unwrap().summary;
+    assert!(!summary.is_trash && !summary.in_inbox);
+    assert!(!listed(&db, &a, "inbox", None).contains(&filed), "mail from a folder does not turn up in the Inbox");
+
+    // From the Inbox: back into the Inbox, unread as it was.
+    let received = inbox_message(&db, &a, 8, "received");
+    act(&db, &received, "trash");
+    let sent = payload_of(&act(&db, &received, "restore")[0]);
+    assert_eq!(sent.target_folder_id.as_deref(), Some(inbox.as_str()));
+    let summary = db.get_thread_detail(&received).unwrap().unwrap().summary;
+    assert!(summary.in_inbox && !summary.is_trash && summary.is_unread);
+
+    // Archived mail: back into the archive.
+    let archived = inbox_message(&db, &a, 9, "archived");
+    act(&db, &archived, "archive");
+    act(&db, &archived, "trash");
+    act(&db, &archived, "restore");
+    let summary = db.get_thread_detail(&archived).unwrap().unwrap().summary;
+    assert!(summary.is_archived && !summary.in_inbox && !summary.is_trash);
+    assert!(listed(&db, &a, "archive", None).contains(&archived));
+
+    // Deleted somewhere else, so nothing is known about where it was: the Inbox.
+    let trash = format!("{a}:trash");
+    let mut elsewhere = source(&a, &trash, 10, "elsewhere");
+    elsewhere.is_trash = true;
+    elsewhere.in_inbox = false;
+    let elsewhere = db.upsert_message(elsewhere).unwrap();
+    let sent = payload_of(&act(&db, &elsewhere, "restore")[0]);
+    assert_eq!(sent.target_folder_id.as_deref(), Some(inbox.as_str()));
+    assert_eq!(sent.remote_uids, [(db.remote_folder(&a, &trash).unwrap().unwrap(), 7)]);
+    assert!(db.get_thread_detail(&elsewhere).unwrap().unwrap().summary.in_inbox);
+
+    // Restoring mail that is not in the Trash does nothing.
+    assert!(act(&db, &received, "restore").is_empty());
+    assert!(db.get_thread_detail(&received).unwrap().unwrap().summary.in_inbox);
+}
+
+/// An IMAP server that lists a Trash folder, finds one message there by Message-ID under
+/// UID 31 and accepts everything else.
+fn restore_server() -> (crate::mail::imap::BoxedStream, tokio::task::JoinHandle<Vec<String>>) {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let (client, wire) = tokio::io::duplex(64 * 1024);
+    let task = tokio::spawn(async move {
+        let (read, mut write) = tokio::io::split(wire);
+        let mut lines = BufReader::new(read).lines();
+        let mut commands = Vec::new();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let (tag, cmd) = line.split_once(' ').unwrap();
+            commands.push(cmd.to_owned());
+            let mut reply = String::new();
+            if cmd.starts_with("LIST ") {
+                for name in ["INBOX", "Drafts", "Deleted Messages", "Projects"] {
+                    reply += &format!("* LIST (\\HasNoChildren) \"/\" \"{name}\"\r\n");
+                }
+            } else if cmd == "CAPABILITY" {
+                reply.push_str("* CAPABILITY IMAP4rev1 MOVE UIDPLUS\r\n");
+            } else if cmd.starts_with("SELECT ") || cmd.starts_with("EXAMINE ") {
+                reply.push_str("* 1 EXISTS\r\n* OK [UIDVALIDITY 10] epoch\r\n* OK [UIDNEXT 40] next\r\n");
+            } else if cmd.starts_with("UID SEARCH HEADER Message-ID ") {
+                reply.push_str("* SEARCH 31\r\n");
+            } else if cmd.starts_with("LOGOUT") {
+                reply.push_str("* BYE bye\r\n");
+            }
+            reply += &format!("{tag} OK done\r\n");
+            write.write_all(reply.as_bytes()).await.unwrap();
+            if cmd.starts_with("LOGOUT") {
+                break;
+            }
+        }
+        commands
+    });
+    (Box::new(client), task)
+}
+
+fn password_secret() -> crate::credentials::AccountSecret {
+    crate::credentials::AccountSecret {
+        password: Some("fixture".into()), access_token: None, refresh_token: None, expires_at: None, client_id: None,
+    }
+}
+
+fn position(commands: &[String], wanted: &str) -> usize {
+    commands.iter().position(|command| command == wanted).unwrap_or_else(|| panic!("{wanted} not in {commands:?}"))
+}
+
+#[tokio::test]
+async fn imap_restore_finds_mail_the_server_moved_before_it_was_read_again() {
+    let db = Database::open_in_memory().unwrap();
+    let account = own_account(&db, "restore-imap", ProviderKind::CustomImap, AuthMethod::Password);
+    let a = account.id.clone();
+    let thread = inbox_message(&db, &a, 7, "question");
+
+    // Deleted and restored in one go (the undo): the server gives the mail a new number in
+    // its Trash that no sync has read yet.
+    act(&db, &thread, "trash");
+    act(&db, &thread, "restore");
+    assert!(db.get_thread_detail(&thread).unwrap().unwrap().summary.in_inbox);
+    let (stream, server) = restore_server();
+    let mut session = Some(archive_session(stream).await);
+    crate::mail::sync::drain_pending_ops(&db, &account, &password_secret(), &mut session, |_| {}).await.unwrap();
+    drop(session);
+    let commands = server.await.unwrap();
+    let trashed = position(&commands, "UID MOVE 7 \"Deleted Messages\"");
+    let searched = position(&commands, "UID SEARCH HEADER Message-ID \"<question-7@example.invalid>\"");
+    let restored = position(&commands, "UID MOVE 31 \"INBOX\"");
+    assert!(trashed < searched && searched < restored, "{commands:?}");
+    assert_eq!(db.count_pending_ops(Some(&a)).unwrap(), 0);
+}
+
+#[tokio::test]
+async fn imap_restore_after_a_sync_moves_the_trashed_copy_to_its_old_folder() {
+    let db = Database::open_in_memory().unwrap();
+    let account = own_account(&db, "restore-later", ProviderKind::CustomImap, AuthMethod::Password);
+    let a = account.id.clone();
+    let projects = db.upsert_catalog_folder(&a, "Projects", "Projects", "label", None, 20, None, None).unwrap();
+    let mut filed = source(&a, &projects, 10, "filed");
+    filed.in_inbox = false;
+    let before = db.upsert_message(filed).unwrap();
+    for op in act(&db, &before, "trash") {
+        db.complete_pending_op(&op.op_id).unwrap();
+    }
+
+    // The next sync: gone from Projects, read again in the Trash under a new number.
+    db.finish_imap_folder(&projects, 10, 8, &[7], &[], &[]).unwrap();
+    let trash = format!("{a}:trash");
+    let mut moved = source(&a, &trash, 10, "filed");
+    moved.id = format!("{trash}:10:31");
+    moved.provider_msg_id = Some(moved.id.clone());
+    moved.remote_uid = Some(31);
+    moved.is_trash = true;
+    moved.in_inbox = false;
+    let after = db.upsert_message(moved).unwrap();
+    assert_eq!(listed(&db, &a, "trash", None), [after.clone()]);
+
+    // Asked for under the identifier the conversation had when it was deleted (the undo
+    // keeps that one) as well as under the current one.
+    let ops = act(&db, &before, "restore");
+    assert_eq!(ops.len(), 1);
+    let sent = payload_of(&ops[0]);
+    assert_eq!(sent.target_folder_id.as_deref(), Some(projects.as_str()));
+    assert_eq!(sent.remote_uids, [(db.remote_folder(&a, &trash).unwrap().unwrap(), 31)]);
+    assert_eq!(listed(&db, &a, "label", Some(&projects)), [after.clone()], "listed in its old folder right away");
+    assert!(listed(&db, &a, "trash", None).is_empty());
+    assert!(!listed(&db, &a, "inbox", None).contains(&after));
+
+    let (stream, server) = restore_server();
+    let mut session = Some(archive_session(stream).await);
+    crate::mail::sync::drain_pending_ops(&db, &account, &password_secret(), &mut session, |_| {}).await.unwrap();
+    drop(session);
+    let commands = server.await.unwrap();
+    position(&commands, "UID MOVE 31 \"Projects\"");
+    assert!(commands.iter().all(|command| !command.starts_with("UID SEARCH")), "{commands:?}");
+    assert_eq!(db.count_pending_ops(Some(&a)).unwrap(), 0);
+}
+
+#[test]
+fn each_kind_of_mailbox_is_told_where_restored_mail_goes() {
+    let db = Database::open_in_memory().unwrap();
+    let destination = |account: &Account, folder: &str| {
+        crate::mail::sync::restore_destination(&db, account, folder).unwrap()
+    };
+
+    let imap = own_account(&db, "where-imap", ProviderKind::CustomImap, AuthMethod::Password);
+    let projects = db.upsert_catalog_folder(&imap.id, "Projects", "Work/Projects", "label", None, 20, None, None).unwrap();
+    assert_eq!(destination(&imap, &format!("{}:inbox", imap.id)), None, "the Inbox is the default");
+    assert_eq!(destination(&imap, &projects).as_deref(), Some("Work/Projects"));
+    assert_eq!(destination(&imap, "a folder that was deleted"), None);
+
+    // Gmail keeps the labels of trashed mail; only the Inbox one has to be given back.
+    let gmail = own_account(&db, "where-gmail", ProviderKind::Gmail, AuthMethod::Oauth);
+    let label = db.upsert_catalog_folder(&gmail.id, "Receipts", "Label_7", "label", None, 20, None, None).unwrap();
+    assert_eq!(destination(&gmail, &format!("{}:inbox", gmail.id)).as_deref(), Some("INBOX"));
+    assert_eq!(destination(&gmail, &label), None);
+
+    // Outlook addresses its own folders by well-known names and the user's by identifier.
+    let outlook = own_account(&db, "where-outlook", ProviderKind::Outlook, AuthMethod::Oauth);
+    let folder = db.upsert_catalog_folder(&outlook.id, "Clients", "AAMkAD-clients", "label", None, 20, None, None).unwrap();
+    assert_eq!(destination(&outlook, &format!("{}:inbox", outlook.id)), None);
+    assert_eq!(destination(&outlook, &format!("{}:sent", outlook.id)).as_deref(), Some("sentitems"));
+    assert_eq!(destination(&outlook, &format!("{}:drafts", outlook.id)).as_deref(), Some("drafts"));
+    assert_eq!(destination(&outlook, &folder).as_deref(), Some("AAMkAD-clients"));
+}

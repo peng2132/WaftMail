@@ -20,6 +20,7 @@ import type {
   AutoconfigResult,
   ComposeDraft,
   ComposeRequest,
+  DiscardedDrafts,
   ContactSuggestion,
   ContactImportSummary,
   Folder,
@@ -216,6 +217,11 @@ export const api = {
     targetFolderId?: string | null;
     snoozeUntil?: number | null;
   }, spamScope = false) => invoke<void>("mutate_threads", { req, spamScope }),
+  /** Removes drafts and leaves the mail they answer alone: one draft, or all in the conversations. */
+  discardDrafts: (threadIds: string[], messageId: string | null = null) =>
+    invoke<DiscardedDrafts>("discard_drafts", { threadIds, messageId }),
+  /** Takes single messages back out of the Trash, each to where it was. */
+  restoreMessages: (ids: string[]) => invoke<void>("restore_messages", { ids }),
   markFolderRead: (params: {
     accountId?: string | null;
     folderRole: string;

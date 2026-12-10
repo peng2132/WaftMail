@@ -564,6 +564,8 @@ pub async fn apply_gmail_action(
         "unstar" => (vec![], vec!["STARRED"]),
         "archive" => (vec![], vec!["INBOX"]),
         "unarchive" | "notSpam" => (vec!["INBOX"], vec!["TRASH", "SPAM"]),
+        // Trashed mail keeps its other labels; only the Inbox one was taken away.
+        "restore" => (target.into_iter().collect(), vec!["TRASH"]),
         "trash" => (vec!["TRASH"], vec!["INBOX"]),
         "spam" => (vec!["SPAM"], vec!["INBOX"]),
         _ => return Ok(()),

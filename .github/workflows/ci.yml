@@ -54,7 +54,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev libdbus-1-dev gnome-keyring xdg-utils xvfb xauth xdotool webkit2gtk-driver imagemagick fonts-noto-cjk
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev libdbus-1-dev libssl-dev pkg-config gnome-keyring xdg-utils xvfb xauth xdotool webkit2gtk-driver imagemagick fonts-noto-cjk
       - name: Install the pinned Rust toolchain
         run: rustc --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -68,6 +68,9 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Verify interface translations
         run: pnpm test:i18n
+      - name: Verify the release notes of every version
+        if: runner.os == 'Linux'
+        run: python3 .github/scripts/release_notes.py --check-all docs/releases
       - name: Run interface unit tests
         run: pnpm test:unit
       - name: Check types and build frontend
@@ -112,6 +115,13 @@ jobs:
         run: |
           export WAFT_QA_SCREENSHOT_DIR="$RUNNER_TEMP/waft-community-ui/batch-trash"
           node .github/scripts/run-ui-test.mjs --test-name-pattern '^Chromium:' tests/browser/reader-details.test.mjs tests/browser/batch-trash.test.mjs
+      - name: Verify discarding drafts, restoring from the Trash and the update notes
+        shell: bash
+        env:
+          WAFT_REQUIRE_BROWSER: "1"
+        run: |
+          export WAFT_QA_SCREENSHOT_DIR="$RUNNER_TEMP/waft-community-ui/drafts-trash-update"
+          node .github/scripts/run-ui-test.mjs --test-name-pattern '^Chromium:' tests/browser/drafts-trash.test.mjs tests/browser/update-notes.test.mjs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

@@ -734,6 +734,27 @@ fn merge_flag_write(batch: &mut MutationOpPayload, next: MutationOpPayload) -> b
     true
 }
 
+/// The server's name for the folder a restore puts mail back into. `None` is the Inbox:
+/// that is also where mail goes when its earlier folder no longer exists.
+pub(crate) fn restore_destination(db: &Database, account: &Account, folder_id: &str) -> Result<Option<String>, String> {
+    let Some((remote_name, role)) = db.restore_target(&account.id, folder_id)? else {
+        return Ok(None);
+    };
+    Ok(match (&account.provider, &account.auth_method) {
+        // Gmail keeps every label of trashed mail but the Inbox one.
+        (ProviderKind::Gmail, AuthMethod::Oauth) => (role == "inbox").then(|| "INBOX".to_owned()),
+        // Outlook's own folders are addressed by their well-known names.
+        (ProviderKind::Outlook, AuthMethod::Oauth) => match role.as_str() {
+            "inbox" => None,
+            "sent" => Some("sentitems".to_owned()),
+            "drafts" => Some("drafts".to_owned()),
+            "archive" => Some("archive".to_owned()),
+            _ => Some(remote_name),
+        },
+        _ => (role != "inbox").then_some(remote_name),
+    })
+}
+
 async fn drain_batch(
     db: &Database,
     account: &Account,
@@ -785,6 +806,7 @@ async fn drain_batch(
                 return imap::save_sent_copy(live, db, &account.id, id, moves).await;
             }
             let dest = match payload.target_folder_id.as_deref() {
+                Some(id) if payload.action == "restore" => restore_destination(db, account, id)?,
                 Some(id) => Some(db.remote_folder(&account.id, id)?.ok_or(MISSING_TARGET)?),
                 None => None,
             };

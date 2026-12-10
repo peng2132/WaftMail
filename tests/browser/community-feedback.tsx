@@ -181,7 +181,7 @@ export function mount() {
       case "mutate_threads":
         mutations.push(args.req);
         if (args.req?.action === "trash") args.req.threadIds.forEach((id) => removed.add(id));
-        if (args.req?.action === "unarchive") args.req.threadIds.forEach((id) => removed.delete(id));
+        if (args.req?.action === "unarchive" || args.req?.action === "restore") args.req.threadIds.forEach((id) => removed.delete(id));
         return null;
       case "webdav_status": return webdav;
       case "preview_webdav_sync":

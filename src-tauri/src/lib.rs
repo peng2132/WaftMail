@@ -474,6 +474,8 @@ pub fn run() {
             commands::set_message_spam,
             commands::undo_message_spam,
             commands::mutate_threads,
+            commands::discard_drafts,
+            commands::restore_messages,
             commands::mark_folder_read,
             commands::restore_unread,
             commands::sync_account,

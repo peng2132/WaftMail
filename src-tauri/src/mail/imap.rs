@@ -1080,6 +1080,7 @@ pub(crate) async fn apply_imap_action(
     let destination = match action {
         "move" => Some(target.ok_or(MOVE_TARGET_UNCLEAR)?),
         "notSpam" | "unarchive" => Some("INBOX"),
+        "restore" => Some(target.unwrap_or("INBOX")),
         "trash" | "spam" | "archive" => {
             if moves.folders.is_none() {
                 moves.folders = Some(account_folders(session, db, account_id).await?);
@@ -1111,6 +1112,9 @@ pub(crate) async fn apply_imap_action(
     for (folder, uid) in &payload.remote_uids {
         by_folder.entry(folder.as_str()).or_default().push(*uid);
     }
+    // Mail restored before a sync has read it in the Trash is still listed in the folder
+    // it came from, under a number the server no longer uses.
+    let mut not_yet_read_in_trash = false;
     for (folder, uids) in by_folder {
         // Marking a run of messages read (or starred) queues one operation per conversation,
         // usually all in the same folder. The folder selected for the previous flag change
@@ -1143,6 +1147,7 @@ pub(crate) async fn apply_imap_action(
         } else if let (Some(destination), Some(mode)) = (destination, mode) {
             let uid_set = uids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
             if destination == folder {
+                not_yet_read_in_trash |= action == "restore";
                 continue;
             }
             // A disconnect or restart after the first write cannot safely be replayed.
@@ -1153,7 +1158,61 @@ pub(crate) async fn apply_imap_action(
             move_uids(session, &uid_set, destination, mode).await?;
         }
     }
+    // An owned name: the folder list the search reads next is part of the same context.
+    if let (true, Some(destination), Some(mode)) = (not_yet_read_in_trash, destination.map(str::to_owned), mode) {
+        restore_by_message_id(session, db, account_id, op_id, payload, &destination, mode, moves, move_started).await?;
+    }
     Ok(())
+}
+
+/// Finds mail in the Trash by its Message-ID and moves it to `destination`.
+#[allow(clippy::too_many_arguments)]
+async fn restore_by_message_id(
+    session: &mut ImapSession,
+    db: &Database,
+    account_id: &str,
+    op_id: &str,
+    payload: &MutationOpPayload,
+    destination: &str,
+    mode: MoveMode,
+    moves: &mut ImapMoveContext,
+    move_started: &mut bool,
+) -> Result<(), String> {
+    if moves.folders.is_none() {
+        moves.folders = Some(account_folders(session, db, account_id).await?);
+    }
+    let mut trash = moves.folders.iter().flatten().filter(|folder| folder.role == "trash");
+    let folder = trash.next().ok_or(MOVE_TARGET_UNCLEAR)?.remote_name.clone();
+    if trash.next().is_some() {
+        return Err(MOVE_TARGET_UNCLEAR.into());
+    }
+    if folder == destination {
+        return Ok(());
+    }
+    moves.selected = None;
+    session.select(&folder).await.map_err(|e| e.to_string())?;
+    let mut found = std::collections::BTreeSet::new();
+    for id in &payload.rfc_message_ids {
+        // Anything that could end the quoted string early is not a Message-ID a server
+        // would have stored.
+        let id = id.trim();
+        if id.is_empty() || id.contains(['"', '\\', '\r', '\n']) {
+            continue;
+        }
+        found.extend(
+            checked_uid_search(session, &format!(r#"HEADER Message-ID "{id}""#)).await?
+                .ok_or("无法在废纸篓中查找要恢复的邮件")?,
+        );
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    if !*move_started && !db.mark_op_for_review(op_id, MOVE_OUTCOME_UNKNOWN)? {
+        return Ok(());
+    }
+    *move_started = true;
+    let uid_set = found.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+    move_uids(session, &uid_set, destination, mode).await
 }
 
 /// Decodes RFC 3501 Modified UTF-7 folder names (e.g. `&XfJT0ZAB-` -> `已删除`)

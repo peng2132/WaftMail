@@ -21,6 +21,7 @@ import type {
   DecisionConfig,
   AppSettings,
   ComposeDraft,
+  DiscardedDrafts,
   FocusArea,
   Folder,
   MailTodo,
@@ -139,6 +140,8 @@ interface WaftmailState {
     action: ThreadAction,
     opts?: { targetFolderId?: string; snoozeUntil?: number; silent?: boolean }
   ) => Promise<boolean>;
+  /** Removes one draft and leaves the rest of its conversation alone. Offers an undo. */
+  discardDraft: (messageId: string) => Promise<boolean>;
   /** Move with one undo that returns every conversation to where it was. */
   moveThreads: (threadIds: string[], destination: MoveDestination) => Promise<boolean>;
   /** Mark everything unread in the current folder view read, loaded or not. */
@@ -303,6 +306,7 @@ const ACTION_LABELS: Record<ThreadAction, string> = {
   archive: "已归档",
   unarchive: "已移回收件箱",
   trash: "已移至废纸篓",
+  restore: "已恢复到原来的位置",
   spam: "已标记为垃圾邮件",
   notSpam: "已移出垃圾邮件",
   read: "已标记为已读",
@@ -316,7 +320,9 @@ const ACTION_LABELS: Record<ThreadAction, string> = {
 
 const UNDO_ACTION: Partial<Record<ThreadAction, ThreadAction>> = {
   archive: "unarchive",
-  trash: "unarchive",
+  // Back to the folder it was in, which is not always the Inbox.
+  trash: "restore",
+  restore: "trash",
   read: "unread",
   unread: "read",
   star: "unstar",
@@ -630,6 +636,7 @@ async function refreshOpenThread(id: string, spam: boolean) {
 const REMOVING_ACTIONS: ThreadAction[] = [
   "archive",
   "trash",
+  "restore",
   "spam",
   "snooze",
   "move",
@@ -668,6 +675,33 @@ let rangeBase: string[] = [];
 function resetRange() {
   selectionAnchor = null;
   rangeBase = [];
+}
+
+/** Brings back what `discardDrafts` removed. */
+async function undoDiscard(done: DiscardedDrafts) {
+  try {
+    for (const request of done.requests) await api.saveDraft(request, false);
+    if (done.trashedMessages.length) await api.restoreMessages(done.trashedMessages);
+    if (done.trashedThreads.length) {
+      await api.mutateThreads({ threadIds: done.trashedThreads, action: "restore" });
+    }
+  } catch (error) {
+    toast.error(uiText("操作未完成：{0}", String(error)));
+  }
+  detailCache.clear();
+  const state = useWaftmailStore.getState();
+  await state.refreshAll().catch(() => {});
+  if (state.selectedThreadId) {
+    await refreshOpenThread(state.selectedThreadId, state.activeFolderRole === "spam").catch(() => {});
+  }
+}
+
+function discardedToast(done: DiscardedDrafts) {
+  const anything = done.requests.length + done.trashedMessages.length + done.trashedThreads.length > 0;
+  if (!anything) return;
+  toast.success(uiText("已舍弃草稿"), {
+    action: { label: uiText("撤销"), onClick: () => void undoDiscard(done) },
+  });
 }
 
 type ReturnStep = { action: ThreadAction; targetFolderId?: string; snoozeUntil?: number };
@@ -1173,14 +1207,25 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
       });
       if (!confirmed) return false;
     }
+    // In Drafts, deleting removes the drafts and leaves the mail they answer where it is.
+    const discarding = action === "trash" && origin.activeFolderRole === "drafts";
+    let discarded: DiscardedDrafts | null = null;
     if (action === "trash" && !opts?.silent && origin.settings.confirmBeforeTrash) {
-      const confirmed = await confirmMailAction({
-        title: uiText("移至废纸篓？"),
-        reason: uiText("所选会话可在废纸篓中找回。"),
-        rows: [{ label: uiText("会话"), value: String(threadIds.length) }],
-        cancel: uiText("取消"),
-        accept: uiText("移至废纸篓"),
-      });
+      const confirmed = await confirmMailAction(discarding
+        ? {
+            title: uiText("舍弃草稿？"),
+            reason: uiText("只删除草稿，会话里的其他邮件不受影响。"),
+            rows: [{ label: uiText("会话"), value: String(threadIds.length) }],
+            cancel: uiText("取消"),
+            accept: uiText("舍弃草稿"),
+          }
+        : {
+            title: uiText("移至废纸篓？"),
+            reason: uiText("所选会话可在废纸篓中找回。"),
+            rows: [{ label: uiText("会话"), value: String(threadIds.length) }],
+            cancel: uiText("取消"),
+            accept: uiText("移至废纸篓"),
+          });
       if (!confirmed) return false;
     }
 
@@ -1190,6 +1235,10 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
     });
     const commit = async () => {
       try {
+        if (discarding) {
+          discarded = await api.discardDrafts(threadIds);
+          return true;
+        }
         await api.mutateThreads({
           threadIds,
           action,
@@ -1299,6 +1348,10 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
 
     await refreshAfterCommit();
 
+    if (discarded) {
+      if (!opts?.silent) discardedToast(discarded);
+      return true;
+    }
     if (!opts?.silent) {
       const undo = UNDO_ACTION[action];
       const message = action === "snooze" && opts?.snoozeUntil
@@ -1315,6 +1368,23 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
           : undefined,
       });
     }
+    return true;
+  },
+
+  discardDraft: async (messageId) => {
+    let done: DiscardedDrafts;
+    try {
+      done = await api.discardDrafts([], messageId);
+    } catch (error) {
+      toast.error(uiText("操作未完成：{0}", String(error)));
+      return false;
+    }
+    detailCache.clear();
+    const state = get();
+    await state.refreshAll().catch(() => {});
+    const open = get().selectedThreadId;
+    if (open) await refreshOpenThread(open, get().activeFolderRole === "spam").catch(() => {});
+    discardedToast(done);
     return true;
   },
 
@@ -1562,6 +1632,10 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
   finishCompose: async (result) => {
     if (result.kind === "saved") {
       toast.success(uiText("已保存至草稿箱"));
+      return;
+    }
+    if (result.kind === "discarded") {
+      await get().discardDraft(result.draftId);
       return;
     }
     const { deliveryId: id, sendAt, isReply, threadId } = result;

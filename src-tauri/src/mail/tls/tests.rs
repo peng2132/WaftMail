@@ -391,3 +391,28 @@ fn cipher_mismatch_retries_with_platform_tls() {
     let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
     assert!(!super::needs_platform_tls(&reset));
 }
+
+#[tokio::test]
+#[ignore = "talks to a public mail server; run by hand or from a verification workflow"]
+async fn platform_tls_reaches_a_server_that_offers_only_dhe() {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpStream;
+    let host = "imap.sina.com";
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let tcp = TcpStream::connect((host, 993)).await.unwrap();
+    let name = rustls::pki_types::ServerName::try_from(host.to_string()).unwrap();
+    let error = super::connector().unwrap().connect(name, tcp).await.err().expect("rustls has no DHE suites");
+    assert!(super::needs_platform_tls(&error), "{error}");
+
+    let tcp = TcpStream::connect((host, 993)).await.unwrap();
+    let mut stream = super::connect_platform(host, tcp).await.unwrap();
+    let mut greeting = [0u8; 64];
+    let read = stream.read(&mut greeting).await.unwrap();
+    assert!(greeting[..read].starts_with(b"* OK"), "{:?}", String::from_utf8_lossy(&greeting[..read]));
+
+    // The retry still checks whose certificate it is.
+    let tcp = TcpStream::connect((host, 993)).await.unwrap();
+    let refused = super::connect_platform("mail.example.com", tcp).await;
+    assert!(refused.is_err(), "a certificate for another name must be refused");
+}

@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import tempfile
 
-from release_notes import read_notes
+from release_notes import read_history, read_notes
 
 
 def one_asset(directory: Path, filename: str) -> Path:
@@ -64,7 +64,10 @@ def assemble(tag: str, repository: str, artifacts: Path, notes_path: Path, outpu
         "darwin-x86_64": intel_update,
         "windows-x86_64": setup,
     }
-    manifest = {"version": version, "notes": notes, "platforms": {}}
+    # "notes" is what versions before 0.4.5 show. Newer ones read "history" and list every
+    # version between the installed one and this one.
+    history = read_history(notes_path.parent, tuple(int(part) for part in version.split(".")))
+    manifest = {"version": version, "notes": notes, "history": history, "platforms": {}}
     attachments = [dmg, mac_update, intel_dmg, intel_update, setup, deb, appimage]
 
     with tempfile.TemporaryDirectory(prefix="waft-verification-", dir=artifacts.parent) as folder:

@@ -13,7 +13,8 @@ const OPEN_SETTINGS = "waftmail://compose-open-settings";
 
 export type ComposeFinished =
   | { kind: "queued"; deliveryId: string; sendAt: number; isReply: boolean; threadId: string | null }
-  | { kind: "saved" };
+  | { kind: "saved" }
+  | { kind: "discarded"; draftId: string };
 
 function currentLabel(): string | null {
   try {

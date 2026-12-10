@@ -794,6 +794,44 @@ pub async fn mutate_threads(
     Ok(())
 }
 
+/// Removes drafts and leaves the mail they answer alone; see `Database::discard_drafts`.
+#[tauri::command]
+pub async fn discard_drafts(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_ids: Vec<String>,
+    message_id: Option<String>,
+) -> Result<crate::db::DiscardedDrafts, String> {
+    let mut done = state.db.discard_drafts(&thread_ids, message_id.as_deref())?;
+    let _ = app.emit("waftmail://data-changed", ());
+    follow_up_moves(&app, &state.db, std::mem::take(&mut done.ops));
+    Ok(done)
+}
+
+/// Takes single messages back out of the Trash, each to where it was before.
+#[tauri::command]
+pub async fn restore_messages(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+) -> Result<(), String> {
+    let ops = state.db.restore_messages(&ids)?;
+    let _ = app.emit("waftmail://data-changed", ());
+    follow_up_moves(&app, &state.db, ops);
+    Ok(())
+}
+
+/// Sends queued moves to each account's server soon and reads the folders again.
+fn follow_up_moves(app: &AppHandle, db: &Database, ops: Vec<crate::models::PendingOp>) {
+    for account_id in ops
+        .into_iter()
+        .map(|op| op.account_id)
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        sync::schedule_follow_up(app, db, &account_id, true);
+    }
+}
+
 /// Sends queued read/unread changes to each account's server soon.
 fn push_flag_changes(app: &AppHandle, db: &Database, ops: Vec<crate::models::PendingOp>) {
     for account_id in ops

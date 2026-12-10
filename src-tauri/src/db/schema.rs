@@ -406,7 +406,21 @@ fn ensure_perf_aux_schema(conn: &Connection) -> rusqlite::Result<()> {
          CREATE TABLE IF NOT EXISTS gmail_body_sizes (
              body_id BLOB PRIMARY KEY NOT NULL REFERENCES gmail_message_bodies(id) ON DELETE CASCADE,
              body_bytes INTEGER NOT NULL
-         ) WITHOUT ROWID;",
+         ) WITHOUT ROWID;
+         -- Where a message was before it went to the Trash, so restoring can put it back.
+         -- Keyed by Message-ID and not by the message row: moving mail on an IMAP server
+         -- replaces the row, and the conversation with it.
+         CREATE TABLE IF NOT EXISTS trash_origins (
+             account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+             rfc_message_id TEXT NOT NULL,
+             thread_id TEXT NOT NULL,
+             folder_id TEXT NOT NULL,
+             in_inbox INTEGER NOT NULL,
+             was_archived INTEGER NOT NULL,
+             trashed_at INTEGER NOT NULL,
+             PRIMARY KEY (account_id, rfc_message_id)
+         ) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS idx_trash_origins_thread ON trash_origins(thread_id);",
     )?;
 
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
