@@ -31,7 +31,16 @@ test "$(installed)" = "$old"
 
 python3 -m http.server 38946 --bind 127.0.0.1 --directory "$served/new" > "$qa_dir/server.log" 2>&1 &
 server=$!
-trap 'kill "$server" 2>/dev/null || true' EXIT
+diagnose() {
+    echo "=== diagnosis: installed $(installed)"
+    echo "processes:"; pgrep -fl 'Waft|waft-reopen|/usr/bin/open' || true
+    echo "launch services:"; lsappinfo list | grep -i -A4 waft || true
+    echo "update server:"; cat "$qa_dir/server.log" || true
+    echo "system log:"
+    log show --last 3m --style compact --predicate 'process == "Waft" OR process == "open" OR (process == "launchservicesd" AND eventMessage CONTAINS[c] "waft") OR (process == "runningboardd" AND eventMessage CONTAINS[c] "waftmail")' 2>/dev/null | tail -80 || true
+    screencapture -x "$shots/failed.png" 2>/dev/null || true
+}
+trap 'status=$?; if [ "$status" != 0 ]; then diagnose; fi; kill "$server" 2>/dev/null || true' EXIT
 for ((n=0; n<30; n++)); do
     if curl -fsS http://127.0.0.1:38946/latest.json | python3 -c 'import json,sys; assert json.load(sys.stdin)["version"] == "0.4.7"' 2>/dev/null; then break; fi
     sleep 0.5
