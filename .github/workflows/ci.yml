@@ -74,22 +74,22 @@ jobs:
         if: runner.os == 'macOS'
         env:
           WAFT_REQUIRE_BROWSER: "1"
-        run: node --test --test-name-pattern '^Chromium:' tests/browser/main-titlebar.test.mjs
+        run: node .github/scripts/run-ui-test.mjs --test-name-pattern '^Chromium:' tests/browser/main-titlebar.test.mjs
       - name: Verify mailbox organization, to-dos and image paste
         shell: bash
         env:
           WAFT_REQUIRE_BROWSER: "1"
-        run: WAFT_VISUAL_DIRECTORY="$RUNNER_TEMP/waft-community-ui" node --test tests/browser/community-feedback.test.mjs
+        run: WAFT_VISUAL_DIRECTORY="$RUNNER_TEMP/waft-community-ui" node .github/scripts/run-ui-test.mjs tests/browser/community-feedback.test.mjs
       - name: Verify mail text selection, translation and Ask AI
         shell: bash
         env:
           WAFT_REQUIRE_BROWSER: "1"
-        run: WAFT_QA_SCREENSHOT_DIR="$RUNNER_TEMP/waft-community-ui/text-selection" node --test --test-name-pattern '^Chromium:' tests/browser/mail-text-actions.test.mjs
+        run: WAFT_QA_SCREENSHOT_DIR="$RUNNER_TEMP/waft-community-ui/text-selection" node .github/scripts/run-ui-test.mjs --test-name-pattern '^Chromium:' tests/browser/mail-text-actions.test.mjs
       - name: Verify mail certificate diagnostics and reply quoting
         env:
           WAFT_REQUIRE_BROWSER: "1"
         run: |
-          node --test --test-name-pattern '^Chromium: (certificate errors|reply quote)' tests/browser/mail-interactions.test.mjs
+          node .github/scripts/run-ui-test.mjs --test-name-pattern '^Chromium: (certificate errors|reply quote)' tests/browser/mail-interactions.test.mjs
       - name: Verify unread navigation and reply indicators
         shell: bash
         env:
@@ -97,19 +97,19 @@ jobs:
         run: |
           export WAFT_QA_SCREENSHOT_DIR="$RUNNER_TEMP/waft-community-ui/reply-status"
           mkdir -p "$WAFT_QA_SCREENSHOT_DIR"
-          node --test --test-name-pattern '^Chromium:' tests/browser/unread-reader.test.mjs
+          node .github/scripts/run-ui-test.mjs --test-name-pattern '^Chromium:' tests/browser/unread-reader.test.mjs
       - name: Verify trash confirmation, grouped folders and WebDAV credential recovery UI
         shell: bash
         env:
           WAFT_REQUIRE_BROWSER: "1"
-        run: WAFT_QA_SCREENSHOT_DIR="$RUNNER_TEMP/waft-community-ui/account-sync" node --test --test-name-pattern '^Chromium:' tests/browser/account-sync.test.mjs
+        run: WAFT_QA_SCREENSHOT_DIR="$RUNNER_TEMP/waft-community-ui/account-sync" node .github/scripts/run-ui-test.mjs --test-name-pattern '^Chromium:' tests/browser/account-sync.test.mjs
       - name: Verify wide mail and batch trash
         shell: bash
         env:
           WAFT_REQUIRE_BROWSER: "1"
         run: |
           export WAFT_QA_SCREENSHOT_DIR="$RUNNER_TEMP/waft-community-ui/batch-trash"
-          node --test --test-name-pattern '^Chromium:' tests/browser/reader-details.test.mjs tests/browser/batch-trash.test.mjs
+          node .github/scripts/run-ui-test.mjs --test-name-pattern '^Chromium:' tests/browser/reader-details.test.mjs tests/browser/batch-trash.test.mjs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -147,6 +147,10 @@ jobs:
           TAURI_BUNDLER_DMG_IGNORE_CI: 'true'
           MAC_TARGET: ${{ matrix.target }}
           MAC_ARCH: ${{ matrix.arch }}
+          # The optimised release configuration, minus the whole-program pass that takes most
+          # of its ten minutes. The Intel DMG job on main and every release build keep it.
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
           test "$(uname -m)" = "$MAC_ARCH"
           pnpm tauri build --target "$MAC_TARGET" --bundles app,dmg --ci --no-sign -- --locked
