@@ -60,7 +60,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri -> target
-          key: ${{ matrix.target }}
+          # The Apple silicon job also keeps the dependencies of its test disk image, which
+          # are built with other settings than a release, so it has a cache of its own.
+          key: ${{ matrix.target }}${{ matrix.arch == 'arm64' && '-test-image' || '' }}
           cache-on-failure: true
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile

@@ -13,11 +13,17 @@ pub const MAIN_WINDOW: &str = "main";
 /// Waft's one notification-area icon.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 const TRAY_ID: &str = "waft";
-/// The unread dot and its white ring, as fractions of the icon's shorter side.
+/// The unread dot, in sixteenths of the icon's shorter side: the grid of the 16-pixel icon
+/// Windows shows at 100% scaling, so the dot's edge falls on whole pixels there. It sits
+/// flush in the bottom-right corner, clear of the envelope, with a gap around it.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
-const UNREAD_DOT_RADIUS: f32 = 0.23;
+const UNREAD_DOT_CENTER: (f32, f32) = (13.0, 13.0);
 #[cfg_attr(target_os = "macos", allow(dead_code))]
-const UNREAD_RING_RADIUS: f32 = 0.29;
+const UNREAD_DOT_RADIUS: f32 = 3.0;
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+const UNREAD_GAP_RADIUS: f32 = 4.0;
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+const UNREAD_DOT_COLOR: [u8; 3] = [255, 59, 48];
 
 /// Whether a tray icon exists to bring the window back.
 static TRAY_READY: AtomicBool = AtomicBool::new(false);
@@ -220,52 +226,52 @@ pub fn track_unread<R: Runtime>(app: &AppHandle<R>, db: &crate::db::Database) {
     });
 }
 
-/// The tray icon with a red dot in its top-right corner.
+/// The tray icon with a red dot in its bottom-right corner.
 ///
-/// The dot spans close to half the icon, so it still reads at the 16-pixel size Windows
-/// uses at 100% scaling, and its white ring keeps it apart from the icon on any taskbar.
+/// The dot is kept apart from the icon by a gap cut out of it rather than by a ring of
+/// its own, so it reads as part of the icon on a light or a dark taskbar alike.
 #[cfg(any(not(target_os = "macos"), test))]
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn unread_icon(icon: &tauri::image::Image<'_>) -> tauri::image::Image<'static> {
     const SAMPLES: u32 = 4;
-    const DOT: [f32; 3] = [237.0, 55.0, 67.0];
-    const RING: [f32; 3] = [255.0, 255.0, 255.0];
 
     let (width, height) = (icon.width(), icon.height());
-    let size = width.min(height) as f32;
-    let ring_radius = size * UNREAD_RING_RADIUS;
-    let dot_radius = size * UNREAD_DOT_RADIUS;
-    let (cx, cy) = (width as f32 - ring_radius, ring_radius);
+    let unit = width.min(height) as f32 / 16.0;
+    let (cx, cy) = (UNREAD_DOT_CENTER.0 * unit, UNREAD_DOT_CENTER.1 * unit);
+    let (dot_radius, gap_radius) = (UNREAD_DOT_RADIUS * unit, UNREAD_GAP_RADIUS * unit);
     let mut rgba = icon.rgba().to_vec();
     for y in 0..height {
         for x in 0..width {
-            if (x as f32 + 0.5 - cx).hypot(y as f32 + 0.5 - cy) > ring_radius + 1.0 {
+            if (x as f32 + 0.5 - cx).hypot(y as f32 + 0.5 - cy) > gap_radius + 1.0 {
                 continue;
             }
-            // Coverage of the ring and of the dot inside it, from a grid of samples.
-            let (mut in_ring, mut in_dot) = (0u32, 0u32);
+            // How much of the pixel the dot covers, and how much the gap around it clears.
+            let (mut in_dot, mut in_gap) = (0u32, 0u32);
             for sy in 0..SAMPLES {
                 for sx in 0..SAMPLES {
                     let px = x as f32 + (sx as f32 + 0.5) / SAMPLES as f32;
                     let py = y as f32 + (sy as f32 + 0.5) / SAMPLES as f32;
                     let distance = (px - cx).hypot(py - cy);
-                    in_ring += u32::from(distance <= ring_radius);
                     in_dot += u32::from(distance <= dot_radius);
+                    in_gap += u32::from(distance > dot_radius && distance <= gap_radius);
                 }
             }
-            if in_ring == 0 {
+            if in_dot + in_gap == 0 {
                 continue;
             }
             let total = (SAMPLES * SAMPLES) as f32;
-            let cover = in_ring as f32 / total;
-            let dot = in_dot as f32 / in_ring as f32;
+            let dot = in_dot as f32 / total;
+            let kept = 1.0 - (in_dot + in_gap) as f32 / total;
             let offset = ((y * width + x) * 4) as usize;
-            let under_alpha = rgba[offset + 3] as f32 / 255.0;
-            let alpha = cover + under_alpha * (1.0 - cover);
+            let under = rgba[offset + 3] as f32 / 255.0 * kept;
+            let alpha = dot + under;
+            if alpha <= 0.0 {
+                rgba[offset..offset + 4].copy_from_slice(&[0; 4]);
+                continue;
+            }
             for channel in 0..3 {
-                let mark = DOT[channel] * dot + RING[channel] * (1.0 - dot);
-                let under = rgba[offset + channel] as f32 * under_alpha * (1.0 - cover);
-                rgba[offset + channel] = ((mark * cover + under) / alpha).round().clamp(0.0, 255.0) as u8;
+                let mixed = UNREAD_DOT_COLOR[channel] as f32 * dot + rgba[offset + channel] as f32 * under;
+                rgba[offset + channel] = (mixed / alpha).round().clamp(0.0, 255.0) as u8;
             }
             rgba[offset + 3] = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
         }
@@ -300,30 +306,69 @@ mod tests {
     }
 
     #[test]
-    fn unread_mark_is_one_clear_dot_on_the_tray_icon_at_every_tray_size() {
+    fn unread_mark_is_a_crisp_dot_in_the_bottom_right_corner_at_every_tray_size() {
         const BLUE: [u8; 4] = [28, 99, 232, 255];
-        const RED: [u8; 4] = [237, 55, 67, 255];
-        for size in [16, 20, 24, 32, 48, 64, 256] {
+        const RED: [u8; 4] = [UNREAD_DOT_COLOR[0], UNREAD_DOT_COLOR[1], UNREAD_DOT_COLOR[2], 255];
+        for size in [16u32, 20, 24, 32, 48, 64, 256] {
             let unread = unread_icon(&plain_icon(size, BLUE));
             let pixel = |x: u32, y: u32| {
                 let offset = ((y * size + x) * 4) as usize;
                 &unread.rgba()[offset..offset + 4]
             };
             assert_eq!((unread.width(), unread.height()), (size, size));
-            // The dot sits in the top-right corner inside a white ring.
-            let center = ((size as f32 * (1.0 - UNREAD_RING_RADIUS)) as u32, (size as f32 * UNREAD_RING_RADIUS) as u32);
-            assert_eq!(pixel(center.0, center.1), &RED, "size {size}");
-            assert!(unread.rgba().chunks_exact(4).any(|pixel| pixel == [255; 4]), "size {size}");
-            // The rest of the icon is the app icon, untouched.
-            for (x, y) in [(0, 0), (0, size - 1), (size - 1, size - 1), (size / 4, size * 3 / 4), (size / 2 - 1, size / 2)] {
-                assert_eq!(pixel(x, y), &BLUE, "size {size} at {x},{y}");
+            let unit = size as f32 / 16.0;
+            let (cx, cy) = (UNREAD_DOT_CENTER.0 * unit, UNREAD_DOT_CENTER.1 * unit);
+            for y in 0..size {
+                for x in 0..size {
+                    let distance = (x as f32 + 0.5 - cx).hypot(y as f32 + 0.5 - cy);
+                    let at = pixel(x, y);
+                    if distance <= (UNREAD_DOT_RADIUS - 0.75) * unit {
+                        assert_eq!(at, &RED, "size {size}: the dot at {x},{y}");
+                    } else if distance >= (UNREAD_DOT_RADIUS + 0.75) * unit && distance <= (UNREAD_GAP_RADIUS - 0.75) * unit {
+                        assert_eq!(at[3], 0, "size {size}: the gap at {x},{y}");
+                    } else if distance >= (UNREAD_GAP_RADIUS + 0.75) * unit {
+                        // Everything else, the envelope included, is the app icon untouched.
+                        assert_eq!(at, &BLUE, "size {size}: the icon at {x},{y}");
+                    }
+                }
             }
-            // Wide enough to notice: the old dot was a quarter of the icon and went unseen.
-            let red = unread.rgba().chunks_exact(4).filter(|pixel| *pixel == RED).count() as f32;
-            let share = red / (size * size) as f32;
-            assert!(share > 0.12 && share < 0.20, "size {size}: the dot covers {share}");
-            let across = (0..size).filter(|x| pixel(*x, center.1) == RED).count() as f32;
-            assert!(across >= size as f32 * 0.4, "size {size}: the dot is {across} px wide");
+            // Three eighths of the icon across: seen at a glance, without hiding the envelope.
+            let across = (0..size).filter(|x| pixel(*x, cy as u32)[..3] == RED[..3] && pixel(*x, cy as u32)[3] >= 128).count() as f32;
+            assert!(across >= size as f32 * 0.3 && across <= size as f32 * 0.4, "size {size}: {across} px wide");
+            let touched = unread.rgba().chunks_exact(4).filter(|pixel| *pixel != BLUE).count() as f32;
+            assert!(touched / ((size * size) as f32) < 0.22, "size {size}: the mark takes {touched} px");
+        }
+    }
+
+    #[test]
+    fn unread_mark_edges_fall_between_pixels_of_the_sixteen_pixel_icon() {
+        // Windows halves the 32-pixel icon for a 100% taskbar. The dot then spans columns
+        // and rows 10..16 of that small icon exactly, with no red bleeding into the ninth.
+        const BLUE: [u8; 4] = [28, 99, 232, 255];
+        const RED: [u8; 4] = [UNREAD_DOT_COLOR[0], UNREAD_DOT_COLOR[1], UNREAD_DOT_COLOR[2], 255];
+        let unread = unread_icon(&plain_icon(32, BLUE));
+        let pixel = |x: u32, y: u32| {
+            let offset = ((y * 32 + x) * 4) as usize;
+            &unread.rgba()[offset..offset + 4]
+        };
+        // One pixel of the small icon: four of the large one.
+        let block = |x: u32, y: u32| [pixel(x * 2, y * 2), pixel(x * 2 + 1, y * 2), pixel(x * 2, y * 2 + 1), pixel(x * 2 + 1, y * 2 + 1)];
+        for y in 0..32 {
+            for x in 0..32 {
+                if x < 20 || y < 20 {
+                    assert!(pixel(x, y)[3] == 0 || pixel(x, y)[..3] == BLUE[..3], "red outside the dot's square at {x},{y}");
+                }
+            }
+        }
+        for (x, y) in [(11, 11), (12, 12), (13, 13), (14, 14), (12, 11), (11, 13), (14, 12)] {
+            assert!(block(x, y).iter().all(|pixel| *pixel == RED), "inside the dot at {x},{y}");
+        }
+        // The dot reaches its square's edges: top, left, right and bottom.
+        for (x, y) in [(12, 10), (13, 10), (10, 12), (10, 13), (15, 12), (12, 15)] {
+            assert!(block(x, y).iter().filter(|pixel| pixel[..3] == RED[..3] && pixel[3] >= 128).count() >= 2, "the dot's edge at {x},{y}");
+        }
+        for (x, y) in [(12, 7), (7, 12), (0, 0), (15, 0), (0, 15), (8, 8)] {
+            assert!(block(x, y).iter().all(|pixel| *pixel == BLUE), "the icon at {x},{y}");
         }
     }
 
@@ -335,12 +380,12 @@ mod tests {
             let offset = ((y * size + x) * 4) as usize;
             &unread.rgba()[offset..offset + 4]
         };
-        // Outside the ring nothing is drawn; the ring's edge fades instead of a hard step.
-        assert_eq!(pixel(0, 0)[3], 0);
-        assert_eq!(pixel(size - 1, 0)[3], 0);
-        assert_eq!(pixel(0, size - 1)[3], 0);
+        // On a fully transparent icon only the dot is drawn, fading at its edge.
+        for (x, y) in [(0, 0), (size - 1, 0), (0, size - 1), (size / 2, size / 2), (size - 1, size - 1)] {
+            assert_eq!(pixel(x, y)[3], 0, "{x},{y}");
+        }
         assert!(unread.rgba().chunks_exact(4).any(|pixel| pixel[3] > 0 && pixel[3] < 255));
-        assert!(unread.rgba().chunks_exact(4).all(|pixel| pixel[3] == 0 || pixel[0] > 200));
+        assert!(unread.rgba().chunks_exact(4).all(|pixel| pixel[3] == 0 || pixel[..3] == UNREAD_DOT_COLOR));
     }
 
     #[test]
