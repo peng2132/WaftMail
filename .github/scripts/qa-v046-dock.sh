@@ -68,6 +68,26 @@ old_pid=$(pgrep -nx Waft)
 look 2-running-old
 test "$(tiles)" = 1
 
+# How often does opening the app fail right after its last copy has quit? Not a check: it
+# only reports what the system answers.
+for ((i=1; i<=20; i++)); do
+    pid=$(pgrep -nx Waft)
+    kill "$pid"
+    while kill -0 "$pid" 2>/dev/null; do sleep 0.02; done
+    code=0
+    out=$(open "$app" 2>&1) || code=$?
+    sleep 2.5
+    now=$(pgrep -nx Waft || true)
+    echo "SIM $i open_exit=$code stderr=[$out] running=${now:-none} tiles=$(tiles)"
+    if [ -z "$now" ]; then
+        code=0; out=$(open "$app" 2>&1) || code=$?
+        sleep 3
+        echo "SIM $i second open_exit=$code stderr=[$out] running=$(pgrep -nx Waft || echo none)"
+    fi
+done
+sleep 6
+old_pid=$(pgrep -nx Waft)
+
 # The app under test installs the update and restarts itself.
 "$qa_dir/press-update" "$old_pid"
 gone_at=$(date +%s)
@@ -90,7 +110,7 @@ count=$(tiles)
 copies=$(pgrep -x Waft | wc -l | tr -d ' ')
 frontmost=$(front)
 running=$("$qa_dir/dock-items" Waft | grep -c '^DOCK_TILE .*running=true' || true)
-helpers=$(pgrep -f waft-reopen | wc -l | tr -d ' ')
+helpers=$(pgrep -f waft-reopen | wc -l | tr -d ' ' || true)
 echo "DOCK_RESULT build=fixed macos=$(sw_vers -productVersion) tiles=$count running_tiles=$running copies=$copies front=$frontmost helpers_left=$helpers"
 test "$count" = 1
 test "$running" = 1
