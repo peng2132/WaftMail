@@ -1,0 +1,109 @@
+name: Verify platform TLS against a legacy-cipher mail server (v0.4.5)
+on:
+  push:
+    branches: [peng/verify-v045-tls]
+permissions:
+  contents: read
+jobs:
+  platform:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS Apple silicon (Security.framework)
+            runner: macos-26
+          - name: macOS Intel (Security.framework)
+            runner: macos-26-intel
+          - name: Windows x64 (SChannel)
+            runner: windows-2025
+          - name: Ubuntu 22.04 (OpenSSL 3.0)
+            runner: ubuntu-22.04
+          - name: Ubuntu 24.04 (OpenSSL 3.0, release runner)
+            runner: ubuntu-24.04
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev libdbus-1-dev libssl-dev pkg-config
+      - name: Install the pinned Rust toolchain
+        run: rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri -> target
+          save-if: false
+      - name: Give the app an interface folder to embed
+        shell: bash
+        run: mkdir -p dist && echo '<!doctype html><title>Waft</title>' > dist/index.html
+      - name: Reach a server that only offers DHE suites through the platform TLS stack, as the image ships
+        id: shipped
+        continue-on-error: ${{ runner.os == 'Windows' }}
+        shell: bash
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml platform_tls_reaches_a_server_rustls_shares_no_suite_with -- --ignored --nocapture
+      # The hosted Windows Server images limit the cipher suites by policy, so this server
+      # refuses them. The jobs below run on Windows 11 with its default settings.
+      - name: Show what this Windows image offers and whether its own TLS stack connects
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./.github/scripts/qa-v045-schannel.ps1
+      - name: Run the mail connection tests
+        shell: bash
+        run: |
+          cargo test --locked --manifest-path src-tauri/Cargo.toml mail::
+  windows-defaults:
+    name: ${{ matrix.runner }} system TLS defaults
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2022, windows-2025, windows-11-arm]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Show the DHE suites of this image and try its own TLS stack
+        shell: pwsh
+        run: ./.github/scripts/qa-v045-schannel.ps1
+  windows-11:
+    name: Windows 11 with its default settings, the TLS library Waft uses
+    runs-on: windows-11-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Connect through the system TLS stack with the same library and settings as the app
+        shell: bash
+        working-directory: .github/qa-tls-probe
+        run: |
+          rustup show active-toolchain || true
+          cargo run --release
+  windows-11-app:
+    name: Windows 11 with its default settings, the app's own test
+    runs-on: windows-11-arm
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Give the app an interface folder to embed
+        shell: bash
+        run: mkdir -p dist && echo '<!doctype html><title>Waft</title>' > dist/index.html
+      - name: Reach the server through the platform TLS stack from the app's code
+        shell: bash
+        run: |
+          rustc --version
+          cargo test --locked --manifest-path src-tauri/Cargo.toml platform_tls_reaches_a_server_rustls_shares_no_suite_with -- --ignored --nocapture

@@ -1,0 +1,11 @@
+[package]
+name = "waft-tls-probe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+tokio = { version = "1", features = ["rt", "net", "io-util", "macros", "time"] }
+tokio-native-tls = "0.3"
