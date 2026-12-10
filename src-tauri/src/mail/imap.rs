@@ -33,6 +33,84 @@ impl async_imap::Authenticator for XOAuth2Auth {
     }
 }
 
+async fn connect_tcp(addr: &str) -> Result<TcpStream, String> {
+    tokio::time::timeout(std::time::Duration::from_secs(15), TcpStream::connect(addr))
+        .await
+        .map_err(|_| format!("连接 IMAP 服务器超时（{addr}），请检查网络或代理设置"))?
+        .map_err(|e| format!("无法连接 IMAP 服务器 {addr}: {e}"))
+}
+
+enum OpenError {
+    Failed(String),
+    /// rustls could not agree on a cipher suite or version with the server.
+    Incompatible(String),
+}
+
+impl OpenError {
+    fn message(self) -> String {
+        match self {
+            OpenError::Failed(message) | OpenError::Incompatible(message) => message,
+        }
+    }
+}
+
+async fn starttls(tcp: TcpStream) -> Result<TcpStream, String> {
+    let mut client = async_imap::Client::new(tcp);
+    let _greeting =
+        tokio::time::timeout(std::time::Duration::from_secs(10), client.read_response())
+            .await
+            .map_err(|_| "读取 IMAP 欢迎信息超时".to_string())?
+            .map_err(|e| format!("读取 IMAP 欢迎信息失败: {e}"))?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client.run_command_and_check_ok("STARTTLS", None),
+    )
+    .await
+    .map_err(|_| "IMAP STARTTLS 协商超时".to_string())?
+    .map_err(|e| format!("IMAP STARTTLS 不可用: {e}"))?;
+    Ok(client.into_inner())
+}
+
+async fn open_stream(
+    cfg: &ServerConfig,
+    host: &str,
+    addr: &str,
+    tcp: TcpStream,
+    platform_tls: bool,
+) -> Result<BoxedStream, OpenError> {
+    let (stage, tcp) = if cfg.imap_tls {
+        ("TLS", tcp)
+    } else {
+        ("STARTTLS", starttls(tcp).await.map_err(OpenError::Failed)?)
+    };
+    let limit = std::time::Duration::from_secs(15);
+    let timed_out = |_| OpenError::Failed(format!("IMAP {stage} 握手超时（{addr}）"));
+    if platform_tls {
+        let tls = tokio::time::timeout(limit, tls::connect_platform(host, tcp))
+            .await
+            .map_err(timed_out)?
+            .map_err(|e| OpenError::Failed(format!("IMAP {stage} 握手失败: {e}")))?;
+        return Ok(Box::new(tls));
+    }
+    let connector = tls::connector().map_err(OpenError::Failed)?;
+    let server_name = ServerName::try_from(host.to_string())
+        .map_err(|_| OpenError::Failed(format!("无效的 IMAP 主机名: {host}")))?;
+    match tokio::time::timeout(limit, connector.connect(server_name, tcp))
+        .await
+        .map_err(timed_out)?
+    {
+        Ok(tls) => Ok(Box::new(tls)),
+        Err(e) => {
+            let message = tls::connection_error("IMAP", &format!("{stage} 握手失败"), &e);
+            if tls::needs_platform_tls(&e) {
+                Err(OpenError::Incompatible(message))
+            } else {
+                Err(OpenError::Failed(message))
+            }
+        }
+    }
+}
+
 pub(crate) async fn connect_imap(
     cfg: &ServerConfig,
     email: &str,
@@ -44,52 +122,16 @@ pub(crate) async fn connect_imap(
         return Err("缺少 IMAP 服务器地址".into());
     }
     let addr = format!("{host}:{}", cfg.imap_port);
-    let tcp = tokio::time::timeout(std::time::Duration::from_secs(15), TcpStream::connect(&addr))
-        .await
-        .map_err(|_| format!("连接 IMAP 服务器超时（{addr}），请检查网络或代理设置"))?
-        .map_err(|e| format!("无法连接 IMAP 服务器 {addr}: {e}"))?;
-
-    let stream: BoxedStream = if cfg.imap_tls {
-        let connector = tls::connector()?;
-        let server_name = ServerName::try_from(host.to_string())
-            .map_err(|_| format!("无效的 IMAP 主机名: {host}"))?;
-        let tls = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            connector.connect(server_name, tcp),
-        )
-        .await
-        .map_err(|_| format!("IMAP TLS 握手超时（{addr}）"))?
-        .map_err(|e| tls::connection_error("IMAP", "TLS 握手失败", &e))?;
-        Box::new(tls)
-    } else {
-        // Plain TCP + STARTTLS upgrade
-        let mut client = async_imap::Client::new(tcp);
-        let _greeting = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            client.read_response(),
-        )
-        .await
-        .map_err(|_| "读取 IMAP 欢迎信息超时".to_string())?
-        .map_err(|e| format!("读取 IMAP 欢迎信息失败: {e}"))?;
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            client.run_command_and_check_ok("STARTTLS", None),
-        )
-        .await
-        .map_err(|_| "IMAP STARTTLS 协商超时".to_string())?
-        .map_err(|e| format!("IMAP STARTTLS 不可用: {e}"))?;
-        let inner = client.into_inner();
-        let connector = tls::connector()?;
-        let server_name = ServerName::try_from(host.to_string())
-            .map_err(|_| format!("无效的 IMAP 主机名: {host}"))?;
-        let tls = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            connector.connect(server_name, inner),
-        )
-        .await
-        .map_err(|_| format!("IMAP STARTTLS 握手超时（{addr}）"))?
-        .map_err(|e| tls::connection_error("IMAP", "STARTTLS 握手失败", &e))?;
-        Box::new(tls)
+    let tcp = connect_tcp(&addr).await?;
+    let stream = match open_stream(cfg, host, &addr, tcp, false).await {
+        Ok(stream) => stream,
+        Err(OpenError::Incompatible(first)) => {
+            let tcp = connect_tcp(&addr).await?;
+            open_stream(cfg, host, &addr, tcp, true)
+                .await
+                .map_err(|e| format!("{first}（系统 TLS 重试: {}）", e.message()))?
+        }
+        Err(OpenError::Failed(message)) => return Err(message),
     };
 
     let mut client = async_imap::Client::new(stream);

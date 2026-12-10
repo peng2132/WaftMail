@@ -369,3 +369,25 @@ async fn mail_tls_trust_policy() {
         }
     }
 }
+
+#[test]
+fn cipher_mismatch_retries_with_platform_tls() {
+    use rustls::{AlertDescription, PeerIncompatible};
+    let io = |error: Error| std::io::Error::new(std::io::ErrorKind::InvalidData, error);
+    for error in [
+        Error::AlertReceived(AlertDescription::HandshakeFailure),
+        Error::AlertReceived(AlertDescription::ProtocolVersion),
+        Error::PeerIncompatible(PeerIncompatible::NoCipherSuitesInCommon),
+    ] {
+        assert!(super::needs_platform_tls(&io(error)));
+    }
+    for error in [
+        Error::InvalidCertificate(CertificateError::Expired),
+        Error::InvalidCertificate(CertificateError::UnknownIssuer),
+        Error::AlertReceived(AlertDescription::BadCertificate),
+    ] {
+        assert!(!super::needs_platform_tls(&io(error)));
+    }
+    let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+    assert!(!super::needs_platform_tls(&reset));
+}
