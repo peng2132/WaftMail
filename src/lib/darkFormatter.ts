@@ -565,6 +565,14 @@ const darkHtmlCache = createLruCache<string, string>({
   weigh: (darkHtml, rawHtml) => rawHtml.length + darkHtml.length,
 });
 
+/**
+ * Forgets the remembered dark versions. Each entry holds a mail's HTML twice (as given and
+ * darkened), so with the window out of sight they are the largest thing still kept.
+ */
+export function clearDarkHtmlCache(): void {
+  darkHtmlCache.clear();
+}
+
 /** `transformHtmlForDarkMode`, remembering what it returned for recently shown mail. */
 export function transformHtmlForDarkModeCached(
   rawHtml: string,

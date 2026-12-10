@@ -258,6 +258,18 @@ export const api = {
   saveSettings: (settings: AppSettings, accountOrganizationPatch: Record<string, AccountOrganization | null> = {}) =>
     invoke<AppSettings>("save_settings", { settings, accountOrganizationPatch }),
   trimMemory: () => invoke<void>("trim_memory"),
+  /** Hands the view over so that the hidden main window can go, unless it is needed again. */
+  releaseMainWindow: (view: unknown, turn: number) =>
+    invoke<void>("release_main_window", { view, turn }),
+  /** The view handed over by the page this one replaces, once. */
+  keepMainWindow: (turn: number, reasons: string[]) =>
+    invoke<void>("keep_main_window", { turn, reasons }),
+  takeReleasedView: () => invoke<unknown>("take_released_view"),
+  takeMissedEvents: () =>
+    invoke<{ deliveries?: unknown; syncStatuses?: unknown } | null>("take_missed_events"),
+  /** `turn` names the request; the answer hands it back so a stale one is ignored. */
+  onReleaseRequested: (cb: (turn: number) => void): Promise<UnlistenFn> =>
+    listen<number>("waftmail://release-main-window", (event) => cb(event.payload)),
   webdavStatus: () => invoke<WebDavStatus>("webdav_status"),
   previewWebdavSync: (request: WebDavSetup) =>
     invoke<WebDavPreview>("preview_webdav_sync", { request }),

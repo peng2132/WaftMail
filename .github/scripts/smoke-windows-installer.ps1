@@ -321,6 +321,91 @@ if (msg.result?.exceptionDetails) { throw new Error(JSON.stringify(msg.result.ex
         throw 'Normal launch did not reveal the --minimized background instance.'
     }
     Write-Host 'Verified normal launch wakes the --minimized background Waft window.'
+
+    # Left in the tray for a while, Waft lets go of its window and of the WebView2 processes
+    # behind it, keeps running, and builds the window where it was when it is opened again.
+    if ($VisualDirectory) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class WaftReleased {
+    [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out Rect bounds);
+}
+'@
+        $webViewsOf = {
+            param([int] $hostId)
+            @(Get-CimInstance Win32_Process -Filter "Name = 'msedgewebview2.exe' AND ParentProcessId = $hostId").Count
+        }
+        $windowOf = {
+            param([int] $hostId, [string] $failure)
+            $waited = [Diagnostics.Stopwatch]::StartNew()
+            do {
+                $found = [WaftTray]::FindVisibleMainWindow([uint32]$hostId)
+                if ($found -ne [IntPtr]::Zero) { return $found }
+                Start-Sleep -Milliseconds 250
+            } while ($waited.Elapsed.TotalSeconds -lt 45)
+            throw $failure
+        }
+        $frameOf = {
+            param([IntPtr] $hwnd)
+            $bounds = New-Object 'WaftReleased+Rect'
+            if (![WaftReleased]::GetWindowRect($hwnd, [ref]$bounds)) { throw 'Could not read the Waft window frame.' }
+            "$($bounds.Left),$($bounds.Top) $($bounds.Right - $bounds.Left)x$($bounds.Bottom - $bounds.Top)"
+        }
+        $previous = $app.Id
+        $app.Kill()
+        $app.WaitForExit()
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        while ((& $webViewsOf $previous) -gt 0 -and $timer.Elapsed.TotalSeconds -lt 20) {
+            Start-Sleep -Milliseconds 250
+        }
+        $env:WAFT_RELEASE_HIDDEN_WINDOW_AFTER_SECS = '3'
+        try {
+            $app = Start-Process @launch
+            $window = & $windowOf $app.Id 'Waft did not open its window before the background release check.'
+            $pageCheck = Join-Path $PSScriptRoot 'check-released-window.mjs'
+            $picked = node $pageCheck pick $port
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($picked)) {
+                throw 'Could not open a conversation before closing the window.'
+            }
+            $picked = "$picked".Trim()
+            $frame = & $frameOf $window
+            if ((& $webViewsOf $app.Id) -eq 0) { throw 'Expected WebView2 processes under the running Waft.' }
+            [void][WaftTray]::PostMessageW($window, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) # WM_CLOSE
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            while (([WaftReleased]::IsWindow($window) -or (& $webViewsOf $app.Id) -gt 0) -and $timer.Elapsed.TotalSeconds -lt 90) {
+                Start-Sleep -Milliseconds 500
+                $app.Refresh()
+                if ($app.HasExited) { throw 'Waft quit instead of releasing its window in the background.' }
+            }
+            if ([WaftReleased]::IsWindow($window)) { throw 'The window left in the tray was not released within 90 seconds.' }
+            $left = & $webViewsOf $app.Id
+            if ($left -gt 0) { throw "$left WebView2 process(es) stayed after the window was released." }
+            Start-Sleep -Seconds 2
+            $app.Refresh()
+            if ($app.HasExited) { throw 'Waft quit after releasing its window in the background.' }
+            Write-Host "Left in the tray, Waft released its window and WebView2 processes after $([int]$timer.Elapsed.TotalSeconds) s and kept running."
+            $again = Start-Process -FilePath $binary -PassThru
+            if (!$again.WaitForExit(30000)) {
+                $again.Kill()
+                throw 'A launch after the release kept running instead of handing over.'
+            }
+            $rebuilt = & $windowOf $app.Id 'Launching Waft again did not rebuild the released window.'
+            $rebuiltFrame = & $frameOf $rebuilt
+            if ($rebuiltFrame -ne $frame) {
+                throw "The rebuilt window is at $rebuiltFrame; it was released at $frame."
+            }
+            node $pageCheck selected $port $picked | Out-Host
+            if ($LASTEXITCODE -ne 0) {
+                throw "The rebuilt window did not return to conversation $picked."
+            }
+            Write-Host "The rebuilt window came back at $rebuiltFrame showing conversation $picked."
+        } finally {
+            Remove-Item Env:\WAFT_RELEASE_HIDDEN_WINDOW_AFTER_SECS -ErrorAction SilentlyContinue
+        }
+    }
 }
 finally {
     if ($null -ne $browserPolicy) {

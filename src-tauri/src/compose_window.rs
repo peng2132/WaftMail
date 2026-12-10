@@ -60,6 +60,9 @@ pub async fn open_compose_window(
     draft: Value,
     title: String,
 ) -> Result<(), String> {
+    // The main window's page does the follow-up once this message is sent or saved. If it was
+    // released in the background, bring it back, still out of sight.
+    let _ = crate::main_window::open(&app, crate::main_window::Then::StayHidden);
     let (label, cascade) = {
         let mut drafts = windows.drafts.lock().map_err(|_| "写信窗口状态异常")?;
         drafts.retain(|label, _| app.get_webview_window(label).is_some());

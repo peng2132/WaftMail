@@ -1,12 +1,14 @@
 import { escapeText, latestReplyMessage, replyFields, type ReplyMode } from "@/lib/reply";
 import { readMessageBody, trimMessageBodyCache, warmMessageBody } from "@/lib/messageBody";
 import { clearSanitizeCache } from "@/lib/emailSanitizer";
+import { clearDarkHtmlCache } from "@/lib/darkFormatter";
 import { confirmMailAction } from "@/lib/mailConfirmation";
 import { threadsInListOrder } from "@/lib/threadSelection";
 import { destinationName, rememberMoveTarget, type MoveDestination } from "@/lib/moveTargets";
 import { jsonEqual } from "@/lib/jsonEqual";
 import { perfMark } from "@/lib/perf";
 import { effectiveTriageFilter } from "@/lib/triage";
+import { holdRestoredPlaces, type ReleasedView } from "@/lib/releasedView";
 import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
 import { toast } from "sonner";
@@ -442,6 +444,53 @@ export function trimInactiveCaches(): void {
   const keepIds = new Set(activeDetail?.messages.map((message) => message.id) ?? []);
   trimMessageBodyCache(keepIds);
   clearSanitizeCache();
+  clearDarkHtmlCache();
+}
+
+/** What the window is showing, for the page that will replace this one (see `releasedView`). */
+export function captureView(
+  page: Pick<ReleasedView, "showCompletedTodos" | "listScrollTop" | "readerScrollTop" | "translationTarget">
+): ReleasedView {
+  const s = useWaftmailStore.getState();
+  return {
+    version: 1,
+    viewMode: s.viewMode,
+    activeAccountId: s.activeAccountId,
+    activeFolderRole: s.activeFolderRole,
+    activeFolderId: s.activeFolderId,
+    onlyUnread: s.onlyUnread,
+    hasAttachment: s.hasAttachment,
+    triageFilter: s.triageFilter,
+    listLimit: s.listLimit,
+    selectedThreadId: s.selectedThreadId,
+    todoSelection: s.todoSelection,
+    detachedSelection: s.selectedThreadId !== null && detachedSelection?.id === s.selectedThreadId,
+    flowIndex: s.flowIndex,
+    flowHandledToday: s.flowHandledToday,
+    ...page,
+  };
+}
+
+/** Starts this page from the view its predecessor handed over. Call before `bootstrap`. */
+export function restoreView(view: ReleasedView): void {
+  detachedSelection =
+    view.detachedSelection && view.selectedThreadId ? { id: view.selectedThreadId } : null;
+  holdRestoredPlaces(view);
+  useWaftmailStore.setState({
+    viewMode: view.viewMode,
+    focusStack: view.viewMode === "flow" ? ["flow"] : ["list"],
+    activeAccountId: view.activeAccountId,
+    activeFolderRole: view.activeFolderRole,
+    activeFolderId: view.activeFolderId,
+    onlyUnread: view.onlyUnread,
+    hasAttachment: view.hasAttachment,
+    triageFilter: view.triageFilter,
+    listLimit: Math.max(THREAD_PAGE_SIZE, view.listLimit),
+    selectedThreadId: view.selectedThreadId,
+    todoSelection: view.todoSelection,
+    flowIndex: view.flowIndex,
+    flowHandledToday: view.flowHandledToday,
+  });
 }
 
 let prefetchTimer: number | undefined;
@@ -501,6 +550,11 @@ async function refreshAccounts() {
   useWaftmailStore.setState((s) => ({ accounts: shareList(s.accounts, accounts), accountsReady: true }));
   const gone = previous.filter((old) => !accounts.some((account) => account.id === old.id));
   if (gone.length) forgetAccounts(gone, accounts);
+  // A view restored after the page was released may name a mailbox removed meanwhile.
+  const state = useWaftmailStore.getState();
+  if (state.activeAccountId !== null && !accounts.some((account) => account.id === state.activeAccountId)) {
+    void state.selectAccount(null).catch(() => {});
+  }
 }
 
 /**
@@ -729,7 +783,11 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
   syncStatus: {},
 
   bootstrap: async () => {
-    // The thread list does not depend on settings; fetch it alongside everything else.
+    // A view restored after a background release can hold a filter that only applies once
+    // the decision settings are known, so those come first. A normal start has no filter.
+    const decisionFirst = get().triageFilter === null ? null : api.getDecisionConfig().catch(() => null);
+    if (decisionFirst) set({ decisionConfig: await decisionFirst });
+    // The thread list does not otherwise depend on settings; fetch it alongside everything else.
     const threadsDone = get().refreshThreads().catch(() => {
       toast.error(uiText("暂时无法加载邮件正文，请稍后重试"));
     });
@@ -737,10 +795,10 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
       api.listProviderPresets(),
       api.getAiConfig().catch(() => null),
       api.getTranslationConfig().catch(() => null),
-      api.getDecisionConfig().catch(() => null),
+      decisionFirst ?? api.getDecisionConfig().catch(() => null),
       loadSettings().catch(() => { toast.error(uiText("无法读取设置，请稍后重试")); }),
       refreshAccounts(),
-      refreshFolders(null),
+      refreshFolders(get().activeAccountId),
     ]);
     set({ presets, aiConfig, translationConfig, decisionConfig });
     await threadsDone;

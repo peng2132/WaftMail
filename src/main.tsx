@@ -5,7 +5,8 @@ import { api, type StartupIssue } from "@/lib/tauri";
 import { installIntroDevTools, startLaunchIntro } from "@/lib/launchIntro";
 import { forgetFirstRun, useFirstRun } from "@/lib/firstRun";
 import { isComposeWindow } from "@/lib/composeWindow";
-import { loadSettings } from "@/store/useWaftmailStore";
+import { loadSettings, restoreView } from "@/store/useWaftmailStore";
+import { parseReleasedView } from "@/lib/releasedView";
 import { applyWindowsAppearance } from "@/lib/windowsAppearance";
 import "./styles/index.css";
 
@@ -60,6 +61,11 @@ class AppErrorBoundary extends Component<
   }
 }
 
+// Taken once however often the effect below runs (React runs it twice in development).
+let handedOver: Promise<ReturnType<typeof parseReleasedView>> | undefined;
+const takeHandedOverView = () =>
+  (handedOver ??= api.takeReleasedView().then(parseReleasedView, () => null));
+
 function StartupGate() {
   useUiLanguage();
   const [issue, setIssue] = useState<StartupIssue | null>();
@@ -67,10 +73,13 @@ function StartupGate() {
     let cancelled = false;
     void Promise.all([
       api.getStartupIssue(),
+      // The page this one replaces, if it was released in the background, left its view.
+      takeHandedOverView(),
       loadSettings().catch(() => {}),
     ]).then(
-      ([result]) => {
+      ([result, released]) => {
         if (cancelled) return;
+        if (released) restoreView(released);
         if (!result) {
           const firstRun = useFirstRun.getState();
           if (firstRun.phase === "intro") startLaunchIntro(firstRun.finishIntro);

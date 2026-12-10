@@ -89,6 +89,7 @@ import { api } from "@/lib/tauri";
 import { moveOptions, recentMoveTargets, recentRank } from "@/lib/moveTargets";
 import { cn } from "@/lib/cn";
 import { withYearWhenOlder } from "@/lib/listTime";
+import { takeRestoredReader } from "@/lib/releasedView";
 import type { AttachmentInfo, MessageDetail } from "@/types/mail";
 
 /** A mailing list the user can leave from the message header. */
@@ -716,6 +717,61 @@ export const ThreadReader = memo(function ThreadReader({
       setTranslatedSubject(null);
     }
   };
+
+  // A page rebuilt after a background release returns to the place in the letter that was
+  // open, and to its translation. The letter grows as its parts load, so the scroll
+  // position is applied as soon as the page is long enough, unless the user scrolls first.
+  const restoredThreadId = activeDetail?.summary.id;
+  const restoredPlace = useRef<(NonNullable<ReturnType<typeof takeRestoredReader>> & { translated?: boolean }) | null>(null);
+  useEffect(() => {
+    if (!restoredThreadId) return;
+    // Kept in a ref so that an effect React runs twice (development) still finds it.
+    const restored: typeof restoredPlace.current =
+      restoredPlace.current?.threadId === restoredThreadId
+        ? restoredPlace.current
+        : takeRestoredReader(restoredThreadId);
+    restoredPlace.current = restored;
+    if (!restored) return;
+    if (restored.translationTarget && !restored.translated) {
+      restored.translated = true;
+      startTranslate(restored.translationTarget);
+    }
+    const scroller = scrollRef.current;
+    if (!scroller || restored.scrollTop <= 0) {
+      restoredPlace.current = null;
+      return;
+    }
+    const started = performance.now();
+    let timer = 0;
+    const stopWatching = () => {
+      window.clearInterval(timer);
+      scroller.removeEventListener("wheel", finish);
+      scroller.removeEventListener("pointerdown", finish);
+      window.removeEventListener("keydown", finish);
+    };
+    const finish = () => {
+      restoredPlace.current = null;
+      stopWatching();
+    };
+    const place = () => {
+      const reachable = scroller.scrollHeight - scroller.clientHeight;
+      if (reachable >= restored.scrollTop) {
+        scroller.scrollTop = restored.scrollTop;
+        finish();
+      } else if (performance.now() - started > 5000) {
+        scroller.scrollTop = reachable;
+        finish();
+      }
+    };
+    scroller.addEventListener("wheel", finish, { passive: true });
+    scroller.addEventListener("pointerdown", finish);
+    window.addEventListener("keydown", finish);
+    timer = window.setInterval(place, 100);
+    place();
+    return stopWatching;
+    // Runs once per opened letter; `startTranslate` reads that letter from this render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [restoredThreadId]);
 
   const showOriginal = () => {
     subjectReqRef.current += 1;
@@ -1531,6 +1587,8 @@ export const ThreadReader = memo(function ThreadReader({
       {/* Single Outer Vertical Scroll Container */}
       <div
         ref={scrollRef}
+        data-waft-scroll="reader"
+        data-translation-target={translationTarget ?? undefined}
         onScroll={(e) => {
           const top = e.currentTarget.scrollTop > 16;
           if (top !== scrolled) setScrolled(top);

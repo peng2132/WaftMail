@@ -53,8 +53,12 @@ pub fn unread_tooltip(language: &str) -> &'static str {
     }
 }
 
-/// Shows, restores and focuses the main window.
+/// Shows, restores and focuses the main window. If its page was released while Waft sat in
+/// the background, the window is built again first.
 pub fn show_main<R: Runtime>(app: &AppHandle<R>) {
+    if crate::main_window::open(app, crate::main_window::Then::Show) {
+        return;
+    }
     if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
         let _ = window.unminimize();
         let _ = window.show();
@@ -85,11 +89,15 @@ pub fn hide_instead_of_closing<R: Runtime>(window: &Window<R>) -> bool {
         let window = window.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(800));
+            crate::main_window::remember_frame(window.app_handle());
             let _ = window.hide();
+            crate::main_window::hidden(window.app_handle());
         });
         return true;
     }
+    crate::main_window::remember_frame(window.app_handle());
     let _ = window.hide();
+    crate::main_window::hidden(window.app_handle());
     true
 }
 
