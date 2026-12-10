@@ -1,0 +1,77 @@
+name: Verify the Windows tray icon for v0.4.4
+on:
+  push:
+    branches: [peng/verify-tray-v044]
+permissions:
+  contents: read
+jobs:
+  platform:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows tray with this change
+            variant: fixed
+            icons: 1
+          - name: Windows tray with the v0.4.3 code
+            variant: two-icons
+            icons: 2
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - name: Install the pinned Rust toolchain
+        run: rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri -> target
+          key: x86_64-pc-windows-msvc
+          save-if: false
+      - name: Prepare the synthetic unread mail fixture
+        shell: bash
+        run: |
+          python -c 'import os,pathlib; p=pathlib.Path(os.environ["RUNNER_TEMP"])/"waft-tray"; p.mkdir(); open(os.environ["GITHUB_ENV"],"a").write(f"WAFT_TRAY_SMOKE_DIR={p}\n")'
+          python .github/scripts/prepare-tray-test.py ${{ matrix.variant }}
+          pnpm install --frozen-lockfile
+      - name: Build the instrumented Windows installer
+        shell: bash
+        run: pnpm tauri build --debug --target x86_64-pc-windows-msvc --bundles nsis --ci --no-sign -- --locked
+      - name: Install it
+        shell: pwsh
+        run: |
+          $installer = (Get-ChildItem src-tauri/target/x86_64-pc-windows-msvc/debug/bundle/nsis/*-setup.exe).FullName
+          $dir = Join-Path $env:LOCALAPPDATA WaftAcceptance
+          $process = Start-Process $installer -ArgumentList "/S /D=$dir" -PassThru -Wait
+          if ($process.ExitCode -ne 0) { throw "Installer failed" }
+          python -m pip install --quiet pillow
+      - name: Start Waft on the interactive desktop and watch its tray icons
+        shell: pwsh
+        timeout-minutes: 6
+        run: |
+          $action = New-ScheduledTaskAction -Execute "$env:LOCALAPPDATA\WaftAcceptance\Waft.exe"
+          $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+          $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+          Register-ScheduledTask -TaskName WaftAcceptance -Action $action -Principal $principal
+          Start-ScheduledTask -TaskName WaftAcceptance
+          python .github/scripts/observe-tray.py ${{ matrix.icons }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: tray-${{ matrix.variant }}
+          path: ${{ runner.temp }}/waft-tray
+          retention-days: 7
