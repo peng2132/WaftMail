@@ -4240,16 +4240,16 @@ fn remember_trash_origins(
     const KEPT_FOR: i64 = 180 * 24 * 3_600_000;
     conn.execute("DELETE FROM trash_origins WHERE trashed_at < ?1", [now - KEPT_FOR])
         .map_err(|e| e.to_string())?;
-    // The same mail can sit in several folders (Gmail over IMAP keeps a copy under each
-    // label). Later rows replace earlier ones: the Inbox wins, then a folder of the user's.
+    // The same mail can sit in several folders: a message sent to oneself is in Sent and in
+    // the Inbox, and Gmail over IMAP keeps a copy under each label. Each copy has its own note.
     conn.execute(
         "INSERT OR REPLACE INTO trash_origins
             (account_id, rfc_message_id, thread_id, folder_id, in_inbox, was_archived, trashed_at)
          SELECT m.account_id, m.rfc_message_id, m.thread_id, m.folder_id, m.in_inbox, t.is_archived, ?3
          FROM messages m JOIN threads t ON t.id=m.thread_id LEFT JOIN folders f ON f.id=m.folder_id
          WHERE m.thread_id=?1 AND (?2 IS NULL OR m.id=?2) AND m.is_trash=0 AND m.is_spam=0
-           AND trim(m.rfc_message_id)<>'' AND COALESCE(f.role,'') NOT IN ('trash','spam')
-         ORDER BY m.in_inbox, COALESCE(f.role,'') NOT IN ('archive','all'), m.rowid",
+           AND m.folder_id IS NOT NULL
+           AND trim(m.rfc_message_id)<>'' AND COALESCE(f.role,'') NOT IN ('trash','spam')",
         params![thread_id, message_id, now],
     ).map_err(|e| e.to_string())?;
     Ok(())
@@ -4298,12 +4298,12 @@ fn restore_from_trash(
     local_only: bool,
     only: Option<&[String]>,
 ) -> Result<Vec<PendingOp>, String> {
-    let trashed: Vec<(String, String, bool, bool)> = {
+    let trashed: Vec<(String, String, bool, bool, Option<String>)> = {
         let mut stmt = conn.prepare_cached(
-            "SELECT id, rfc_message_id, is_draft, is_sent FROM messages
+            "SELECT id, rfc_message_id, is_draft, is_sent, folder_id FROM messages
              WHERE thread_id=?1 AND is_trash=1 ORDER BY date, rowid",
         ).map_err(|e| e.to_string())?;
-        let rows = stmt.query_map([thread_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+        let rows = stmt.query_map([thread_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))
             .map_err(|e| e.to_string())?;
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
             .into_iter()
@@ -4322,18 +4322,35 @@ fn restore_from_trash(
     };
 
     // One queued operation per destination; most conversations have a single one.
-    let mut groups: Vec<(Option<String>, Vec<String>)> = Vec::new();
+    let mut groups: Vec<(Option<String>, bool, Vec<String>)> = Vec::new();
     let mut was_archived = false;
     let mut last_folder = None;
-    for (id, rfc_message_id, is_draft, is_sent) in &trashed {
-        let origin: Option<(String, bool, bool)> = conn.query_row(
-            "SELECT o.folder_id, o.in_inbox, o.was_archived FROM trash_origins o
-             JOIN folders f ON f.id=o.folder_id AND f.account_id=o.account_id
-             WHERE o.account_id=?1 AND o.rfc_message_id=?2 AND trim(?2)<>''
-               AND f.is_present IS NOT 0 AND f.role NOT IN ('trash','spam')",
-            params![account_id, rfc_message_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        ).optional().map_err(|e| e.to_string())?;
+    // The notes already given to a copy of the same message in this conversation.
+    let mut taken: Vec<(&str, String)> = Vec::new();
+    for (id, rfc_message_id, is_draft, is_sent, own_folder) in &trashed {
+        // The Inbox first, then a folder of the user's, then the archive.
+        let noted: Vec<(String, bool, bool)> = {
+            let mut stmt = conn.prepare_cached(
+                "SELECT o.folder_id, o.in_inbox, o.was_archived FROM trash_origins o
+                 JOIN folders f ON f.id=o.folder_id AND f.account_id=o.account_id
+                 WHERE o.account_id=?1 AND o.rfc_message_id=?2 AND trim(?2)<>''
+                   AND f.is_present IS NOT 0 AND f.role NOT IN ('trash','spam')
+                 ORDER BY o.in_inbox DESC, f.role NOT IN ('archive','all') DESC, o.folder_id",
+            ).map_err(|e| e.to_string())?;
+            let rows = stmt.query_map(params![account_id, rfc_message_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())?
+        };
+        let free = |folder: &String| !taken.iter().any(|(message, used)| *message == rfc_message_id.as_str() && used == folder);
+        // A copy that has not been read again since it was trashed still names the folder it
+        // was in. One the server has moved is as good as any other copy of the same message.
+        let origin = noted.iter()
+            .find(|(folder, ..)| own_folder.as_ref() == Some(folder) && free(folder))
+            .or_else(|| noted.iter().find(|(folder, ..)| free(folder)))
+            .cloned();
+        if let Some((folder, ..)) = &origin {
+            taken.push((rfc_message_id.as_str(), folder.clone()));
+        }
         let (folder, in_inbox, archived) = match origin {
             Some((folder, in_inbox, archived)) => (Some(folder), in_inbox, archived),
             None if *is_draft => (role_folder("drafts")?, false, false),
@@ -4342,21 +4359,26 @@ fn restore_from_trash(
         };
         conn.execute("UPDATE messages SET is_trash=0, in_inbox=?2 WHERE id=?1", params![id, in_inbox])
             .map_err(|e| e.to_string())?;
+        was_archived |= archived;
+        last_folder.clone_from(&folder);
+        match groups.iter_mut().find(|(target, ..)| *target == folder) {
+            Some((.., ids)) => ids.push(id.clone()),
+            None => groups.push((folder, in_inbox, vec![id.clone()])),
+        }
+    }
+    for (_, rfc_message_id, ..) in &trashed {
         conn.execute(
             "DELETE FROM trash_origins WHERE account_id=?1 AND rfc_message_id=?2",
             params![account_id, rfc_message_id],
         ).map_err(|e| e.to_string())?;
-        was_archived |= archived;
-        last_folder.clone_from(&folder);
-        match groups.iter_mut().find(|(target, _)| *target == folder) {
-            Some((_, ids)) => ids.push(id.clone()),
-            None => groups.push((folder, vec![id.clone()])),
-        }
     }
+    // The Inbox goes first: where the server keeps one message for several copies, the first
+    // move decides where it ends up.
+    groups.sort_by_key(|(_, in_inbox, _)| !in_inbox);
 
     let mut ops = Vec::new();
     if !local_only {
-        for (target, ids) in &groups {
+        for (target, _, ids) in &groups {
             ops.push(enqueue_restore(
                 conn, account_id,
                 MutationOpPayload {

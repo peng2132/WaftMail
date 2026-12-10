@@ -1146,7 +1146,7 @@ pub(crate) async fn apply_imap_action(
             }
         } else if let (Some(destination), Some(mode)) = (destination, mode) {
             let uid_set = uids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
-            if destination == folder {
+            if same_mailbox(destination, folder) {
                 not_yet_read_in_trash |= action == "restore";
                 continue;
             }
@@ -1165,7 +1165,14 @@ pub(crate) async fn apply_imap_action(
     Ok(())
 }
 
-/// Finds mail in the Trash by its Message-ID and moves it to `destination`.
+/// Whether two names are the same mailbox. Only the Inbox is spelled in more than one way.
+fn same_mailbox(a: &str, b: &str) -> bool {
+    a == b || (a.eq_ignore_ascii_case("INBOX") && b.eq_ignore_ascii_case("INBOX"))
+}
+
+/// Finds mail in the Trash by its Message-ID and moves it to `destination`. For each message
+/// it moves as many copies as were asked for, the ones that reached the Trash last: an older
+/// copy that was deleted before stays there.
 #[allow(clippy::too_many_arguments)]
 async fn restore_by_message_id(
     session: &mut ImapSession,
@@ -1186,23 +1193,28 @@ async fn restore_by_message_id(
     if trash.next().is_some() {
         return Err(MOVE_TARGET_UNCLEAR.into());
     }
-    if folder == destination {
+    if same_mailbox(&folder, destination) {
         return Ok(());
     }
     moves.selected = None;
     session.select(&folder).await.map_err(|e| e.to_string())?;
-    let mut found = std::collections::BTreeSet::new();
+    let mut wanted = std::collections::BTreeMap::<&str, usize>::new();
     for id in &payload.rfc_message_ids {
+        *wanted.entry(id.trim()).or_default() += 1;
+    }
+    let mut found = std::collections::BTreeSet::new();
+    for (id, copies) in wanted {
         // Anything that could end the quoted string early is not a Message-ID a server
         // would have stored.
-        let id = id.trim();
         if id.is_empty() || id.contains(['"', '\\', '\r', '\n']) {
             continue;
         }
-        found.extend(
-            checked_uid_search(session, &format!(r#"HEADER Message-ID "{id}""#)).await?
-                .ok_or("无法在废纸篓中查找要恢复的邮件")?,
-        );
+        let mut matches: Vec<u32> = checked_uid_search(session, &format!(r#"HEADER Message-ID "{id}""#)).await?
+            .ok_or("无法在废纸篓中查找要恢复的邮件")?
+            .into_iter()
+            .collect();
+        matches.sort_unstable_by(|a, b| b.cmp(a));
+        found.extend(matches.into_iter().take(copies));
     }
     if found.is_empty() {
         return Ok(());

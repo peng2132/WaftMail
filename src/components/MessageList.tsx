@@ -198,7 +198,7 @@ const ThreadRow = memo(function ThreadRow({
   const avatarStyle = getAvatarStyle(sender.email || sender.name, isDark);
   const mutate = (action: ThreadAction) =>
     void useWaftmailStore.getState().mutateThreads([t.id], action);
-  const removal = deleteEntry(t.isTrash, folderRole);
+  const removal = deleteEntry(t.isTrash, folderRole, [t.isDraft]);
 
   return (
     <div
@@ -469,7 +469,7 @@ function ThreadMenuItems({ thread: t, ids, onCustomSnooze }: {
   const members = multi ? threadsInListOrder(threads, ids) : [t];
   const anyUnread = members.some((x) => x.isUnread);
   const allStarred = members.length > 0 && members.every((x) => x.isStarred);
-  const removal = deleteEntry(members.length > 0 && members.every((x) => x.isTrash), activeFolderRole);
+  const removal = deleteEntry(members.length > 0 && members.every((x) => x.isTrash), activeFolderRole, members.map((x) => x.isDraft));
   return (
     <>
       {multi ? (
@@ -709,6 +709,7 @@ export const MessageList = memo(function MessageList() {
   const checkedRemoval = deleteEntry(
     checkedThreads.length > 0 && checkedThreads.every((t) => t.isTrash),
     activeFolderRole,
+    checkedThreads.map((t) => t.isDraft),
   );
 
   const isCompact = settings.listDensity === "list";

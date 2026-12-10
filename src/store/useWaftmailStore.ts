@@ -14,6 +14,7 @@ import { useShallow } from "zustand/react/shallow";
 import { toast } from "sonner";
 import { api } from "@/lib/tauri";
 import { composeWindowTitle, type ComposeFinished } from "@/lib/composeWindow";
+import { discardsDrafts } from "@/lib/draftDiscard";
 import { uiDiagnostic, applyUiLanguage, getUiLanguage, uiText } from "@/i18n";
 import type {
   Account,
@@ -322,7 +323,6 @@ const UNDO_ACTION: Partial<Record<ThreadAction, ThreadAction>> = {
   archive: "unarchive",
   // Back to the folder it was in, which is not always the Inbox.
   trash: "restore",
-  restore: "trash",
   read: "unread",
   unread: "read",
   star: "unstar",
@@ -1207,8 +1207,14 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
       });
       if (!confirmed) return false;
     }
-    // In Drafts, deleting removes the drafts and leaves the mail they answer where it is.
-    const discarding = action === "trash" && origin.activeFolderRole === "drafts";
+    // In Drafts, deleting removes the drafts and leaves the mail they answer where it is. That
+    // holds for what the user deletes there: an Undo puts mail back as it was, and mail without
+    // a draft that was opened from a search is deleted as usual.
+    const holdsDraft = (id: string) =>
+      (origin.threads.find((t) => t.id === id)
+        ?? (origin.activeDetail?.summary.id === id ? origin.activeDetail.summary : undefined))?.isDraft ?? false;
+    const discarding = action === "trash" && !opts?.silent
+      && discardsDrafts(origin.activeFolderRole, threadIds.map(holdsDraft));
     let discarded: DiscardedDrafts | null = null;
     if (action === "trash" && !opts?.silent && origin.settings.confirmBeforeTrash) {
       const confirmed = await confirmMailAction(discarding

@@ -394,7 +394,9 @@ fn cipher_mismatch_retries_with_platform_tls() {
 
 #[tokio::test]
 #[ignore = "talks to a public mail server; run by hand or from a verification workflow"]
-async fn platform_tls_reaches_a_server_that_offers_only_dhe() {
+async fn platform_tls_reaches_a_server_rustls_shares_no_suite_with() {
+    // This server offers RSA and DHE key exchange only. A system that has both turned off by
+    // policy (hardened servers do) cannot reach it either.
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpStream;
     let host = "imap.sina.com";
@@ -402,7 +404,7 @@ async fn platform_tls_reaches_a_server_that_offers_only_dhe() {
 
     let tcp = TcpStream::connect((host, 993)).await.unwrap();
     let name = rustls::pki_types::ServerName::try_from(host.to_string()).unwrap();
-    let error = super::connector().unwrap().connect(name, tcp).await.err().expect("rustls has no DHE suites");
+    let error = super::connector().unwrap().connect(name, tcp).await.err().expect("rustls has neither key exchange");
     assert!(super::needs_platform_tls(&error), "{error}");
 
     let tcp = TcpStream::connect((host, 993)).await.unwrap();

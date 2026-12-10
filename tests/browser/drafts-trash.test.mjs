@@ -60,6 +60,42 @@ for (const engine of availableEngines()) {
       await shows("open", ["question-received", "draft:reply"]);
       assert.equal(await read("qa.state().discardButtons"), 1);
       await shot("draft-in-conversation");
+      // In a narrow window the two draft actions stay clear of the date and of each other.
+      for (const width of [1030, 900, 740]) {
+        await page.setViewport(width, 760);
+        await until(`(() => {
+          const discard = document.querySelector("${reader} [data-discard-draft]");
+          return !!discard && discard.getBoundingClientRect().width > 0;
+        })()`);
+        const measure = () => read(`(() => {
+          const discard = document.querySelector("${reader} [data-discard-draft]");
+          const row = discard.parentElement.parentElement;
+          const parts = [...discard.parentElement.children, ...row.lastElementChild.children]
+            .filter((part) => part.getBoundingClientRect().width > 0 && getComputedStyle(part).opacity !== "0");
+          const overlaps = (a, b) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+          const clashes = [];
+          parts.forEach((one, index) => parts.slice(index + 1).forEach((other) => {
+            if (overlaps(one.getBoundingClientRect(), other.getBoundingClientRect())) {
+              clashes.push(one.textContent.trim() + " / " + other.textContent.trim());
+            }
+          }));
+          const box = discard.getBoundingClientRect();
+          const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+          if (!discard.contains(hit)) clashes.push("the discard button is covered");
+          const card = row.closest("[data-message-id]").getBoundingClientRect();
+          if (box.right > card.right || row.lastElementChild.getBoundingClientRect().right > card.right) clashes.push("the header leaves its card");
+          return clashes;
+        })()`);
+        // The panes slide to their new widths; the header is measured once they have settled.
+        let covered = await measure();
+        for (let attempt = 0; attempt < 60 && covered.length; attempt++) {
+          await delay(50);
+          covered = await measure();
+        }
+        if (width === 1030) await shot("draft-in-conversation-narrow");
+        assert.deepEqual(covered, [], "draft header at " + width + " px");
+      }
+      await page.setViewport(1280, 820);
       await press(`${reader} [data-discard-draft]`);
       await shows("open", ["question-received"]);
       assert.deepEqual(await read("qa.state().discards"), [{ threadIds: [], messageId: "draft:reply" }]);
@@ -118,6 +154,27 @@ for (const engine of availableEngines()) {
       assert.deepEqual(await read("qa.state().mutations[2]"), { threadIds: ["filed"], action: "restore" });
       await act('qa.open("inbox")');
       await shows("listed", ["question", "deleted"]);
+      await quiet();
+
+      // Mail without a draft that is opened while Drafts is showing (from a search) is
+      // deleted as usual, and its Undo puts it back even though Drafts is still showing.
+      await act('qa.open("drafts")');
+      await shows("listed", []);
+      await act('qa.select("filed")');
+      await shows("open", ["filed-received"]);
+      const toolbarDelete = (label) =>
+        `[...document.querySelectorAll('button[aria-label="${label}"]')].find((button) => !button.closest("[data-thread-id]"))`;
+      await until(`!!(${toolbarDelete("移至废纸篓")})`);
+      assert.equal(await read(`!!(${toolbarDelete("舍弃草稿")})`), false);
+      const discardsBefore = await read("qa.state().discards.length");
+      await act(`(${toolbarDelete("移至废纸篓")}).click()`);
+      await until("qa.state().mutations.length === 4");
+      assert.deepEqual(await read("qa.state().mutations[3]"), { threadIds: ["filed"], action: "trash" });
+      await until(`!!(${undo})`);
+      await act(`(${undo}).click()`);
+      await until("qa.state().mutations.length === 5");
+      assert.deepEqual(await read("qa.state().mutations[4]"), { threadIds: ["filed"], action: "restore" });
+      assert.equal(await read("qa.state().discards.length"), discardsBefore, "nothing was discarded");
     } finally {
       await browser.close();
     }

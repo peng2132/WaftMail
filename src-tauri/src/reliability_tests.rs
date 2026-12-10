@@ -4808,12 +4808,19 @@ fn restoring_puts_mail_back_where_it_was_before_the_trash() {
 /// An IMAP server that lists a Trash folder, finds one message there by Message-ID under
 /// UID 31 and accepts everything else.
 fn restore_server() -> (crate::mail::imap::BoxedStream, tokio::task::JoinHandle<Vec<String>>) {
+    restore_server_finding(&["31"])
+}
+
+/// The same server; each search by Message-ID finds the next of `found` (the last one again
+/// once they run out).
+fn restore_server_finding(found: &'static [&'static str]) -> (crate::mail::imap::BoxedStream, tokio::task::JoinHandle<Vec<String>>) {
     use tokio::io::{AsyncBufReadExt, BufReader};
     let (client, wire) = tokio::io::duplex(64 * 1024);
     let task = tokio::spawn(async move {
         let (read, mut write) = tokio::io::split(wire);
         let mut lines = BufReader::new(read).lines();
         let mut commands = Vec::new();
+        let mut searches = 0;
         while let Some(line) = lines.next_line().await.unwrap() {
             let (tag, cmd) = line.split_once(' ').unwrap();
             commands.push(cmd.to_owned());
@@ -4827,7 +4834,8 @@ fn restore_server() -> (crate::mail::imap::BoxedStream, tokio::task::JoinHandle<
             } else if cmd.starts_with("SELECT ") || cmd.starts_with("EXAMINE ") {
                 reply.push_str("* 1 EXISTS\r\n* OK [UIDVALIDITY 10] epoch\r\n* OK [UIDNEXT 40] next\r\n");
             } else if cmd.starts_with("UID SEARCH HEADER Message-ID ") {
-                reply.push_str("* SEARCH 31\r\n");
+                reply += &format!("* SEARCH {}\r\n", found[searches.min(found.len() - 1)]);
+                searches += 1;
             } else if cmd.starts_with("LOGOUT") {
                 reply.push_str("* BYE bye\r\n");
             }
@@ -4874,6 +4882,66 @@ async fn imap_restore_finds_mail_the_server_moved_before_it_was_read_again() {
     let restored = position(&commands, "UID MOVE 31 \"INBOX\"");
     assert!(trashed < searched && searched < restored, "{commands:?}");
     assert_eq!(db.count_pending_ops(Some(&a)).unwrap(), 0);
+}
+
+#[tokio::test]
+async fn a_message_kept_in_two_folders_goes_back_to_both() {
+    let db = Database::open_in_memory().unwrap();
+    let account = own_account(&db, "restore-copies", ProviderKind::CustomImap, AuthMethod::Password);
+    let a = account.id.clone();
+    let inbox = format!("{a}:inbox");
+    let projects = db.upsert_catalog_folder(&a, "Projects", "Projects", "label", None, 20, None, None).unwrap();
+
+    // A note to oneself: the received copy in the Inbox and a second copy in a folder.
+    let thread = inbox_message(&db, &a, 7, "note");
+    let mut copy = source(&a, &projects, 10, "note");
+    copy.rfc_message_id = "<note-7@example.invalid>".into();
+    copy.in_inbox = false;
+    assert_eq!(db.upsert_message(copy).unwrap(), thread, "both copies are one conversation");
+
+    act(&db, &thread, "trash");
+    assert!(listed(&db, &a, "inbox", None).is_empty() && listed(&db, &a, "label", Some(&projects)).is_empty());
+    let ops = act(&db, &thread, "restore");
+    let targets: Vec<_> = ops.iter().map(|op| payload_of(op).target_folder_id).collect();
+    assert_eq!(targets, [Some(inbox), Some(projects.clone())], "one move per place, the Inbox first");
+    assert_eq!(listed(&db, &a, "inbox", None), [thread.clone()]);
+    assert_eq!(listed(&db, &a, "label", Some(&projects)), [thread.clone()]);
+
+    // The server holds both copies in its Trash under numbers no sync has read. Each restore
+    // takes one of them, so neither place ends up with two.
+    let (stream, server) = restore_server_finding(&["30 31", "30"]);
+    let mut session = Some(archive_session(stream).await);
+    crate::mail::sync::drain_pending_ops(&db, &account, &password_secret(), &mut session, |_| {}).await.unwrap();
+    drop(session);
+    let commands = server.await.unwrap();
+    let first = position(&commands, "UID MOVE 31 \"INBOX\"");
+    let second = position(&commands, "UID MOVE 30 \"Projects\"");
+    assert!(first < second, "{commands:?}");
+    assert!(!commands.iter().any(|command| command.starts_with("UID MOVE 30,31") || command.starts_with("UID MOVE 31,30")), "{commands:?}");
+    assert_eq!(db.count_pending_ops(Some(&a)).unwrap(), 0);
+
+    // Trashed and restored a second time, both copies still have a place of their own.
+    act(&db, &thread, "trash");
+    assert_eq!(act(&db, &thread, "restore").len(), 2);
+}
+
+#[tokio::test]
+async fn imap_restore_leaves_an_older_copy_in_the_trash() {
+    let db = Database::open_in_memory().unwrap();
+    let account = own_account(&db, "restore-one", ProviderKind::CustomImap, AuthMethod::Password);
+    let a = account.id.clone();
+    let thread = inbox_message(&db, &a, 7, "question");
+    act(&db, &thread, "trash");
+    act(&db, &thread, "restore");
+
+    // The Trash also holds a copy of the same message that was deleted long before.
+    let (stream, server) = restore_server_finding(&["12 31"]);
+    let mut session = Some(archive_session(stream).await);
+    crate::mail::sync::drain_pending_ops(&db, &account, &password_secret(), &mut session, |_| {}).await.unwrap();
+    drop(session);
+    let commands = server.await.unwrap();
+    position(&commands, "UID MOVE 31 \"INBOX\"");
+    assert!(!commands.iter().any(|command| command.starts_with("UID MOVE 12")), "{commands:?}");
 }
 
 #[tokio::test]

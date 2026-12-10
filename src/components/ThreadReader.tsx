@@ -312,7 +312,8 @@ const MessageBodyBlock = memo(function MessageBodyBlock({
         <div className="min-w-0 flex-1">
           {/* Line 1: Sender + Email + Timestamp */}
           <div className="flex items-center justify-between gap-2 min-h-[20px]">
-            <div className="flex items-center gap-2 min-w-0">
+            {/* A draft has two actions beside the name; in a narrow reader they move to a line of their own. */}
+            <div className={cn("flex items-center gap-2 min-w-0", msg.isDraft && "flex-wrap gap-y-1")}>
               <span
                 className={cn(
                   "max-w-[60%] shrink-0 font-semibold text-[var(--waftmail-ink)] truncate",
@@ -402,7 +403,8 @@ const MessageBodyBlock = memo(function MessageBodyBlock({
                   <Reply className="size-3.5" aria-hidden="true" />
                 </span>
               )}
-              {!isFlat && ([
+              {/* A draft is edited or discarded, not answered. */}
+              {!isFlat && !msg.isDraft && ([
                 { mode: "reply", title: uiText("回复这封邮件"), Icon: Reply },
                 { mode: "replyAll", title: uiText("全部回复这封邮件"), Icon: ReplyAll },
                 { mode: "forward", title: uiText("转发这封邮件"), Icon: Forward },
@@ -1010,7 +1012,7 @@ export const ThreadReader = memo(function ThreadReader({
   }
 
   const { summary, messages } = activeDetail;
-  const removal = deleteEntry(summary.isTrash, activeFolderRole);
+  const removal = deleteEntry(summary.isTrash, activeFolderRole, [summary.isDraft]);
   const todoMessage =onExtractTodos && !summary.isSpam && !summary.isTrash
     ? messages.filter((message) => (!focusedSourceId || message.id === focusedSourceId)
       && !message.isDraft && !message.isSpam && !message.otpCode

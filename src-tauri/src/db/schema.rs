@@ -418,7 +418,7 @@ fn ensure_perf_aux_schema(conn: &Connection) -> rusqlite::Result<()> {
              in_inbox INTEGER NOT NULL,
              was_archived INTEGER NOT NULL,
              trashed_at INTEGER NOT NULL,
-             PRIMARY KEY (account_id, rfc_message_id)
+             PRIMARY KEY (account_id, rfc_message_id, folder_id)
          ) WITHOUT ROWID;
          CREATE INDEX IF NOT EXISTS idx_trash_origins_thread ON trash_origins(thread_id);",
     )?;
