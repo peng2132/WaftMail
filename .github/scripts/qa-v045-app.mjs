@@ -167,6 +167,17 @@ try {
   await shot("1-draft-in-conversation");
   await click("document.querySelector('[data-discard-draft]')", "Discard next to the draft");
   await waitFor(() => detail(first), (thread) => thread.messages.length === count && drafts(thread).length === 0, "Only the draft is removed");
+  for (const wait of [300, 1500, 4000]) {
+    await delay(wait);
+    console.log("After discard +" + wait + "ms:", await evaluate(`JSON.stringify({
+      toaster: document.querySelector('[data-sonner-toaster]')?.outerHTML.slice(0, 900) ?? null,
+      toasts: document.querySelectorAll('[data-sonner-toast]').length,
+      visible: document.visibilityState, focus: document.hasFocus(),
+      discardButtons: document.querySelectorAll('[data-discard-draft]').length,
+      readerMessages: document.querySelectorAll('[data-tour=reader] [data-message-id]').length,
+    })`));
+  }
+  await shot("2a-after-discard");
   await toast("已舍弃草稿");
   assert.ok((await rows()).includes(first), "the conversation stays in the Inbox");
   await shot("2-draft-discarded");
