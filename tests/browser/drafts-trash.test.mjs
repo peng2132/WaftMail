@@ -95,12 +95,14 @@ for (const engine of availableEngines()) {
         if (width === 1030) await shot("draft-in-conversation-narrow");
         assert.deepEqual(covered, [], "draft header at " + width + " px");
       }
+      // Back to the wide window: the list is laid out again before anything is read from it.
       await page.setViewport(1280, 820);
+      await shows("listed", ["question"]);
       await press(`${reader} [data-discard-draft]`);
       await shows("open", ["question-received"]);
       assert.deepEqual(await read("qa.state().discards"), [{ threadIds: [], messageId: "draft:reply" }]);
       assert.deepEqual(await read("qa.state().mutations"), [], "nothing was moved to the Trash");
-      assert.deepEqual(await read("qa.state().listed"), ["question"]);
+      await shows("listed", ["question"]);
       await until("qa.state().toast.includes('已舍弃草稿')");
       await shot("draft-discarded");
       // Undo writes the same draft again.
