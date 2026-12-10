@@ -32,7 +32,7 @@ try {
     }
     console.log(JSON.stringify(state));
     assert.equal(state?.origin, origin);
-    assert.equal(state?.script, "/assets/main-aSlSDq0R.js");
+    assert.equal(state?.script, "/assets/main-G0iMbg8_.js");
     assert.equal(state?.version, "v0.4.5");
     assert.deepEqual(state.assets, expected);
   }
