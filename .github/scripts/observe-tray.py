@@ -127,7 +127,7 @@ def observe(label, pid):
             continue
         crop = screen.crop(rect)
         crop.resize((crop.width * 8, crop.height * 8), Image.NEAREST).save(root / f"{label}-icon-{number}.png")
-        pixels = list(crop.getdata())
+        pixels = [crop.getpixel((x, y)) for y in range(crop.height) for x in range(crop.width)]
         icons.append({"rect": rect, "onScreen": True, "dot": sum(map(is_dot, pixels)),
                       "envelope": sum(map(is_envelope, pixels)), "pixels": len(pixels)})
     result = {"label": label, "trayIcons": len(windows), "promotedEntries": promoted, "icons": icons}
@@ -176,7 +176,9 @@ if expected_unread_icons == 1:
         assert dot == 0, f"a red mark without unread mail: {result}"
     for result in (unread, again):
         dot, total = dots(result)
-        assert dot >= total * 0.08, f"no clear red mark with unread mail: {result}"
+        # The shell reports the icon's whole cell; the icon inside is 16 px at 100% scaling,
+        # so a dot close to half its width is some forty pixels. The old one was about ten.
+        assert dot >= 25, f"no clear red mark with unread mail: {result}"
     print("TRAY_SINGLE_ICON_WITH_UNREAD_MARK verified")
 else:
     print("TRAY_SECOND_ICON reproduced with the v0.4.3 tray code")
