@@ -77,6 +77,13 @@ for (const engine of availableEngines()) {
       await read('fixture.open("reader","manual",{layout:true}); void 0');
       const doc = "document.querySelector('iframe').contentDocument";
       await until("!!document.querySelector('iframe')?.contentDocument?.getElementById('low-contrast')");
+      // The frame corrects colours and sizes the page after its content is in place. A slow
+      // machine can reach this line first, so wait for both before reading them.
+      await until(`(() => {
+        const d = ${doc};
+        return d.documentElement.style.zoom === "1" && d.documentElement.scrollWidth > d.documentElement.clientWidth
+          && d.defaultView.getComputedStyle(d.getElementById("low-contrast")).color !== "rgb(7, 7, 7)";
+      })()`);
       await t.test("wide mail can scroll to its final column", async () => {
         const metrics = await read(`(() => {
           const d = ${doc};
