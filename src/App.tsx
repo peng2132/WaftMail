@@ -51,7 +51,7 @@ import { canReleasePage, restoredShowCompletedTodos } from "@/lib/releasedView";
 import { readPagePlaces, pageHasOverlay, pageHasTypedText, pageIsWorking } from "@/lib/pageAtRest";
 import { EASE_APPLE } from "@/lib/motion";
 import { cn } from "@/lib/cn";
-import type { SyncDataChange } from "@/types/mail";
+import type { SendResponse, SyncDataChange } from "@/types/mail";
 
 export function App() {
   useUiLanguage();
@@ -131,11 +131,31 @@ export function App() {
       useWaftmailStore.getState();
 
     void bootstrap().catch((e) => toast.error(uiDiagnostic(e)));
-    const delivery = api.onDelivery((result) => {
+    const showDelivery = (result: Pick<SendResponse, "outcome" | "detail">) => {
       if (result.outcome === "sent") toast.success(uiDiagnostic(result.detail));
       else if (result.outcome === "uncertain") toast.warning(uiDiagnostic(result.detail));
       else toast.error(uiDiagnostic(result.detail));
-    });
+    };
+    const delivery = api.onDelivery(showDelivery);
+    const syncListening = api.onSyncStatus((payload) => setSyncStatus(payload));
+    // What happened while no page was there (its predecessor was released in the background,
+    // or Waft started in the background): how sends ended, and where each account's sync
+    // stands. Asked for only once this page is listening; from then on it hears them itself.
+    void Promise.all([delivery, syncListening])
+      .then(() => api.takeMissedEvents())
+      .then((missed) => {
+        const deliveries = Array.isArray(missed?.deliveries) ? missed.deliveries : [];
+        for (const result of deliveries) {
+          if (typeof result?.outcome === "string" && typeof result.detail === "string") showDelivery(result);
+        }
+        const statuses = Array.isArray(missed?.syncStatuses) ? missed.syncStatuses : [];
+        for (const status of statuses) {
+          // Anything this page has heard itself by now is newer.
+          if (typeof status?.accountId === "string" && typeof status.state === "string"
+            && !(status.accountId in useWaftmailStore.getState().syncStatus)) setSyncStatus(status);
+        }
+      })
+      .catch(() => {});
     let unlistenSync: (() => void) | undefined;
     let unlistenData: (() => void) | undefined;
     let stopped = false;
@@ -151,7 +171,7 @@ export function App() {
       }).catch(() => {});
     });
 
-    void api.onSyncStatus((payload) => setSyncStatus(payload)).then((fn) => {
+    void syncListening.then((fn) => {
       if (stopped) fn();
       else unlistenSync = fn;
     });

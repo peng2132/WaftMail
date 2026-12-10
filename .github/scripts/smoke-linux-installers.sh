@@ -83,7 +83,7 @@ fail() {
   exit 1
 }
 shown() { xdotool search --onlyvisible --name '^Waft$' >/dev/null 2>&1; }
-pages() { pgrep -f WebKitWebProcess | wc -l; }
+pages() { { pgrep -f WebKitWebProcess || true; } | wc -l; }
 logged() { grep -q "$1" "$log"; }
 until_true() {
   local seconds="$1"

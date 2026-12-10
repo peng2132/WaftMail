@@ -263,6 +263,8 @@ export const api = {
     invoke<void>("release_main_window", { view, turn }),
   /** The view handed over by the page this one replaces, once. */
   takeReleasedView: () => invoke<unknown>("take_released_view"),
+  takeMissedEvents: () =>
+    invoke<{ deliveries?: unknown; syncStatuses?: unknown } | null>("take_missed_events"),
   /** `turn` names the request; the answer hands it back so a stale one is ignored. */
   onReleaseRequested: (cb: (turn: number) => void): Promise<UnlistenFn> =>
     listen<number>("waftmail://release-main-window", (event) => cb(event.payload)),

@@ -363,7 +363,7 @@ public static class WaftReleased {
         }
         $env:WAFT_RELEASE_HIDDEN_WINDOW_AFTER_SECS = '3'
         try {
-            $app = Start-Process -FilePath $binary -PassThru
+            $app = Start-Process @launch
             $window = & $windowOf $app.Id 'Waft did not open its window before the background release check.'
             $pageCheck = Join-Path $PSScriptRoot 'check-released-window.mjs'
             $picked = node $pageCheck pick $port

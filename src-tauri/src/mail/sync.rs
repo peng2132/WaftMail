@@ -64,18 +64,17 @@ fn send_status(
     needs_reauth: bool,
     progress: Option<crate::models::SyncProgress>,
 ) {
-    let _ = app.emit(
-        "waftmail://sync-status",
-        SyncStatusPayload {
-            account_id: account_id.to_string(),
-            state: state.into(),
-            detail,
-            pending_ops_count: pending,
-            progress,
-            needs_review,
-            needs_reauth,
-        },
-    );
+    let status = SyncStatusPayload {
+        account_id: account_id.to_string(),
+        state: state.into(),
+        detail,
+        pending_ops_count: pending,
+        progress,
+        needs_review,
+        needs_reauth,
+    };
+    crate::main_window::remember_sync_status(app, account_id, &status);
+    let _ = app.emit("waftmail://sync-status", status);
 }
 
 const IMAP_LOGIN_CHECK: &str = "imap_login_check";

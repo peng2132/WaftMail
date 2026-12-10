@@ -1,6 +1,7 @@
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { flushSync } from "react-dom";
+import { toast } from "sonner";
 import { createRoot } from "react-dom/client";
 import { App } from "@/App";
 import { api } from "@/lib/tauri";
@@ -43,8 +44,9 @@ function letter(index: number): ThreadDetail {
 /**
  * Starts a page the way the desktop window does: it first asks for the view a released
  * predecessor left (`handover`, as the backend would hand it back), then shows the app.
+ * `missed` is what the backend kept of what happened while no page was there.
  */
-export async function mount(handover: unknown = null) {
+export async function mount(handover: unknown = null, missed: unknown = null) {
   try {
     localStorage.setItem("waftmail.firstRun.intro", "1");
     localStorage.setItem("waftmail.firstRun.tour", "1");
@@ -68,6 +70,11 @@ export async function mount(handover: unknown = null) {
         const view = handover;
         handover = null;
         return view;
+      }
+      case "take_missed_events": {
+        const waiting = missed;
+        missed = null;
+        return waiting;
       }
       case "release_main_window":
         releases += 1;
@@ -116,6 +123,16 @@ export function setSettingsOpen(value: boolean) {
 /** What the backend sends once the window has been hidden for a while. */
 export function requestRelease(turn: number) {
   void emit("waftmail://release-main-window", turn);
+}
+
+/** The notices on screen, as [kind, text]. */
+export function notices() {
+  return toast.getToasts().map((notice) => [(notice as { type?: string }).type ?? "", String((notice as { title?: unknown }).title ?? "")]);
+}
+
+/** The sync status the page holds for each account, as "account:state". */
+export function syncs() {
+  return Object.values(useWaftmailStore.getState().syncStatus).map((status) => status.accountId + ":" + status.state);
 }
 
 export function released() {

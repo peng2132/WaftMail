@@ -783,7 +783,11 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
   syncStatus: {},
 
   bootstrap: async () => {
-    // The thread list does not depend on settings; fetch it alongside everything else.
+    // A view restored after a background release can hold a filter that only applies once
+    // the decision settings are known, so those come first. A normal start has no filter.
+    const decisionFirst = get().triageFilter === null ? null : api.getDecisionConfig().catch(() => null);
+    if (decisionFirst) set({ decisionConfig: await decisionFirst });
+    // The thread list does not otherwise depend on settings; fetch it alongside everything else.
     const threadsDone = get().refreshThreads().catch(() => {
       toast.error(uiText("暂时无法加载邮件正文，请稍后重试"));
     });
@@ -791,7 +795,7 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
       api.listProviderPresets(),
       api.getAiConfig().catch(() => null),
       api.getTranslationConfig().catch(() => null),
-      api.getDecisionConfig().catch(() => null),
+      decisionFirst ?? api.getDecisionConfig().catch(() => null),
       loadSettings().catch(() => { toast.error(uiText("无法读取设置，请稍后重试")); }),
       refreshAccounts(),
       refreshFolders(get().activeAccountId),

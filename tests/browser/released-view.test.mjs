@@ -32,14 +32,14 @@ for (const engine of availableEngines()) {
           + " " + JSON.stringify(await read("fixture.released()")));
       };
       // A fresh frame is a fresh page: nothing of the previous one survives but what it handed over.
-      const freshPage = async (handover) => {
+      const freshPage = async (handover, missed = null) => {
         await page.evaluate("document.body.replaceChildren(); document.body.style.margin='0';"
           + "var f = document.createElement('iframe'); f.style.border='0'; f.width=" + width
           + "; f.height=" + height + "; document.body.append(f); void 0");
         await read("document.head.appendChild(document.createElement('style')).textContent = "
           + JSON.stringify(css) + "; void 0");
         await read((await (bundle ??= buildTestBundle("released-view.tsx", "fixture"))) + "\n;void 0");
-        await read("void fixture.mount(" + JSON.stringify(handover) + ")");
+        await read("void fixture.mount(" + JSON.stringify(handover) + ", " + JSON.stringify(missed) + ")");
       };
 
       await freshPage(null);
@@ -71,8 +71,20 @@ for (const engine of availableEngines()) {
       assert.equal(view.listScrollTop, 1100);
       assert.equal(view.readerScrollTop, 420);
 
-      // The page built later starts from that view (it travels as JSON through the backend).
-      await freshPage(JSON.parse(JSON.stringify(view)));
+      // The page built later starts from that view (it travels as JSON through the backend),
+      // and shows how the sends ended that finished while no page was there.
+      await freshPage(JSON.parse(JSON.stringify(view)), {
+        deliveries: [
+          { outcome: "failed", messageId: null, detail: "Synthetic send failure" },
+          { unexpected: true },
+          { outcome: "sent", messageId: "m1", detail: "Synthetic send done" },
+        ],
+        syncStatuses: [
+          { accountId: "released-fixture", state: "error", detail: "Synthetic sync failure", pendingOpsCount: 0,
+            progress: null, needsReview: false, needsReauth: false },
+          { state: "error" },
+        ],
+      });
       await until("fixture.state().status === 'ready' && fixture.state().opened === '27'");
       const restored = await read("fixture.state()");
       assert.equal(restored.selected, "27");
@@ -81,6 +93,10 @@ for (const engine of availableEngines()) {
       assert.ok(restored.rendered.includes("Synthetic letter 27"), "the open mail is not shown");
       await until("fixture.state().listTop === 1100");
       await until("fixture.state().readerTop === 420");
+      await until("fixture.notices().length === 2");
+      assert.deepEqual(await read("fixture.syncs()"), ["released-fixture:error"]);
+      assert.deepEqual((await read("fixture.notices()")).sort(),
+        [["error", "Synthetic send failure"], ["success", "Synthetic send done"]]);
       // The view was taken once: nothing keeps pulling the page back to it afterwards.
       await read("fixture.scroll('reader', 80); void 0");
       await delay(400);
@@ -91,6 +107,8 @@ for (const engine of availableEngines()) {
       await until("fixture.state().status === 'ready' && fixture.state().rows === 120");
       assert.equal((await read("fixture.state()")).unread, false);
       assert.equal((await read("fixture.state()")).listTop, 0);
+      assert.deepEqual(await read("fixture.notices()"), []);
+      assert.deepEqual(await read("fixture.syncs()"), []);
     } finally {
       await browser.close();
     }

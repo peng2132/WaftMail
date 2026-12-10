@@ -61,6 +61,11 @@ class AppErrorBoundary extends Component<
   }
 }
 
+// Taken once however often the effect below runs (React runs it twice in development).
+let handedOver: Promise<ReturnType<typeof parseReleasedView>> | undefined;
+const takeHandedOverView = () =>
+  (handedOver ??= api.takeReleasedView().then(parseReleasedView, () => null));
+
 function StartupGate() {
   useUiLanguage();
   const [issue, setIssue] = useState<StartupIssue | null>();
@@ -69,7 +74,7 @@ function StartupGate() {
     void Promise.all([
       api.getStartupIssue(),
       // The page this one replaces, if it was released in the background, left its view.
-      api.takeReleasedView().then(parseReleasedView, () => null),
+      takeHandedOverView(),
       loadSettings().catch(() => {}),
     ]).then(
       ([result, released]) => {

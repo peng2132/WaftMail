@@ -307,7 +307,7 @@ pub fn run() {
                                 if let Err(e) = db.finish_delivery(&id, &result) {
                                     tracing::error!("保存投递状态失败: {e}");
                                 }
-                                let _ = app.emit("waftmail://delivery", &result);
+                                main_window::announce_delivery(&app, &result);
                                 let _ = app.emit("waftmail://data-changed", ());
                             });
                         }
@@ -412,6 +412,7 @@ pub fn run() {
             get_startup_issue,
             main_window::release_main_window,
             main_window::take_released_view,
+            main_window::take_missed_events,
             account_sync::webdav_status,
             account_sync::preview_webdav_sync,
             account_sync::confirm_webdav_sync,

@@ -7,10 +7,12 @@
 //! it hands over what it was showing and the window is destroyed. Opening Waft again builds
 //! the window where it was, and the new page picks up from the handed-over view.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use serde::Serialize;
 use serde_json::Value;
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Runtime, State, WebviewWindow,
@@ -49,12 +51,62 @@ impl Then {
     }
 }
 
-/// Where the window was on screen, in physical pixels.
+/// Where the window was on screen, in physical pixels of the display it was on.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Frame {
     position: PhysicalPosition<i32>,
     size: PhysicalSize<u32>,
+    /// Pixels per point on that display.
+    scale: f64,
     maximized: bool,
+}
+
+/// What a page that was not there did not hear. A page built after a release (or after a
+/// background start) asks for it; until it has, send results are kept rather than sent to
+/// a page that may not be listening yet.
+struct Missed {
+    listening: bool,
+    /// How sends ended while no page was listening.
+    results: Vec<Value>,
+    /// The latest sync status of each account, whoever heard it.
+    statuses: HashMap<String, Value>,
+}
+
+/// Handed to the page that asks what it missed.
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissedEvents {
+    deliveries: Vec<Value>,
+    /// Empty for a page that was there from the start: it heard them itself.
+    sync_statuses: Vec<Value>,
+}
+
+/// More unseen results than this and the oldest are dropped.
+const MISSED_LIMIT: usize = 50;
+const DELIVERY: &str = "waftmail://delivery";
+
+impl Missed {
+    /// Whether the page hears this result now. Otherwise it is kept for the next page.
+    fn hears(&mut self, result: impl FnOnce() -> Option<Value>) -> bool {
+        if self.listening {
+            return true;
+        }
+        if let Some(result) = result() {
+            if self.results.len() >= MISSED_LIMIT {
+                self.results.remove(0);
+            }
+            self.results.push(result);
+        }
+        false
+    }
+
+    fn take(&mut self) -> MissedEvents {
+        let late = !std::mem::replace(&mut self.listening, true);
+        MissedEvents {
+            deliveries: std::mem::take(&mut self.results),
+            sync_statuses: if late { self.statuses.values().cloned().collect() } else { Vec::new() },
+        }
+    }
 }
 
 pub struct MainWindow {
@@ -74,6 +126,7 @@ pub struct MainWindow {
     frame: Mutex<Option<Frame>>,
     /// What the released page was showing, until the next page asks for it.
     view: Mutex<Option<Value>>,
+    missed: Mutex<Missed>,
 }
 
 fn release_after(configured: Option<&str>) -> Duration {
@@ -96,6 +149,18 @@ impl MainWindow {
             then: AtomicU8::new(Then::StayHidden as u8),
             frame: Mutex::new(None),
             view: Mutex::new(None),
+            // A window built at startup hears everything, as it always has.
+            missed: Mutex::new(Missed {
+                listening: true,
+                results: Vec::new(),
+                statuses: HashMap::new(),
+            }),
+        }
+    }
+
+    fn page_gone(&self) {
+        if let Ok(mut missed) = self.missed.lock() {
+            missed.listening = false;
         }
     }
 
@@ -115,6 +180,7 @@ impl MainWindow {
         let frame = Frame {
             position,
             size,
+            scale: window.scale_factor().unwrap_or(1.0),
             maximized: window.is_maximized().unwrap_or(false),
         };
         if let Ok(mut saved) = self.frame.lock() {
@@ -182,6 +248,7 @@ impl MainWindow {
             }
             return;
         }
+        self.page_gone();
         tracing::info!("main window released in the background");
     }
 
@@ -189,15 +256,26 @@ impl MainWindow {
     /// then does `then` with it. Returns false when the window was never released, leaving
     /// it to the caller.
     fn open(&self, then: Then) -> bool {
-        let Ok(_gate) = self.gate.lock() else { return false };
-        self.epoch.fetch_add(1, Ordering::SeqCst);
-        if !self.released.load(Ordering::SeqCst) {
-            return false;
+        {
+            let Ok(_gate) = self.gate.lock() else { return false };
+            self.epoch.fetch_add(1, Ordering::SeqCst);
+            if self.released.load(Ordering::SeqCst) {
+                self.then.fetch_max(then as u8, Ordering::SeqCst);
+                if !self.building.swap(true, Ordering::SeqCst) {
+                    self.rebuild();
+                }
+                return true;
+            }
         }
-        self.then.fetch_max(then as u8, Ordering::SeqCst);
-        if self.building.swap(true, Ordering::SeqCst) {
-            return true;
+        // The page was there all along. Asked for without being shown, a hidden window
+        // starts its wait over (the request just ended the one that was running).
+        if then == Then::StayHidden {
+            self.hidden();
         }
+        false
+    }
+
+    fn rebuild(&self) {
         let app = self.app.clone();
         // Not built here: creating a window inside an event handler deadlocks on Windows.
         tauri::async_runtime::spawn(async move {
@@ -214,6 +292,7 @@ impl MainWindow {
                 Ok(window) => window,
                 Err(error) => {
                     tracing::error!(%error, "无法重新打开主窗口");
+                    state.then.store(Then::StayHidden as u8, Ordering::SeqCst);
                     state.building.store(false, Ordering::SeqCst);
                     return;
                 }
@@ -237,7 +316,6 @@ impl MainWindow {
                 Then::StayHidden => state.hidden(),
             }
         });
-        true
     }
 }
 
@@ -257,8 +335,20 @@ fn build(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         .try_state::<MainWindow>()
         .and_then(|state| state.frame.lock().ok().and_then(|frame| *frame));
     if let Some(frame) = frame {
-        let _ = window.set_size(frame.size);
-        let _ = window.set_position(frame.position);
+        // macOS places windows in points, and the new window may have been built on a
+        // display with another scale than the one the frame was measured on.
+        #[cfg(target_os = "macos")]
+        {
+            let _ = window.set_size(frame.size.to_logical::<f64>(frame.scale));
+            let _ = window.set_position(frame.position.to_logical::<f64>(frame.scale));
+        }
+        // Elsewhere the desktop is laid out in pixels. Moved first: arriving on a display
+        // with another scale resizes the window, and the size set afterwards stands.
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = window.set_position(frame.position);
+            let _ = window.set_size(frame.size);
+        }
         if frame.maximized {
             let _ = window.maximize();
         }
@@ -321,7 +411,21 @@ pub fn is_released<R: Runtime>(app: &AppHandle<R>) -> bool {
 pub fn start_released<R: Runtime>(app: &AppHandle<R>) {
     if let Some(state) = app.try_state::<MainWindow>() {
         state.released.store(true, Ordering::SeqCst);
+        state.page_gone();
     }
+}
+
+/// Tells the main page how a send ended. With no page there, the result waits for the
+/// next one, which shows it as the hidden page would have on coming back.
+pub fn announce_delivery<R: Runtime>(app: &AppHandle<R>, result: &crate::models::SendResponse) {
+    if let Some(state) = app.try_state::<MainWindow>() {
+        if let Ok(mut missed) = state.missed.lock() {
+            if !missed.hears(|| serde_json::to_value(result).ok()) {
+                return;
+            }
+        }
+    }
+    let _ = app.emit(DELIVERY, result);
 }
 
 /// The hidden page agrees to go and hands over what it was showing, answering the request
@@ -357,9 +461,54 @@ pub fn take_released_view(window: WebviewWindow, state: State<'_, MainWindow>) -
     state.view.lock().ok()?.take()
 }
 
+/// Keeps the latest sync status of an account for a page that is built later. The page
+/// that is there hears it through the event, as always.
+pub fn remember_sync_status<R: Runtime>(app: &AppHandle<R>, account_id: &str, status: &impl Serialize) {
+    let Some(state) = app.try_state::<MainWindow>() else { return };
+    let Ok(status) = serde_json::to_value(status) else { return };
+    if let Ok(mut missed) = state.missed.lock() {
+        missed.statuses.insert(account_id.to_string(), status);
+    };
+}
+
+/// What the main page was not there to hear, once: how sends ended, and for a page built
+/// late where each account's sync stands. From here on the page hears these as they come,
+/// so it must already be listening when it asks.
+#[tauri::command]
+pub fn take_missed_events(window: WebviewWindow, state: State<'_, MainWindow>) -> MissedEvents {
+    if window.label() != MAIN_WINDOW {
+        return MissedEvents::default();
+    }
+    state.missed.lock().map(|mut missed| missed.take()).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn send_results_wait_for_a_page_that_is_listening() {
+        let mut missed = Missed { listening: true, results: Vec::new(), statuses: HashMap::new() };
+        assert!(missed.hears(|| unreachable!("a listening page is told directly")));
+        missed.statuses.insert("a".into(), Value::from("error"));
+        // The page that was there from the start heard the status itself.
+        let heard = missed.take();
+        assert!(heard.deliveries.is_empty() && heard.sync_statuses.is_empty());
+
+        missed.listening = false;
+        for number in 0..MISSED_LIMIT + 2 {
+            assert!(!missed.hears(|| Some(Value::from(number))));
+        }
+        let waiting = missed.take();
+        assert_eq!(waiting.deliveries.len(), MISSED_LIMIT);
+        assert_eq!(waiting.deliveries.first(), Some(&Value::from(2)));
+        assert_eq!(waiting.deliveries.last(), Some(&Value::from(MISSED_LIMIT + 1)));
+        assert_eq!(waiting.sync_statuses, vec![Value::from("error")]);
+
+        assert!(missed.hears(|| unreachable!("the page that asked is listening")));
+        let again = missed.take();
+        assert!(again.deliveries.is_empty() && again.sync_statuses.is_empty());
+    }
 
     #[test]
     fn a_window_being_built_ends_up_as_visible_as_anyone_asked() {
