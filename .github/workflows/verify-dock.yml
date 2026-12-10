@@ -1,0 +1,41 @@
+name: Dock tiles after a macOS update
+
+on:
+  push:
+    branches: [peng/verify-dock-v045]
+    paths:
+      - .github/workflows/verify-dock.yml
+      - .github/scripts/qa-*
+
+permissions:
+  contents: read
+
+jobs:
+  dock:
+    name: ${{ matrix.variant }} (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [public, swap-open-n, swap-quit-open, contents-open-n, contents-quit-open, swap-register-open-n]
+        runner: [macos-26]
+        arch: [aarch64]
+        include:
+          - { variant: public, runner: macos-26-intel, arch: x64 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Replace the pinned app and count its Dock tiles
+        shell: bash
+        env:
+          WAFT_DOCK_VARIANT: ${{ matrix.variant }}
+          WAFT_DMG_ARCH: ${{ matrix.arch }}
+        run: bash .github/scripts/qa-dock.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: dock-${{ matrix.variant }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/waft-dock-shots
+          if-no-files-found: ignore
