@@ -1,5 +1,6 @@
 use std::error::Error;
 use std::sync::{Arc, OnceLock};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::TlsConnector;
 
 #[cfg(test)]
@@ -39,6 +40,42 @@ pub(crate) fn connector() -> Result<TlsConnector, String> {
         .as_ref()
         .map_err(Clone::clone)?;
     Ok(TlsConnector::from(Arc::clone(config)))
+}
+
+/// rustls offers only ECDHE key exchange. Some providers (sina.com) offer only DHE suites
+/// and abort the handshake; the platform TLS stack still negotiates with them.
+pub(crate) fn needs_platform_tls(error: &std::io::Error) -> bool {
+    use rustls::AlertDescription;
+    matches!(
+        error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<rustls::Error>()),
+        Some(
+            rustls::Error::PeerIncompatible(_)
+                | rustls::Error::AlertReceived(
+                    AlertDescription::HandshakeFailure
+                        | AlertDescription::ProtocolVersion
+                        | AlertDescription::InsufficientSecurity
+                )
+        )
+    )
+}
+
+pub(crate) async fn connect_platform<S>(
+    host: &str,
+    stream: S,
+) -> Result<tokio_native_tls::TlsStream<S>, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let connector = tokio_native_tls::native_tls::TlsConnector::builder()
+        .min_protocol_version(Some(tokio_native_tls::native_tls::Protocol::Tlsv12))
+        .build()
+        .map_err(|e| format!("初始化系统 TLS 失败: {e}"))?;
+    tokio_native_tls::TlsConnector::from(connector)
+        .connect(host, stream)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 pub(crate) fn connection_error(

@@ -6,7 +6,7 @@ use std::{collections::HashMap, path::Path, sync::OnceLock, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
-use tokio_rustls::client::TlsStream;
+use super::imap::BoxedStream;
 use tokio_rustls::TlsConnector;
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
@@ -247,7 +247,7 @@ async fn connect(
     email: &str,
     password: &str,
     tls: &TlsConnector,
-) -> Result<Session<TlsStream<TcpStream>>, String> {
+) -> Result<Session<BoxedStream>, String> {
     let host = config.host.trim();
     if host.is_empty() || config.port == 0 {
         return Err("请填写有效的 POP3 收信服务器和端口".into());
@@ -258,34 +258,83 @@ async fn connect(
         return Err("POP3 登录信息为空或含有无效字符".into());
     }
 
-    let server_name = ServerName::try_from(host.to_owned()).map_err(|_| "POP3 主机名无效")?;
-    let mut tcp = timeout(COMMAND_TIMEOUT, TcpStream::connect((host, config.port)))
-        .await
-        .map_err(|_| "连接 POP3 服务器超时")?
-        .map_err(|e| format!("无法连接 POP3 服务器: {e}"))?;
-
-    if config.security == Pop3Security::StartTls {
-        let mut plain = Session::new(tcp);
-        plain.greet().await?;
-        if !plain.command("STLS").await? {
-            return Err("POP3 服务器未接受 STLS 加密，请核对端口和加密方式".into());
-        }
-        if !plain.io.buffer().is_empty() {
-            return Err("POP3 服务器的 STLS 响应无效".into());
-        }
-        tcp = plain.io.into_inner();
-    }
-
-    let stream = timeout(COMMAND_TIMEOUT, tls.connect(server_name, tcp))
-        .await
-        .map_err(|_| "POP3 TLS 握手超时")?
-        .map_err(|e| super::tls::connection_error("POP3", "TLS 验证失败", &e))?;
+    let stream = match open_stream(config, host, tls, false).await {
+        Ok(stream) => stream,
+        Err(Opened::Incompatible(first)) => open_stream(config, host, tls, true)
+            .await
+            .map_err(|e| format!("{first}（系统 TLS 重试: {}）", e.message()))?,
+        Err(Opened::Failed(message)) => return Err(message),
+    };
     let mut session = Session::new(stream);
     if config.security == Pop3Security::Tls {
         session.greet().await?;
     }
     session.login(email, password).await?;
     Ok(session)
+}
+
+enum Opened {
+    Failed(String),
+    /// rustls could not agree on a cipher suite or version with the server.
+    Incompatible(String),
+}
+
+impl Opened {
+    fn message(self) -> String {
+        match self {
+            Opened::Failed(message) | Opened::Incompatible(message) => message,
+        }
+    }
+}
+
+async fn open_stream(
+    config: &Pop3Config,
+    host: &str,
+    tls: &TlsConnector,
+    platform_tls: bool,
+) -> Result<BoxedStream, Opened> {
+    let mut tcp = timeout(COMMAND_TIMEOUT, TcpStream::connect((host, config.port)))
+        .await
+        .map_err(|_| Opened::Failed("连接 POP3 服务器超时".into()))?
+        .map_err(|e| Opened::Failed(format!("无法连接 POP3 服务器: {e}")))?;
+
+    if config.security == Pop3Security::StartTls {
+        let mut plain = Session::new(tcp);
+        plain.greet().await.map_err(Opened::Failed)?;
+        if !plain.command("STLS").await.map_err(Opened::Failed)? {
+            return Err(Opened::Failed(
+                "POP3 服务器未接受 STLS 加密，请核对端口和加密方式".into(),
+            ));
+        }
+        if !plain.io.buffer().is_empty() {
+            return Err(Opened::Failed("POP3 服务器的 STLS 响应无效".into()));
+        }
+        tcp = plain.io.into_inner();
+    }
+
+    if platform_tls {
+        let stream = timeout(COMMAND_TIMEOUT, super::tls::connect_platform(host, tcp))
+            .await
+            .map_err(|_| Opened::Failed("POP3 TLS 握手超时".into()))?
+            .map_err(|e| Opened::Failed(format!("POP3 TLS 验证失败: {e}")))?;
+        return Ok(Box::new(stream));
+    }
+    let server_name = ServerName::try_from(host.to_owned())
+        .map_err(|_| Opened::Failed("POP3 主机名无效".into()))?;
+    match timeout(COMMAND_TIMEOUT, tls.connect(server_name, tcp))
+        .await
+        .map_err(|_| Opened::Failed("POP3 TLS 握手超时".into()))?
+    {
+        Ok(stream) => Ok(Box::new(stream)),
+        Err(e) => {
+            let message = super::tls::connection_error("POP3", "TLS 验证失败", &e);
+            if super::tls::needs_platform_tls(&e) {
+                Err(Opened::Incompatible(message))
+            } else {
+                Err(Opened::Failed(message))
+            }
+        }
+    }
 }
 
 fn tls_connector() -> Result<&'static TlsConnector, String> {
