@@ -61,6 +61,8 @@ for (const engine of availableEngines()) {
         await delay(400);
       }
 
+      assert.deepEqual((await read("fixture.released()")).kept, ["6:overlayOpen", "6:overlayOpen"]);
+
       // At rest it hands over what it shows, naming the request it answers.
       await read("fixture.setHidden(false); fixture.requestRelease(7); void 0");
       await until("fixture.released().releases === 1");

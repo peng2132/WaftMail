@@ -47,7 +47,7 @@ import { useDesktopUpdater } from "@/hooks/useDesktopUpdater";
 import { api } from "@/lib/tauri";
 import { closeComposeWindows, onComposeFinished, onSettingsRequested } from "@/lib/composeWindow";
 import { installDesktopContextMenu } from "@/lib/desktopContextMenu";
-import { canReleasePage, restoredShowCompletedTodos } from "@/lib/releasedView";
+import { whatHoldsPage, restoredShowCompletedTodos } from "@/lib/releasedView";
 import { readPagePlaces, pageHasOverlay, pageHasTypedText, pageIsWorking } from "@/lib/pageAtRest";
 import { EASE_APPLE } from "@/lib/motion";
 import { cn } from "@/lib/cn";
@@ -243,7 +243,7 @@ export function App() {
     const releaseRequested = api.onReleaseRequested((turn) => {
       if (stopped) return;
       const state = useWaftmailStore.getState();
-      const atRest = canReleasePage({
+      const held = whatHoldsPage({
         listLoading: state.listStatus === "loading",
         overlayOpen:
           state.settingsOpen ||
@@ -258,7 +258,11 @@ export function App() {
         updatePending: releaseContext.current.updatePending,
         typedText: pageHasTypedText(document),
       });
-      if (!atRest) return;
+      if (held.length > 0) {
+        // Stays; the backend notes why (for its log) and asks again later.
+        void api.keepMainWindow(turn, held).catch(() => {});
+        return;
+      }
       const view = captureView({
         showCompletedTodos: releaseContext.current.showCompletedTodos,
         ...readPagePlaces(document),

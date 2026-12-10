@@ -111,21 +111,27 @@ export interface PageActivity {
   typedText: boolean;
 }
 
+/** What keeps the page from being released now, by the names above. Empty at rest. */
+export function whatHoldsPage(page: PageActivity): string[] {
+  const holds: Record<keyof PageActivity, boolean> = {
+    listLoading: page.listLoading,
+    overlayOpen: page.overlayOpen,
+    tourActive: page.tourActive,
+    signingIn: page.signingIn,
+    selectionCount: page.selectionCount !== 0,
+    working: page.working,
+    updatePending: page.updatePending,
+    typedText: page.typedText,
+  };
+  return Object.keys(holds).filter((name) => holds[name as keyof PageActivity]);
+}
+
 /**
  * Whether the page may be released now. Only a page at rest goes: one whose every visible
  * detail is either saved or part of the handed-over view.
  */
 export function canReleasePage(page: PageActivity): boolean {
-  return (
-    !page.listLoading &&
-    !page.overlayOpen &&
-    !page.tourActive &&
-    !page.signingIn &&
-    page.selectionCount === 0 &&
-    !page.working &&
-    !page.updatePending &&
-    !page.typedText
-  );
+  return whatHoldsPage(page).length === 0;
 }
 
 // ---- What the rebuilt page still has to put back once its parts have drawn ----

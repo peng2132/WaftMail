@@ -262,6 +262,8 @@ export const api = {
   releaseMainWindow: (view: unknown, turn: number) =>
     invoke<void>("release_main_window", { view, turn }),
   /** The view handed over by the page this one replaces, once. */
+  keepMainWindow: (turn: number, reasons: string[]) =>
+    invoke<void>("keep_main_window", { turn, reasons }),
   takeReleasedView: () => invoke<unknown>("take_released_view"),
   takeMissedEvents: () =>
     invoke<{ deliveries?: unknown; syncStatuses?: unknown } | null>("take_missed_events"),

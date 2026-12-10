@@ -411,6 +411,7 @@ pub fn run() {
             mail_notifications::permission::open_notification_settings,
             get_startup_issue,
             main_window::release_main_window,
+            main_window::keep_main_window,
             main_window::take_released_view,
             main_window::take_missed_events,
             account_sync::webdav_status,

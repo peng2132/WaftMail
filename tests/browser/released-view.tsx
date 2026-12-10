@@ -17,6 +17,7 @@ const COUNT = 120;
 let handedOver: unknown = null;
 let answeredTurn: unknown = null;
 let releases = 0;
+const kept: string[] = [];
 let hidden = false;
 
 function letter(index: number): ThreadDetail {
@@ -76,6 +77,9 @@ export async function mount(handover: unknown = null, missed: unknown = null) {
         missed = null;
         return waiting;
       }
+      case "keep_main_window":
+        kept.push((args as { turn: unknown }).turn + ":" + (args as { reasons: string[] }).reasons.join(","));
+        return null;
       case "release_main_window":
         releases += 1;
         handedOver = (args as { view: unknown }).view;
@@ -136,7 +140,7 @@ export function syncs() {
 }
 
 export function released() {
-  return { releases, view: handedOver, turn: answeredTurn };
+  return { releases, view: handedOver, turn: answeredTurn, kept };
 }
 
 export function state() {

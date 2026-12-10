@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   canReleasePage,
+  whatHoldsPage,
   holdRestoredPlaces,
   parseReleasedView,
   restoredShowCompletedTodos,
@@ -94,6 +95,7 @@ test("only a page at rest may be released", () => {
   ];
   for (const patch of holding) {
     assert.equal(canReleasePage(resting(patch)), false, JSON.stringify(patch));
+    assert.deepEqual(whatHoldsPage(resting(patch)), Object.keys(patch));
   }
 });
 

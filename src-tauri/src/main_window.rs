@@ -211,12 +211,15 @@ impl MainWindow {
                 }
                 let Some(window) = state.window() else { return };
                 if window.is_visible().unwrap_or(true) {
+                    tracing::debug!("the main window is on screen again and keeps its page");
                     return;
                 }
                 // A message being written reports back to this page when it is sent or saved.
                 if state.has_compose_window() {
+                    tracing::debug!("a message is being written; the hidden page stays for now");
                     continue;
                 }
+                tracing::debug!(turn = epoch, "asking the hidden page whether it can be released");
                 let _ = window.emit_to(MAIN_WINDOW, RELEASE_REQUEST, epoch);
             }
         });
@@ -450,6 +453,21 @@ pub async fn release_main_window(
         }
     })
     .map_err(|error| error.to_string())
+}
+
+/// The hidden page stays, and says what holds it (names only, for the log).
+#[tauri::command]
+pub fn keep_main_window(window: WebviewWindow, turn: u64, reasons: Vec<String>) {
+    if window.label() != MAIN_WINDOW {
+        return;
+    }
+    let reasons: Vec<&str> = reasons
+        .iter()
+        .take(8)
+        .map(|reason| reason.as_str())
+        .filter(|reason| reason.len() <= 32 && reason.chars().all(|c| c.is_ascii_alphanumeric()))
+        .collect();
+    tracing::debug!(turn, held_by = %reasons.join(","), "the hidden page stays");
 }
 
 /// The view handed over by the page that was released, once.

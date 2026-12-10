@@ -69,6 +69,7 @@ check_background() {
   local profile="$2"
   XDG_CONFIG_HOME="$profile/config" XDG_DATA_HOME="$profile/data" XDG_CACHE_HOME="$profile/cache" \
     GDK_BACKEND=x11 WEBKIT_DISABLE_DMABUF_RENDERER=1 WAFT_RELEASE_HIDDEN_WINDOW_AFTER_SECS=3 \
+    RUST_LOG=waftmail=info,waftmail_lib::main_window=debug \
     dbus-run-session -- xvfb-run -a bash -s -- "$executable" "$profile" <<'BASH'
 set -euo pipefail
 executable="$1"
