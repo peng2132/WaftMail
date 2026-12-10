@@ -1,0 +1,155 @@
+name: Verify public Waft v0.4.6
+
+on:
+  push:
+    branches: [peng/verify-public-v046]
+    paths:
+      - .github/workflows/verify-public-v046.yml
+      - .github/scripts/qa-*
+
+permissions:
+  contents: read
+
+jobs:
+  assets:
+    name: Public downloads, checksums and updater signatures
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install Minisign
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y minisign
+      - name: Download and verify all published v0.4.6 assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WAFT_UPDATER_PUBLIC_KEY: ${{ vars.WAFT_UPDATER_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" | jq -e '.tag_name=="v0.4.6" and (.draft or .prerelease | not)'
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/v0.4.6" --jq .sha)" = '33886e6b34a4ecbbd589b555d27a675c64d5aa00'
+          downloads="$RUNNER_TEMP/waft-public"
+          inputs="$RUNNER_TEMP/waft-public-inputs"
+          verified="$RUNNER_TEMP/waft-public-verified"
+          gh release download v0.4.6 --repo "$GITHUB_REPOSITORY" --dir "$downloads"
+          (cd "$downloads" && shasum -a 256 -c SHA256SUMS.txt)
+
+          group_assets() {
+            local folder=$1
+            shift
+            mkdir -p "$inputs/$folder"
+            for name in "$@"; do ln -s "$downloads/$name" "$inputs/$folder/$name"; done
+          }
+          group_assets release-macos-arm64 Waft_0.4.6_aarch64.dmg Waft.app.tar.gz Waft.app.tar.gz.sig
+          group_assets release-macos-x64 Waft_0.4.6_x64.dmg Waft_x64.app.tar.gz Waft_x64.app.tar.gz.sig
+          group_assets release-windows-x64 Waft_0.4.6_x64-setup.exe Waft_0.4.6_x64-setup.exe.sig
+          group_assets release-linux-x64 Waft_0.4.6_amd64.deb Waft_0.4.6_amd64.AppImage
+          python3 .github/scripts/prepare-desktop-release.py \
+            --tag v0.4.6 --repository "$GITHUB_REPOSITORY" --artifacts "$inputs" \
+            --notes docs/releases/v0.4.6.md --output "$verified"
+          cmp "$verified/SHA256SUMS.txt" "$downloads/SHA256SUMS.txt"
+          cmp "$verified/latest.json" "$downloads/latest.json"
+          cmp LICENSE "$downloads/LICENSE"
+          diff -u <(ls -1 "$downloads" | LC_ALL=C sort) <({ ls -1 "$verified"; echo LICENSE; } | LC_ALL=C sort)
+          curl -fsSL --retry 4 --retry-all-errors --max-time 20 \
+            "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/latest.json" > "$RUNNER_TEMP/waft-latest.json"
+          cmp "$verified/latest.json" "$RUNNER_TEMP/waft-latest.json"
+          jq -e '.version=="0.4.6" and (.history|length)==2
+            and .history[0].version=="0.4.6" and .history[1].version=="0.4.5"
+            and (.history[0].notes.zh.fixed|length)==1 and (.history[0].notes.en.fixed|length)==1
+            and (.history[1].notes.zh.new|length)==3 and (.history[1].notes.en.fixed|length)==2
+            and (.notes|test("^- ")) and (.notes|test("###")|not)' "$RUNNER_TEMP/waft-latest.json"
+          echo 'Verified five installers, all SHA-256 checksums and three updater signatures bound to v0.4.6.'
+  windows:
+    name: Windows x64 Stable updater
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Verify the public installer and update the installed v0.4.5
+        shell: pwsh
+        run: |
+          $env:WAFT_STAGE_OLD_INSTALLER = Join-Path $env:RUNNER_TEMP 'Waft_0.4.5_x64-setup.exe'
+          $new = Join-Path $env:RUNNER_TEMP 'Waft_0.4.6_x64-setup.exe'
+          curl.exe -fsSL --retry 3 https://github.com/peng2132/WaftMail/releases/download/v0.4.5/Waft_0.4.5_x64-setup.exe -o $env:WAFT_STAGE_OLD_INSTALLER
+          if ($LASTEXITCODE) { throw 'Could not download the previous Windows installer.' }
+          curl.exe -fsSL --retry 3 https://github.com/peng2132/WaftMail/releases/download/v0.4.6/Waft_0.4.6_x64-setup.exe -o $new
+          if ($LASTEXITCODE) { throw 'Could not download the published Windows installer.' }
+          $status = (Get-AuthenticodeSignature -LiteralPath $new).Status
+          Write-Host "Public Windows installer Authenticode status: $status"
+          if ($status -notin @('Valid', 'NotSigned')) { throw "Unexpected Authenticode status: $status" }
+          ./.github/scripts/qa-upgrade.ps1
+  macos:
+    name: macOS ${{ matrix.arch }} Stable updater
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-26, arch: aarch64 }
+          - { runner: macos-26-intel, arch: x64 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Update the installed public app and verify retained synthetic data
+        shell: bash
+        env:
+          WAFT_DMG_ARCH: ${{ matrix.arch }}
+        run: bash .github/scripts/qa-upgrade-mac.sh
+  website:
+    name: Website download fallback and live links on both domains
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Verify the live static links before the browser loads release metadata
+        run: |
+          python3 - <<'PY'
+          from html.parser import HTMLParser
+          from subprocess import check_output
+
+          latest = "https://github.com/peng2132/WaftMail/releases/latest"
+          expected = {"dmg", "dmg-intel", "exe", "deb", "appimage"}
+
+          class Downloads(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.assets = {}
+
+              def handle_starttag(self, tag, attrs):
+                  attrs = dict(attrs)
+                  if tag == "a" and "data-asset" in attrs:
+                      assert attrs["data-asset"] not in self.assets
+                      self.assets[attrs["data-asset"]] = attrs["href"]
+
+          for origin in ("https://waftmail.app", "https://www.waftmail.app"):
+              html = check_output([
+                  "curl", "-fsSL", "--max-time", "25", "--header", "Cache-Control: no-cache", origin + "/",
+              ], text=True, encoding="utf-8")
+              page = Downloads()
+              page.feed(html)
+              assert page.assets == dict.fromkeys(expected, latest), (origin, page.assets)
+              print(origin, "all five static buttons open the latest release")
+          PY
+      - name: Open both live pages and verify their direct v0.4.6 installer links
+        env:
+          SSD_DEV_TMP_DIR: ${{ runner.temp }}
+        run: node .github/scripts/qa-website-download.mjs
