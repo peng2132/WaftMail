@@ -63,6 +63,14 @@ for (const engine of availableEngines()) {
 
       assert.deepEqual((await read("fixture.released()")).kept, ["6:overlayOpen", "6:overlayOpen"]);
 
+      // Text typed into a field would be lost with the page, so it stays. A slider (the one
+      // under a wide mail) or a read-only field holds nothing typed and does not keep it.
+      await read("fixture.addField('text', 'half a thought'); fixture.requestRelease(5); void 0");
+      await until("fixture.released().kept.includes('5:typedText')");
+      assert.equal((await read("fixture.released()")).releases, 0, "a page with typed text was released");
+      await read("fixture.clearFields(); fixture.addField('range', '3');"
+        + " fixture.addField('text', 'shown, not typed', true); void 0");
+
       // At rest it hands over what it shows, naming the request it answers.
       await read("fixture.setHidden(false); fixture.requestRelease(7); void 0");
       await until("fixture.released().releases === 1");

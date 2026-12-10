@@ -124,6 +124,20 @@ export function setSettingsOpen(value: boolean) {
   useWaftmailStore.setState({ settingsOpen: value });
 }
 
+/** Puts a field on the page, as a component would: with a value, perhaps read-only. */
+export function addField(type: string, value: string, readOnly = false) {
+  const field = document.createElement("input");
+  field.type = type;
+  field.value = value;
+  field.readOnly = readOnly;
+  field.dataset.fixtureField = "";
+  document.body.append(field);
+}
+
+export function clearFields() {
+  for (const field of document.querySelectorAll("[data-fixture-field]")) field.remove();
+}
+
 /** What the backend sends once the window has been hidden for a while. */
 export function requestRelease(turn: number) {
   void emit("waftmail://release-main-window", turn);

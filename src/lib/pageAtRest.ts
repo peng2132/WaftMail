@@ -12,11 +12,15 @@ export function pageHasOverlay(doc: Document): boolean {
   );
 }
 
+/** The fields whose value is text somebody typed. A slider, a picker or a tick box holds none. */
+const TEXT_FIELDS = new Set(["text", "search", "email", "url", "tel", "password", "number", "textarea"]);
+
 /** A field holds text that would be lost with the page. */
 export function pageHasTypedText(doc: Document): boolean {
   for (const field of doc.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("input, textarea")) {
     const type = field instanceof HTMLInputElement ? field.type : "textarea";
-    if (type === "checkbox" || type === "radio" || type === "hidden" || type === "button") continue;
+    // What a read-only field shows was not typed into it.
+    if (!TEXT_FIELDS.has(type) || field.readOnly || field.disabled) continue;
     if (field.value.trim() !== "") return true;
   }
   for (const editor of doc.querySelectorAll<HTMLElement>('[contenteditable="true"]')) {
