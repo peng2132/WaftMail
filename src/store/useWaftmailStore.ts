@@ -699,7 +699,10 @@ async function undoDiscard(done: DiscardedDrafts) {
 function discardedToast(done: DiscardedDrafts) {
   const anything = done.requests.length + done.trashedMessages.length + done.trashedThreads.length > 0;
   if (!anything) return;
+  // A discarded draft written here is gone for good once the notice leaves, so it stays
+  // twice as long as the others.
   toast.success(uiText("已舍弃草稿"), {
+    duration: 8000,
     action: { label: uiText("撤销"), onClick: () => void undoDiscard(done) },
   });
 }
