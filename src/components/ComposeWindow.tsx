@@ -543,6 +543,26 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
     }
   };
 
+  // Closing keeps what was written; this is the way to throw it away. The main window
+  // deletes the draft (the mail it answers stays) and offers the undo.
+  const handleDiscard = async () => {
+    if (submitting.current || readingFiles) return;
+    submitting.current = true;
+    setSavingDraft(true);
+    window.clearTimeout(timer.current);
+    try {
+      await saves.current.catch(() => undefined);
+      if (compose.draftId) {
+        await reportComposeFinished({ kind: "discarded", draftId: compose.draftId }).catch(() => {});
+      }
+      await getCurrentWindow().destroy();
+    } catch (e) {
+      toast.error(uiDiagnostic(e));
+      submitting.current = false;
+      setSavingDraft(false);
+    }
+  };
+
   const handleSaveDraft = async () => {
     if (submitting.current || readingFiles) return;
     submitting.current = true;
@@ -1018,6 +1038,19 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
         </div>
 
         <div className="ml-auto flex items-center gap-1.5 whitespace-nowrap">
+          <PressButton
+            variant="ghost"
+            size="sm"
+            tooltip={uiText("舍弃草稿")}
+            data-discard-draft
+            disabled={savingDraft || readingFiles > 0}
+            onClick={() => void handleDiscard()}
+            className="rounded-full text-[var(--waftmail-ink-2)] hover:text-[var(--waftmail-red)]"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            <span>{uiText("舍弃")}</span>
+          </PressButton>
+
           <PressButton
             variant="ghost"
             size="sm"

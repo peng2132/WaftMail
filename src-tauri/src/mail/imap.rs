@@ -33,6 +33,84 @@ impl async_imap::Authenticator for XOAuth2Auth {
     }
 }
 
+async fn connect_tcp(addr: &str) -> Result<TcpStream, String> {
+    tokio::time::timeout(std::time::Duration::from_secs(15), TcpStream::connect(addr))
+        .await
+        .map_err(|_| format!("连接 IMAP 服务器超时（{addr}），请检查网络或代理设置"))?
+        .map_err(|e| format!("无法连接 IMAP 服务器 {addr}: {e}"))
+}
+
+enum OpenError {
+    Failed(String),
+    /// rustls could not agree on a cipher suite or version with the server.
+    Incompatible(String),
+}
+
+impl OpenError {
+    fn message(self) -> String {
+        match self {
+            OpenError::Failed(message) | OpenError::Incompatible(message) => message,
+        }
+    }
+}
+
+async fn starttls(tcp: TcpStream) -> Result<TcpStream, String> {
+    let mut client = async_imap::Client::new(tcp);
+    let _greeting =
+        tokio::time::timeout(std::time::Duration::from_secs(10), client.read_response())
+            .await
+            .map_err(|_| "读取 IMAP 欢迎信息超时".to_string())?
+            .map_err(|e| format!("读取 IMAP 欢迎信息失败: {e}"))?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client.run_command_and_check_ok("STARTTLS", None),
+    )
+    .await
+    .map_err(|_| "IMAP STARTTLS 协商超时".to_string())?
+    .map_err(|e| format!("IMAP STARTTLS 不可用: {e}"))?;
+    Ok(client.into_inner())
+}
+
+async fn open_stream(
+    cfg: &ServerConfig,
+    host: &str,
+    addr: &str,
+    tcp: TcpStream,
+    platform_tls: bool,
+) -> Result<BoxedStream, OpenError> {
+    let (stage, tcp) = if cfg.imap_tls {
+        ("TLS", tcp)
+    } else {
+        ("STARTTLS", starttls(tcp).await.map_err(OpenError::Failed)?)
+    };
+    let limit = std::time::Duration::from_secs(15);
+    let timed_out = |_| OpenError::Failed(format!("IMAP {stage} 握手超时（{addr}）"));
+    if platform_tls {
+        let tls = tokio::time::timeout(limit, tls::connect_platform(host, tcp))
+            .await
+            .map_err(timed_out)?
+            .map_err(|e| OpenError::Failed(format!("IMAP {stage} 握手失败: {e}")))?;
+        return Ok(Box::new(tls));
+    }
+    let connector = tls::connector().map_err(OpenError::Failed)?;
+    let server_name = ServerName::try_from(host.to_string())
+        .map_err(|_| OpenError::Failed(format!("无效的 IMAP 主机名: {host}")))?;
+    match tokio::time::timeout(limit, connector.connect(server_name, tcp))
+        .await
+        .map_err(timed_out)?
+    {
+        Ok(tls) => Ok(Box::new(tls)),
+        Err(e) => {
+            let message = tls::connection_error("IMAP", &format!("{stage} 握手失败"), &e);
+            if tls::needs_platform_tls(&e) {
+                Err(OpenError::Incompatible(message))
+            } else {
+                Err(OpenError::Failed(message))
+            }
+        }
+    }
+}
+
 pub(crate) async fn connect_imap(
     cfg: &ServerConfig,
     email: &str,
@@ -44,52 +122,16 @@ pub(crate) async fn connect_imap(
         return Err("缺少 IMAP 服务器地址".into());
     }
     let addr = format!("{host}:{}", cfg.imap_port);
-    let tcp = tokio::time::timeout(std::time::Duration::from_secs(15), TcpStream::connect(&addr))
-        .await
-        .map_err(|_| format!("连接 IMAP 服务器超时（{addr}），请检查网络或代理设置"))?
-        .map_err(|e| format!("无法连接 IMAP 服务器 {addr}: {e}"))?;
-
-    let stream: BoxedStream = if cfg.imap_tls {
-        let connector = tls::connector()?;
-        let server_name = ServerName::try_from(host.to_string())
-            .map_err(|_| format!("无效的 IMAP 主机名: {host}"))?;
-        let tls = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            connector.connect(server_name, tcp),
-        )
-        .await
-        .map_err(|_| format!("IMAP TLS 握手超时（{addr}）"))?
-        .map_err(|e| tls::connection_error("IMAP", "TLS 握手失败", &e))?;
-        Box::new(tls)
-    } else {
-        // Plain TCP + STARTTLS upgrade
-        let mut client = async_imap::Client::new(tcp);
-        let _greeting = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            client.read_response(),
-        )
-        .await
-        .map_err(|_| "读取 IMAP 欢迎信息超时".to_string())?
-        .map_err(|e| format!("读取 IMAP 欢迎信息失败: {e}"))?;
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            client.run_command_and_check_ok("STARTTLS", None),
-        )
-        .await
-        .map_err(|_| "IMAP STARTTLS 协商超时".to_string())?
-        .map_err(|e| format!("IMAP STARTTLS 不可用: {e}"))?;
-        let inner = client.into_inner();
-        let connector = tls::connector()?;
-        let server_name = ServerName::try_from(host.to_string())
-            .map_err(|_| format!("无效的 IMAP 主机名: {host}"))?;
-        let tls = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            connector.connect(server_name, inner),
-        )
-        .await
-        .map_err(|_| format!("IMAP STARTTLS 握手超时（{addr}）"))?
-        .map_err(|e| tls::connection_error("IMAP", "STARTTLS 握手失败", &e))?;
-        Box::new(tls)
+    let tcp = connect_tcp(&addr).await?;
+    let stream = match open_stream(cfg, host, &addr, tcp, false).await {
+        Ok(stream) => stream,
+        Err(OpenError::Incompatible(first)) => {
+            let tcp = connect_tcp(&addr).await?;
+            open_stream(cfg, host, &addr, tcp, true)
+                .await
+                .map_err(|e| format!("{first}（系统 TLS 重试: {}）", e.message()))?
+        }
+        Err(OpenError::Failed(message)) => return Err(message),
     };
 
     let mut client = async_imap::Client::new(stream);
@@ -1038,6 +1080,7 @@ pub(crate) async fn apply_imap_action(
     let destination = match action {
         "move" => Some(target.ok_or(MOVE_TARGET_UNCLEAR)?),
         "notSpam" | "unarchive" => Some("INBOX"),
+        "restore" => Some(target.unwrap_or("INBOX")),
         "trash" | "spam" | "archive" => {
             if moves.folders.is_none() {
                 moves.folders = Some(account_folders(session, db, account_id).await?);
@@ -1069,6 +1112,9 @@ pub(crate) async fn apply_imap_action(
     for (folder, uid) in &payload.remote_uids {
         by_folder.entry(folder.as_str()).or_default().push(*uid);
     }
+    // Mail restored before a sync has read it in the Trash is still listed in the folder
+    // it came from, under a number the server no longer uses.
+    let mut not_yet_read_in_trash = false;
     for (folder, uids) in by_folder {
         // Marking a run of messages read (or starred) queues one operation per conversation,
         // usually all in the same folder. The folder selected for the previous flag change
@@ -1100,7 +1146,8 @@ pub(crate) async fn apply_imap_action(
             }
         } else if let (Some(destination), Some(mode)) = (destination, mode) {
             let uid_set = uids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
-            if destination == folder {
+            if same_mailbox(destination, folder) {
+                not_yet_read_in_trash |= action == "restore";
                 continue;
             }
             // A disconnect or restart after the first write cannot safely be replayed.
@@ -1111,7 +1158,73 @@ pub(crate) async fn apply_imap_action(
             move_uids(session, &uid_set, destination, mode).await?;
         }
     }
+    // An owned name: the folder list the search reads next is part of the same context.
+    if let (true, Some(destination), Some(mode)) = (not_yet_read_in_trash, destination.map(str::to_owned), mode) {
+        restore_by_message_id(session, db, account_id, op_id, payload, &destination, mode, moves, move_started).await?;
+    }
     Ok(())
+}
+
+/// Whether two names are the same mailbox. Only the Inbox is spelled in more than one way.
+fn same_mailbox(a: &str, b: &str) -> bool {
+    a == b || (a.eq_ignore_ascii_case("INBOX") && b.eq_ignore_ascii_case("INBOX"))
+}
+
+/// Finds mail in the Trash by its Message-ID and moves it to `destination`. For each message
+/// it moves as many copies as were asked for, the ones that reached the Trash last: an older
+/// copy that was deleted before stays there.
+#[allow(clippy::too_many_arguments)]
+async fn restore_by_message_id(
+    session: &mut ImapSession,
+    db: &Database,
+    account_id: &str,
+    op_id: &str,
+    payload: &MutationOpPayload,
+    destination: &str,
+    mode: MoveMode,
+    moves: &mut ImapMoveContext,
+    move_started: &mut bool,
+) -> Result<(), String> {
+    if moves.folders.is_none() {
+        moves.folders = Some(account_folders(session, db, account_id).await?);
+    }
+    let mut trash = moves.folders.iter().flatten().filter(|folder| folder.role == "trash");
+    let folder = trash.next().ok_or(MOVE_TARGET_UNCLEAR)?.remote_name.clone();
+    if trash.next().is_some() {
+        return Err(MOVE_TARGET_UNCLEAR.into());
+    }
+    if same_mailbox(&folder, destination) {
+        return Ok(());
+    }
+    moves.selected = None;
+    session.select(&folder).await.map_err(|e| e.to_string())?;
+    let mut wanted = std::collections::BTreeMap::<&str, usize>::new();
+    for id in &payload.rfc_message_ids {
+        *wanted.entry(id.trim()).or_default() += 1;
+    }
+    let mut found = std::collections::BTreeSet::new();
+    for (id, copies) in wanted {
+        // Anything that could end the quoted string early is not a Message-ID a server
+        // would have stored.
+        if id.is_empty() || id.contains(['"', '\\', '\r', '\n']) {
+            continue;
+        }
+        let mut matches: Vec<u32> = checked_uid_search(session, &format!(r#"HEADER Message-ID "{id}""#)).await?
+            .ok_or("无法在废纸篓中查找要恢复的邮件")?
+            .into_iter()
+            .collect();
+        matches.sort_unstable_by(|a, b| b.cmp(a));
+        found.extend(matches.into_iter().take(copies));
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    if !*move_started && !db.mark_op_for_review(op_id, MOVE_OUTCOME_UNKNOWN)? {
+        return Ok(());
+    }
+    *move_started = true;
+    let uid_set = found.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+    move_uids(session, &uid_set, destination, mode).await
 }
 
 /// Decodes RFC 3501 Modified UTF-7 folder names (e.g. `&XfJT0ZAB-` -> `已删除`)

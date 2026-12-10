@@ -369,3 +369,52 @@ async fn mail_tls_trust_policy() {
         }
     }
 }
+
+#[test]
+fn cipher_mismatch_retries_with_platform_tls() {
+    use rustls::{AlertDescription, PeerIncompatible};
+    let io = |error: Error| std::io::Error::new(std::io::ErrorKind::InvalidData, error);
+    for error in [
+        Error::AlertReceived(AlertDescription::HandshakeFailure),
+        Error::AlertReceived(AlertDescription::ProtocolVersion),
+        Error::PeerIncompatible(PeerIncompatible::NoCipherSuitesInCommon),
+    ] {
+        assert!(super::needs_platform_tls(&io(error)));
+    }
+    for error in [
+        Error::InvalidCertificate(CertificateError::Expired),
+        Error::InvalidCertificate(CertificateError::UnknownIssuer),
+        Error::AlertReceived(AlertDescription::BadCertificate),
+    ] {
+        assert!(!super::needs_platform_tls(&io(error)));
+    }
+    let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+    assert!(!super::needs_platform_tls(&reset));
+}
+
+#[tokio::test]
+#[ignore = "talks to a public mail server; run by hand or from a verification workflow"]
+async fn platform_tls_reaches_a_server_rustls_shares_no_suite_with() {
+    // This server offers RSA and DHE key exchange only. A system that has both turned off by
+    // policy (hardened servers do) cannot reach it either.
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpStream;
+    let host = "imap.sina.com";
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let tcp = TcpStream::connect((host, 993)).await.unwrap();
+    let name = rustls::pki_types::ServerName::try_from(host.to_string()).unwrap();
+    let error = super::connector().unwrap().connect(name, tcp).await.err().expect("rustls has neither key exchange");
+    assert!(super::needs_platform_tls(&error), "{error}");
+
+    let tcp = TcpStream::connect((host, 993)).await.unwrap();
+    let mut stream = super::connect_platform(host, tcp).await.unwrap();
+    let mut greeting = [0u8; 64];
+    let read = stream.read(&mut greeting).await.unwrap();
+    assert!(greeting[..read].starts_with(b"* OK"), "{:?}", String::from_utf8_lossy(&greeting[..read]));
+
+    // The retry still checks whose certificate it is.
+    let tcp = TcpStream::connect((host, 993)).await.unwrap();
+    let refused = super::connect_platform("mail.example.com", tcp).await;
+    assert!(refused.is_err(), "a certificate for another name must be refused");
+}

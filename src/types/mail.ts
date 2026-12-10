@@ -255,6 +255,16 @@ export interface ComposeRequest {
   attachments: ComposeAttachment[];
 }
 
+/** What discarding drafts did, with what is needed to take it back. */
+export interface DiscardedDrafts {
+  /** Drafts written in Waft, now deleted. Saving one again brings it back. */
+  requests: ComposeRequest[];
+  /** Drafts kept on the mail server, moved to its Trash on their own. */
+  trashedMessages: string[];
+  /** Conversations that held nothing but drafts, moved to the Trash whole. */
+  trashedThreads: string[];
+}
+
 export interface QuotedReply {
   attribution: string;
   html: string;
@@ -476,6 +486,7 @@ export type ThreadAction =
   | "archive"
   | "unarchive"
   | "trash"
+  | "restore"
   | "spam"
   | "notSpam"
   | "read"

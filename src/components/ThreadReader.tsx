@@ -1,6 +1,7 @@
 import { uiDiagnostic, uiText, useUiLanguage } from "@/i18n";
 import { escapeText, latestReplyMessage } from "@/lib/reply";
 import { openMailLink } from "@/lib/mailConfirmation";
+import { deleteEntry } from "@/lib/deleteEntry";
 import { canPreviewImage, openAttachment, saveAttachments } from "@/lib/attachmentActions";
 import { readMessageBody, useDefaultRemoteImages, useMessageBody } from "@/lib/messageBody";
 import {
@@ -49,6 +50,7 @@ import {
   X,
   Inbox,
   Tag,
+  RotateCcw,
 } from "lucide-react";
 import { toast } from "sonner";
 import { useWaftmailSelect, useWaftmailStore } from "@/store/useWaftmailStore";
@@ -213,6 +215,7 @@ const MessageBodyBlock = memo(function MessageBodyBlock({
   onTranslationUpdate,
   onReply,
   onEditDraft,
+  onDiscardDraft,
   onPreviewAttachment,
   onUnsubscribe,
   unsubscribing,
@@ -234,6 +237,7 @@ const MessageBodyBlock = memo(function MessageBodyBlock({
   onTranslationUpdate?: (messageId: string, state: EmailTranslationState) => void;
   onReply: (mode: "reply" | "replyAll" | "forward", msg: MessageDetail) => void;
   onEditDraft: (msg: MessageDetail) => void;
+  onDiscardDraft: (msg: MessageDetail) => void;
   onPreviewAttachment: (att: AttachmentInfo) => void;
   /** Absent where leaving the list is not offered, such as in Spam. */
   onUnsubscribe?: (msg: MessageDetail) => void;
@@ -308,7 +312,8 @@ const MessageBodyBlock = memo(function MessageBodyBlock({
         <div className="min-w-0 flex-1">
           {/* Line 1: Sender + Email + Timestamp */}
           <div className="flex items-center justify-between gap-2 min-h-[20px]">
-            <div className="flex items-center gap-2 min-w-0">
+            {/* A draft has two actions beside the name; in a narrow reader they move to a line of their own. */}
+            <div className={cn("flex items-center gap-2 min-w-0", msg.isDraft && "flex-wrap gap-y-1")}>
               <span
                 className={cn(
                   "max-w-[60%] shrink-0 font-semibold text-[var(--waftmail-ink)] truncate",
@@ -356,10 +361,26 @@ const MessageBodyBlock = memo(function MessageBodyBlock({
                     e.stopPropagation();
                     onEditDraft(msg);
                   }}
-                  className="inline-flex items-center gap-1 rounded-full bg-[var(--waftmail-accent-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--waftmail-accent-text)] hover:brightness-105 press-scale cursor-default"
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-[var(--waftmail-accent-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--waftmail-accent-text)] hover:brightness-105 press-scale cursor-default"
                 >
                   <SquarePen className="w-3 h-3" />
                   <span>{uiText("继续编辑草稿")}</span>
+                </button>
+              )}
+              {/* Only the draft goes; the mail it answers stays. Not offered once it is on its way out. */}
+              {msg.isDraft && msg.localState !== "queued" && msg.localState !== "uncertain" && (
+                <button
+                  type="button"
+                  data-discard-draft
+                  title={uiText("舍弃草稿")}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onDiscardDraft(msg);
+                  }}
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-[var(--waftmail-border)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--waftmail-ink-2)] hover:bg-[var(--waftmail-wash)] hover:text-[var(--waftmail-red)] press-scale cursor-default"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  <span>{uiText("舍弃")}</span>
                 </button>
               )}
               {(msg.localState === "queued" || msg.localState === "failed") && (
@@ -382,7 +403,8 @@ const MessageBodyBlock = memo(function MessageBodyBlock({
                   <Reply className="size-3.5" aria-hidden="true" />
                 </span>
               )}
-              {!isFlat && ([
+              {/* A draft is edited or discarded, not answered. */}
+              {!isFlat && !msg.isDraft && ([
                 { mode: "reply", title: uiText("回复这封邮件"), Icon: Reply },
                 { mode: "replyAll", title: uiText("全部回复这封邮件"), Icon: ReplyAll },
                 { mode: "forward", title: uiText("转发这封邮件"), Icon: Forward },
@@ -603,12 +625,14 @@ export const ThreadReader = memo(function ThreadReader({
     accounts,
     folders,
     activeFolderId,
+    activeFolderRole,
     activeDetail,
     selectedThreadId,
     settings,
     resolvedTheme,
     translationConfig,
     mutateThreads,
+    discardDraft,
     moveThreads,
     openMovePicker,
     openCompose,
@@ -620,12 +644,14 @@ export const ThreadReader = memo(function ThreadReader({
     "accounts",
     "folders",
     "activeFolderId",
+    "activeFolderRole",
     "activeDetail",
     "selectedThreadId",
     "settings",
     "resolvedTheme",
     "translationConfig",
     "mutateThreads",
+    "discardDraft",
     "moveThreads",
     "openMovePicker",
     "openCompose",
@@ -827,6 +853,7 @@ export const ThreadReader = memo(function ThreadReader({
   const blockHandlers = useRef<{
     reply: (mode: "reply" | "replyAll" | "forward", msg: MessageDetail) => void;
     editDraft: (msg: MessageDetail) => void;
+    discardDraft: (msg: MessageDetail) => void;
     unsubscribe: (msg: MessageDetail) => void;
   } | null>(null);
   const replyFromBlock = useCallback(
@@ -836,6 +863,10 @@ export const ThreadReader = memo(function ThreadReader({
   );
   const editDraftFromBlock = useCallback(
     (msg: MessageDetail) => blockHandlers.current?.editDraft(msg),
+    []
+  );
+  const discardDraftFromBlock = useCallback(
+    (msg: MessageDetail) => blockHandlers.current?.discardDraft(msg),
     []
   );
   const unsubscribeFromBlock = useCallback(
@@ -981,7 +1012,8 @@ export const ThreadReader = memo(function ThreadReader({
   }
 
   const { summary, messages } = activeDetail;
-  const todoMessage = onExtractTodos && !summary.isSpam && !summary.isTrash
+  const removal = deleteEntry(summary.isTrash, activeFolderRole, [summary.isDraft]);
+  const todoMessage =onExtractTodos && !summary.isSpam && !summary.isTrash
     ? messages.filter((message) => (!focusedSourceId || message.id === focusedSourceId)
       && !message.isDraft && !message.isSpam && !message.otpCode
       && message.from.email.toLowerCase() !== summary.accountEmail.toLowerCase()).at(-1)
@@ -1081,6 +1113,7 @@ export const ThreadReader = memo(function ThreadReader({
   blockHandlers.current = {
     reply: handleReply,
     editDraft: (msg) => void handleEditDraft(msg),
+    discardDraft: (msg) => void discardDraft(msg.id),
     unsubscribe: (msg) => void handleUnsubscribe(msg),
   };
 
@@ -1263,15 +1296,27 @@ export const ThreadReader = memo(function ThreadReader({
               </PressButton>
             </SnoozePopover>
             <span className="waftmail-liquid-divider" />
-            <PressButton
-              size="icon"
-              tooltip={uiText("移至废纸篓")}
-              shortcut={DELETE_KEY}
-              onClick={() => void mutateThreads([summary.id], "trash")}
-              className="waftmail-liquid-seg w-[32px] p-0 hover:text-[var(--waftmail-red)]"
-            >
-              <Trash2 className="w-[15px] h-[15px]" />
-            </PressButton>
+            {removal.action === "restore" ? (
+              <PressButton
+                size="icon"
+                tooltip={removal.label}
+                data-restore-thread
+                onClick={() => void mutateThreads([summary.id], "restore")}
+                className="waftmail-liquid-seg w-[32px] p-0"
+              >
+                <RotateCcw className="w-[15px] h-[15px]" />
+              </PressButton>
+            ) : (
+              <PressButton
+                size="icon"
+                tooltip={removal.label}
+                shortcut={DELETE_KEY}
+                onClick={() => void mutateThreads([summary.id], "trash")}
+                className="waftmail-liquid-seg w-[32px] p-0 hover:text-[var(--waftmail-red)]"
+              >
+                <Trash2 className="w-[15px] h-[15px]" />
+              </PressButton>
+            )}
           </div>
 
           {searchPillButton}
@@ -1498,13 +1543,23 @@ export const ThreadReader = memo(function ThreadReader({
                   </span>
                 </DropdownMenu.Item>
 
-                <DropdownMenu.Item
-                  onSelect={() => void mutateThreads([summary.id], "trash")}
-                  className="flex items-center gap-2.5 rounded-[9px] px-2.5 py-1.5 text-[var(--waftmail-red)] outline-none cursor-default data-[highlighted]:bg-[var(--waftmail-red)] data-[highlighted]:text-white"
-                >
-                  <Trash2 className="w-[15px] h-[15px]" />
-                  <span className="flex-1">{uiText("移至废纸篓")}</span>
-                </DropdownMenu.Item>
+                {removal.action === "restore" ? (
+                  <DropdownMenu.Item
+                    onSelect={() => void mutateThreads([summary.id], "restore")}
+                    className="flex items-center gap-2.5 rounded-[9px] px-2.5 py-1.5 outline-none cursor-default data-[highlighted]:bg-[var(--waftmail-accent)] data-[highlighted]:text-white"
+                  >
+                    <RotateCcw className="w-[15px] h-[15px] opacity-80" />
+                    <span className="flex-1">{removal.label}</span>
+                  </DropdownMenu.Item>
+                ) : (
+                  <DropdownMenu.Item
+                    onSelect={() => void mutateThreads([summary.id], "trash")}
+                    className="flex items-center gap-2.5 rounded-[9px] px-2.5 py-1.5 text-[var(--waftmail-red)] outline-none cursor-default data-[highlighted]:bg-[var(--waftmail-red)] data-[highlighted]:text-white"
+                  >
+                    <Trash2 className="w-[15px] h-[15px]" />
+                    <span className="flex-1">{removal.label}</span>
+                  </DropdownMenu.Item>
+                )}
 
                 <DropdownMenu.Separator className="my-1.5 mx-2 h-[0.5px] bg-[var(--waftmail-border-strong)]" />
 
@@ -1646,6 +1701,7 @@ export const ThreadReader = memo(function ThreadReader({
                   onTranslationUpdate={recordTranslationState}
                   onReply={replyFromBlock}
                   onEditDraft={editDraftFromBlock}
+                  onDiscardDraft={discardDraftFromBlock}
                   onPreviewAttachment={setPreviewAttachment}
                   onUnsubscribe={summary.isSpam || msg.isSpam ? undefined : unsubscribeFromBlock}
                   unsubscribing={unsubscribingId === msg.id}

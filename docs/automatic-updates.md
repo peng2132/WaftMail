@@ -5,7 +5,7 @@ Waft 用 Tauri Updater 从同一仓库的 GitHub Release 获取更新。应用�
 ## 用户操作
 
 1. 正式安装包在主窗就绪后延迟 5 秒检查，持续运行时每小时复查，不需要用户手动检查。「设置 → 关于」显示正在运行的版本，并提供「检查更新」。
-2. 发现更高版本后，在左侧栏底部「添加邮箱」上方显示版本，同时后台下载。侧栏太窄，更新说明不在卡片里展开：点「更新内容」在对话框中逐条阅读，对话框里同样可以「重启更新」或「稍后」。验签通过后可点「重启更新」，也可点「稍后」收起到侧栏的更新图标。下载资源留在当前会话，退出后下次启动重新检查与下载。
+2. 发现更高版本后，在左侧栏底部「添加邮箱」上方显示版本，同时后台下载。下载并验签通过后，点卡片上的「重启更新」或「更新内容」都会先打开更新说明：对话框按新功能、改进和修复列出当前版本之后每个版本的内容，跨多个版本更新时每条后面标出所属版本。看完在对话框里点「重启更新」安装，或点「稍后」收起到侧栏的更新图标。下载资源留在当前会话，退出后下次启动重新检查与下载。
 3. 点击「重启更新」后，先核对稳定入口仍提供相同的更新文件和签名，然后保存打开的草稿。发信、账号变更或附件处理进行中时提示稍后。已撤回的下载会被清除，下载失败可重新下载或打开正式发布页。
 
 客户端为 macOS 和 Windows 在 `src-tauri/src/lib.rs` 注册 Updater，在这两个平台的主窗 capability 授权实际使用的检查、下载和安装操作。设置页调用 Tauri 的 `check`、`download`、`install`，用同一份更新状态驱动入口与进度。macOS 安装成功后由 `restart_after_update` 在前台打开刚装好的应用并退出当前实例。Tauri 自带的重启入口用 `open -g` 在后台打开应用，新版本会藏在其他窗口后面，看起来像没有重新打开，只在前台打开失败时作为后备。Windows 调用安装前完成保存，安装进程接管退出和重启。[Tauri 更新与重启说明](https://v2.tauri.app/plugin/updater/#checking-for-updates)
@@ -32,7 +32,7 @@ Waft 用 Tauri Updater 从同一仓库的 GitHub Release 获取更新。应用�
 
 ## GitHub Release 分发
 
-稳定更新入口为 `https://github.com/peng2132/WaftMail/releases/latest/download/latest.json`。清单的 `version` 来自发布标签，`notes` 使用[版本更新说明](releases/README.md)的中文更新列表。各平台的 `url` 固定到同一版本的 `/releases/download/v<版本>/<文件名>`，`signature` 使用对应 `.sig` 的内容。[Tauri 静态清单格式](https://v2.tauri.app/plugin/updater/#static-json-file) · [GitHub 最新附件链接](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases)
+稳定更新入口为 `https://github.com/peng2132/WaftMail/releases/latest/download/latest.json`。清单的 `version` 来自发布标签，`notes` 使用[版本更新说明](releases/README.md)的中文更新列表，供 0.4.5 之前的版本显示。`history` 是 Waft 自己加的字段：从 v0.4.5 起到本次版本的每个版本各一项（最多最近 40 个），内容是该版本中英文的「新增 / 改进 / 修复」条目；应用取其中高于当前版本的部分展示，清单里没有可用的 `history` 时退回显示 `notes`。各平台的 `url` 固定到同一版本的 `/releases/download/v<版本>/<文件名>`，`signature` 使用对应 `.sig` 的内容。[Tauri 静态清单格式](https://v2.tauri.app/plugin/updater/#static-json-file) · [GitHub 最新附件链接](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases)
 
 1. **构建与签名。** 保留现有三平台矩阵和版本检查。macOS、Windows 构建任务使用同一把 Tauri 更新签名密钥，由各自的受保护发布环境注入 `TAURI_SIGNING_PRIVATE_KEY` 及使用密码时的 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。客户端内置对应公钥。选用支持 `requireSignedVersion` 的插件并开启它，让客户端同时核对签名绑定的版本和清单版本，延续默认的升版本判断。[Tauri 签名配置](https://v2.tauri.app/plugin/updater/#signing-updates) · [签名版本校验](https://github.com/tauri-apps/plugins-workspace/blob/updater-v2.14.1/plugins/updater/src/config.rs#L117-L135)
 2. **统一生成清单。** 发布任务按平台目录收集附件，通过 Minisign 验证最终字节、公钥及签名内的版本与文件名。[汇总脚本](../.github/scripts/prepare-desktop-release.py)生成一份 `latest.json` 和 `SHA256SUMS.txt`。三个更新目标和所有安装附件完整后才公开草稿。使用 `resume_run` 时做同样的检查。

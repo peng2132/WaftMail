@@ -761,9 +761,10 @@ pub async fn apply_graph_action(
 ) -> Result<(), String> {
     let client = crate::http::mail_api()?;
     let dest = match action {
-        "archive" | "trash" | "spam" | "notSpam" | "unarchive" | "move" => Some(
+        "archive" | "trash" | "spam" | "notSpam" | "unarchive" | "move" | "restore" => Some(
             match action {
                 "move" => target.ok_or("缺少目标文件夹")?,
+                "restore" => target.unwrap_or("inbox"),
                 "archive" => "archive",
                 "trash" => "deleteditems",
                 "spam" => "junkemail",
@@ -833,7 +834,7 @@ async fn apply_single_graph_action(
                 .and_then(|r| r.error_for_status())
                 .map_err(|e| e.to_string())?;
         }
-        "archive" | "trash" | "spam" | "notSpam" | "unarchive" | "move" => {
+        "archive" | "trash" | "spam" | "notSpam" | "unarchive" | "move" | "restore" => {
             let move_url = format!("{url}/move");
             client
                 .post(&move_url)

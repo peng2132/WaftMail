@@ -19,7 +19,11 @@ type NoticePhase = "downloading" | "ready" | "downloadFailed" | "restartRequired
 
 export interface UpdateNotice {
   version: string;
+  /** The version this update replaces. */
+  from: string;
   notes: string | undefined;
+  /** The manifest's notes for this and earlier versions, as received; see updateHistory(). */
+  history: unknown;
   phase: NoticePhase;
 }
 
@@ -89,7 +93,12 @@ export function useDesktopUpdater(saveOpenDraft: () => Promise<boolean>) {
         return;
       }
 
-      const details = { version: next.version, notes: next.body };
+      const details = {
+        version: next.version,
+        from: next.currentVersion,
+        notes: next.body,
+        history: (next.rawJson as { history?: unknown }).history,
+      };
       setNotice({ ...details, phase: "downloading" });
       try {
         await next.download(undefined, { timeout: DOWNLOAD_TIMEOUT });

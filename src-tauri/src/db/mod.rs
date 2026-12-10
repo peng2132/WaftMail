@@ -91,6 +91,24 @@ pub struct MutationOpPayload {
     pub provider_msg_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
+    /// Message-IDs of mail being restored. An IMAP server gives mail a new number when it
+    /// moves to the Trash; until the next sync has read it, this is how it is found there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rfc_message_ids: Vec<String>,
+}
+
+/// What discarding drafts did, with what is needed to take it back.
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscardedDrafts {
+    /// Drafts written in Waft, now deleted. Saving one again brings it back as it was.
+    pub requests: Vec<ComposeRequest>,
+    /// Drafts kept on the mail server, moved to its Trash on their own.
+    pub trashed_messages: Vec<String>,
+    /// Conversations that held nothing but drafts, moved to the Trash whole.
+    pub trashed_threads: Vec<String>,
+    #[serde(skip)]
+    pub ops: Vec<PendingOp>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -2506,6 +2524,7 @@ impl Database {
 
         let mut msg_stmt = conn.prepare_cached(&format!(
             "{MESSAGE_SELECT} WHERE m.thread_id = ?1 AND (?2 IS NULL OR (m.is_spam=?2 AND (?2=0 OR m.is_trash=0)))
+             AND NOT (m.is_draft=1 AND m.is_trash=1 AND (SELECT is_trash FROM threads WHERE id=?1)=0)
              AND {DISPLAY_GMAIL_COPY}
              ORDER BY m.date ASC, m.rowid ASC"
         )).map_err(|e| e.to_string())?;
@@ -2715,6 +2734,123 @@ impl Database {
         }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(ops)
+    }
+
+    /// Removes drafts without touching the mail they answer. With `message_id` only that
+    /// draft goes; otherwise every draft of the given conversations.
+    ///
+    /// A draft written here is deleted (its stored request is returned so it can be saved
+    /// again). A draft kept on the mail server moves to the server's Trash on its own. A
+    /// conversation that is nothing but drafts goes to the Trash whole, as before.
+    pub fn discard_drafts(&self, thread_ids: &[String], message_id: Option<&str>) -> Result<DiscardedDrafts, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let now = Utc::now().timestamp_millis();
+        let mut done = DiscardedDrafts::default();
+        let threads: Vec<String> = match message_id {
+            Some(id) => tx.query_row(
+                "SELECT thread_id FROM messages WHERE id=?1 AND is_draft=1 AND is_trash=0",
+                [id], |row| row.get(0),
+            ).optional().map_err(|e| e.to_string())?.into_iter().collect(),
+            None => thread_ids.to_vec(),
+        };
+        for tid in &threads {
+            let Some((account_id, local_only)) = tx.query_row(
+                &format!("SELECT t.account_id, {LOCAL_ONLY_ACCOUNT} FROM threads t
+                    JOIN accounts a ON a.id=t.account_id WHERE t.id=?1"),
+                [tid], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+            ).optional().map_err(|e| e.to_string())? else { continue };
+            let drafts: Vec<(String, bool, Option<String>, Option<String>)> = {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT m.id, m.remote_uid IS NULL AND m.id LIKE 'draft:%', d.state, d.request
+                     FROM messages m LEFT JOIN draft_payloads d ON d.message_id=m.id
+                     WHERE m.thread_id=?1 AND m.is_draft=1 AND m.is_trash=0 AND (?2 IS NULL OR m.id=?2)
+                     ORDER BY m.date, m.rowid",
+                ).map_err(|e| e.to_string())?;
+                let rows = stmt.query_map(params![tid, message_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                }).map_err(|e| e.to_string())?;
+                rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())?
+            };
+            if drafts.is_empty() {
+                continue;
+            }
+            if drafts.iter().any(|(_, _, state, _)| matches!(state.as_deref(), Some("queued" | "sending" | "uncertain"))) {
+                return Err("邮件已进入发送流程，请先查看发送状态".into());
+            }
+            let remaining: i64 = tx.query_row(
+                "SELECT count(*) FROM messages WHERE thread_id=?1 AND id NOT IN (
+                    SELECT id FROM messages WHERE thread_id=?1 AND is_draft=1 AND is_trash=0 AND (?2 IS NULL OR id=?2))",
+                params![tid, message_id], |row| row.get(0),
+            ).map_err(|e| e.to_string())?;
+            if remaining == 0 {
+                done.ops.extend(mutate_threads_in(&tx, &ThreadMutationRequest {
+                    thread_ids: vec![tid.clone()],
+                    action: "trash".into(),
+                    target_folder_id: None,
+                    snooze_until: None,
+                }, None)?);
+                recompute_thread_aggregates(&tx, tid, &[])?;
+                done.trashed_threads.push(tid.clone());
+                continue;
+            }
+            for (id, local, _, request) in drafts {
+                if local {
+                    tx.execute("DELETE FROM messages WHERE id=?1 AND is_draft=1", [&id])
+                        .map_err(|e| e.to_string())?;
+                    if let Some(request) = request.and_then(|stored| serde_json::from_str(&stored).ok()) {
+                        done.requests.push(request);
+                    }
+                    continue;
+                }
+                remember_trash_origins(&tx, tid, Some(&id), now)?;
+                if !local_only {
+                    done.ops.push(enqueue_mutation(&tx, &account_id, MutationOpPayload {
+                        thread_id: tid.clone(),
+                        action: "trash".into(),
+                        message_id: Some(id.clone()),
+                        ..Default::default()
+                    }, None)?);
+                }
+                tx.execute("UPDATE messages SET is_trash=1, in_inbox=0 WHERE id=?1", [&id])
+                    .map_err(|e| e.to_string())?;
+                done.trashed_messages.push(id);
+            }
+            recompute_thread_aggregates(&tx, tid, &[])?;
+            triage::refresh_thread_triage(&tx, tid)?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(done)
+    }
+
+    /// Takes single messages back out of the Trash, each to where it was.
+    pub fn restore_messages(&self, ids: &[String]) -> Result<Vec<PendingOp>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let mut ops = Vec::new();
+        for id in ids {
+            let Some((thread_id, account_id, local_only)) = tx.query_row(
+                &format!("SELECT m.thread_id, m.account_id, {LOCAL_ONLY_ACCOUNT} FROM messages m
+                    JOIN accounts a ON a.id=m.account_id WHERE m.id=?1 AND m.is_trash=1"),
+                [id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?)),
+            ).optional().map_err(|e| e.to_string())? else { continue };
+            ops.extend(restore_from_trash(&tx, &thread_id, &account_id, local_only, Some(std::slice::from_ref(id)))?);
+            triage::refresh_thread_triage(&tx, &thread_id)?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(ops)
+    }
+
+    /// The server name and role of the folder a restore puts mail back into, if it still exists.
+    pub fn restore_target(&self, account: &str, id: &str) -> Result<Option<(String, String)>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT remote_name, role FROM folders WHERE account_id=?1 AND id=?2 AND is_present IS NOT 0",
+            params![account, id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())
     }
 
     /// Change only the selected message and enqueue only its provider identifier.
@@ -3931,7 +4067,14 @@ fn mutate_threads_in(
          AND EXISTS(SELECT 1 FROM messages m WHERE m.thread_id=t.id AND (?2 IS NULL OR m.is_spam=?2))"
     );
 
-    for tid in &req.thread_ids {
+    let restored;
+    let thread_ids = if req.action == "restore" {
+        restored = trashed_threads(conn, &req.thread_ids)?;
+        &restored
+    } else {
+        &req.thread_ids
+    };
+    for tid in thread_ids {
         let acc_info: Option<(String, bool)> = conn
             .query_row(
                 &lookup,
@@ -3944,6 +4087,11 @@ fn mutate_threads_in(
         let Some((account_id, local_only)) = acc_info else {
             continue;
         };
+
+        if req.action == "restore" {
+            created_ops.extend(restore_from_trash(conn, tid, &account_id, local_only, None)?);
+            continue;
+        }
 
         if !local_only && !matches!(req.action.as_str(), "snooze" | "unsnooze") {
             created_ops.push(enqueue_mutation(
@@ -3983,6 +4131,7 @@ fn mutate_threads_in(
                 update_messages("in_inbox = 1, is_trash = 0, is_spam = 0")?;
             }
             "trash" => {
+                remember_trash_origins(conn, tid, None, now)?;
                 conn.execute(
                     "UPDATE threads SET is_trash = 1, in_inbox = 0, is_archived = 0, snooze_until = NULL WHERE id = ?1",
                     params![tid],
@@ -4080,6 +4229,183 @@ fn mutate_threads_in(
     Ok(created_ops)
 }
 
+/// Notes where the messages of a conversation are before they go to the Trash. Mail that is
+/// already there, and spam, keep whatever was noted before (spam goes back to the Inbox).
+fn remember_trash_origins(
+    conn: &Connection,
+    thread_id: &str,
+    message_id: Option<&str>,
+    now: i64,
+) -> Result<(), String> {
+    const KEPT_FOR: i64 = 180 * 24 * 3_600_000;
+    conn.execute("DELETE FROM trash_origins WHERE trashed_at < ?1", [now - KEPT_FOR])
+        .map_err(|e| e.to_string())?;
+    // The same mail can sit in several folders: a message sent to oneself is in Sent and in
+    // the Inbox, and Gmail over IMAP keeps a copy under each label. Each copy has its own note.
+    conn.execute(
+        "INSERT OR REPLACE INTO trash_origins
+            (account_id, rfc_message_id, thread_id, folder_id, in_inbox, was_archived, trashed_at)
+         SELECT m.account_id, m.rfc_message_id, m.thread_id, m.folder_id, m.in_inbox, t.is_archived, ?3
+         FROM messages m JOIN threads t ON t.id=m.thread_id LEFT JOIN folders f ON f.id=m.folder_id
+         WHERE m.thread_id=?1 AND (?2 IS NULL OR m.id=?2) AND m.is_trash=0 AND m.is_spam=0
+           AND m.folder_id IS NOT NULL
+           AND trim(m.rfc_message_id)<>'' AND COALESCE(f.role,'') NOT IN ('trash','spam')",
+        params![thread_id, message_id, now],
+    ).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// The conversations that now hold the trashed mail of the given ones. A conversation whose
+/// mail the server moved is read again under a new identifier; the note taken when it was
+/// trashed leads from the old identifier to the new one.
+fn trashed_threads(conn: &Connection, thread_ids: &[String]) -> Result<Vec<String>, String> {
+    let mut found = Vec::new();
+    for tid in thread_ids {
+        let here: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE thread_id=?1 AND is_trash=1)",
+            [tid], |row| row.get(0),
+        ).map_err(|e| e.to_string())?;
+        if here {
+            if !found.contains(tid) {
+                found.push(tid.clone());
+            }
+            continue;
+        }
+        let mut moved = conn.prepare_cached(
+            "SELECT DISTINCT m.thread_id FROM trash_origins o
+             JOIN messages m ON m.account_id=o.account_id AND m.rfc_message_id=o.rfc_message_id
+             WHERE o.thread_id=?1 AND m.is_trash=1",
+        ).map_err(|e| e.to_string())?;
+        let rows = moved.query_map([tid], |row| row.get::<_, String>(0)).map_err(|e| e.to_string())?;
+        for row in rows {
+            let thread = row.map_err(|e| e.to_string())?;
+            if !found.contains(&thread) {
+                found.push(thread);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Puts the trashed messages of a conversation back where they were before they went to the
+/// Trash and queues the same for the server. `only` limits it to those messages. Mail whose
+/// earlier place is not known (deleted on another device, or long ago) goes to the Inbox;
+/// the user's own sent mail and drafts go back to Sent and Drafts.
+fn restore_from_trash(
+    conn: &Connection,
+    thread_id: &str,
+    account_id: &str,
+    local_only: bool,
+    only: Option<&[String]>,
+) -> Result<Vec<PendingOp>, String> {
+    let trashed: Vec<(String, String, bool, bool, Option<String>)> = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, rfc_message_id, is_draft, is_sent, folder_id FROM messages
+             WHERE thread_id=?1 AND is_trash=1 ORDER BY date, rowid",
+        ).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([thread_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|(id, ..)| only.is_none_or(|ids| ids.contains(id)))
+            .collect()
+    };
+    if trashed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let role_folder = |role: &str| -> Result<Option<String>, String> {
+        conn.query_row(
+            "SELECT id FROM folders WHERE account_id=?1 AND role=?2 AND is_present IS NOT 0
+             ORDER BY COALESCE(uid_validity,0)>0 DESC, id=?1||':'||?2 DESC, sort_order, id LIMIT 1",
+            params![account_id, role], |row| row.get(0),
+        ).optional().map_err(|e| e.to_string())
+    };
+
+    // One queued operation per destination; most conversations have a single one.
+    let mut groups: Vec<(Option<String>, bool, Vec<String>)> = Vec::new();
+    let mut was_archived = false;
+    let mut last_folder = None;
+    // The notes already given to a copy of the same message in this conversation.
+    let mut taken: Vec<(&str, String)> = Vec::new();
+    for (id, rfc_message_id, is_draft, is_sent, own_folder) in &trashed {
+        // The Inbox first, then a folder of the user's, then the archive.
+        let noted: Vec<(String, bool, bool)> = {
+            let mut stmt = conn.prepare_cached(
+                "SELECT o.folder_id, o.in_inbox, o.was_archived FROM trash_origins o
+                 JOIN folders f ON f.id=o.folder_id AND f.account_id=o.account_id
+                 WHERE o.account_id=?1 AND o.rfc_message_id=?2 AND trim(?2)<>''
+                   AND f.is_present IS NOT 0 AND f.role NOT IN ('trash','spam')
+                 ORDER BY o.in_inbox DESC, f.role NOT IN ('archive','all') DESC, o.folder_id",
+            ).map_err(|e| e.to_string())?;
+            let rows = stmt.query_map(params![account_id, rfc_message_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())?
+        };
+        let free = |folder: &String| !taken.iter().any(|(message, used)| *message == rfc_message_id.as_str() && used == folder);
+        // A copy that has not been read again since it was trashed still names the folder it
+        // was in. One the server has moved is as good as any other copy of the same message.
+        let origin = noted.iter()
+            .find(|(folder, ..)| own_folder.as_ref() == Some(folder) && free(folder))
+            .or_else(|| noted.iter().find(|(folder, ..)| free(folder)))
+            .cloned();
+        if let Some((folder, ..)) = &origin {
+            taken.push((rfc_message_id.as_str(), folder.clone()));
+        }
+        let (folder, in_inbox, archived) = match origin {
+            Some((folder, in_inbox, archived)) => (Some(folder), in_inbox, archived),
+            None if *is_draft => (role_folder("drafts")?, false, false),
+            None if *is_sent => (role_folder("sent")?, false, false),
+            None => (role_folder("inbox")?, true, false),
+        };
+        conn.execute("UPDATE messages SET is_trash=0, in_inbox=?2 WHERE id=?1", params![id, in_inbox])
+            .map_err(|e| e.to_string())?;
+        was_archived |= archived;
+        last_folder.clone_from(&folder);
+        match groups.iter_mut().find(|(target, ..)| *target == folder) {
+            Some((.., ids)) => ids.push(id.clone()),
+            None => groups.push((folder, in_inbox, vec![id.clone()])),
+        }
+    }
+    for (_, rfc_message_id, ..) in &trashed {
+        conn.execute(
+            "DELETE FROM trash_origins WHERE account_id=?1 AND rfc_message_id=?2",
+            params![account_id, rfc_message_id],
+        ).map_err(|e| e.to_string())?;
+    }
+    // The Inbox goes first: where the server keeps one message for several copies, the first
+    // move decides where it ends up.
+    groups.sort_by_key(|(_, in_inbox, _)| !in_inbox);
+
+    let mut ops = Vec::new();
+    if !local_only {
+        for (target, _, ids) in &groups {
+            ops.push(enqueue_restore(
+                conn, account_id,
+                MutationOpPayload {
+                    thread_id: thread_id.to_owned(),
+                    action: "restore".into(),
+                    target_folder_id: target.clone(),
+                    ..Default::default()
+                },
+                ids,
+            )?);
+        }
+    }
+    recompute_thread_aggregates(conn, thread_id, &[])?;
+    // Until the next sync has read the mail in its old place, its rows still name the
+    // Trash as their folder. The conversation is listed in the old place right away.
+    conn.execute(
+        "UPDATE threads SET
+            folder_id = CASE WHEN is_trash=0 AND ?2 IS NOT NULL THEN ?2 ELSE folder_id END,
+            is_archived = CASE WHEN in_inbox=1 OR is_trash=1 THEN is_archived
+                WHEN ?3 OR EXISTS(SELECT 1 FROM folders f WHERE f.id=?2 AND f.role='archive') THEN 1
+                ELSE is_archived END
+         WHERE id=?1",
+        params![thread_id, last_folder, was_archived],
+    ).map_err(|e| e.to_string())?;
+    Ok(ops)
+}
+
 /// Conditions on `threads t` that select one folder view with its filters. The list and
 /// folder-wide actions share them, so "everything in this folder" means exactly the mail shown.
 fn thread_scope_filter(
@@ -4165,30 +4491,69 @@ fn enqueue_mutation(
     mut payload: MutationOpPayload,
     spam: Option<bool>,
 ) -> Result<PendingOp, String> {
-    let mut stmt = conn.prepare(
-        "SELECT COALESCE(f.remote_name, 'INBOX'),
-           CASE WHEN f.is_present IS NOT 0 THEN m.remote_uid END, m.provider_msg_id,
-           CASE WHEN f.is_present IS NOT 0 THEN m.uid_validity END
-         FROM messages m LEFT JOIN folders f ON f.id=m.folder_id
-         WHERE m.thread_id=?1 AND (?2 IS NULL OR m.id=?2) AND (?3 IS NULL OR m.is_spam=?3)",
-    ).map_err(|e| e.to_string())?;
-    let rows = stmt.query_map(params![payload.thread_id, payload.message_id, spam], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?,
-            row.get::<_, Option<String>>(2)?, row.get::<_, Option<i64>>(3)?))
-    }).map_err(|e| e.to_string())?;
+    let mut stmt = conn.prepare(&format!(
+        "{REMOTE_TARGET} WHERE m.thread_id=?1 AND (?2 IS NULL OR m.id=?2) AND (?3 IS NULL OR m.is_spam=?3)"
+    )).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map(params![payload.thread_id, payload.message_id, spam], remote_target)
+        .map_err(|e| e.to_string())?;
     for row in rows {
-        let (folder, uid, provider_id, epoch) = row.map_err(|e| e.to_string())?;
-        if let Some(epoch) = epoch {
-            payload.uid_validities.insert(folder.clone(), epoch);
-        }
-        if let Some(uid) = uid {
-            payload.remote_uids.push((folder, uid));
-        }
-        if let Some(provider_id) = provider_id {
-            payload.provider_msg_ids.push(provider_id);
+        add_remote_target(&mut payload, row.map_err(|e| e.to_string())?, false);
+    }
+    queue_mutation(conn, account_id, payload)
+}
+
+/// Queues a restore for exactly the given messages of one conversation.
+fn enqueue_restore(
+    conn: &Connection,
+    account_id: &str,
+    mut payload: MutationOpPayload,
+    message_ids: &[String],
+) -> Result<PendingOp, String> {
+    let mut stmt = conn.prepare(&format!("{REMOTE_TARGET} WHERE m.id=?1")).map_err(|e| e.to_string())?;
+    for id in message_ids {
+        if let Some(target) = stmt.query_row([id], remote_target).optional().map_err(|e| e.to_string())? {
+            add_remote_target(&mut payload, target, true);
         }
     }
+    queue_mutation(conn, account_id, payload)
+}
 
+// A draft written here exists on no server: its identifier would be refused there, and the
+// refusal would hold back the change for the rest of the conversation.
+const REMOTE_TARGET: &str = "SELECT COALESCE(f.remote_name, 'INBOX'),
+       CASE WHEN f.is_present IS NOT 0 THEN m.remote_uid END,
+       CASE WHEN m.id LIKE 'draft:%' AND m.remote_uid IS NULL THEN NULL ELSE m.provider_msg_id END,
+       CASE WHEN f.is_present IS NOT 0 THEN m.uid_validity END,
+       m.rfc_message_id
+     FROM messages m LEFT JOIN folders f ON f.id=m.folder_id";
+
+type RemoteTarget = (String, Option<i64>, Option<String>, Option<i64>, String);
+
+fn remote_target(row: &rusqlite::Row<'_>) -> rusqlite::Result<RemoteTarget> {
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+}
+
+fn add_remote_target(payload: &mut MutationOpPayload, target: RemoteTarget, with_message_id: bool) {
+    let (folder, uid, provider_id, epoch, rfc_message_id) = target;
+    if let Some(epoch) = epoch {
+        payload.uid_validities.insert(folder.clone(), epoch);
+    }
+    if let Some(uid) = uid {
+        payload.remote_uids.push((folder, uid));
+        if with_message_id && !rfc_message_id.trim().is_empty() {
+            payload.rfc_message_ids.push(rfc_message_id);
+        }
+    }
+    if let Some(provider_id) = provider_id {
+        payload.provider_msg_ids.push(provider_id);
+    }
+}
+
+fn queue_mutation(
+    conn: &Connection,
+    account_id: &str,
+    payload: MutationOpPayload,
+) -> Result<PendingOp, String> {
     let now = Utc::now().timestamp_millis();
     let op = PendingOp {
         op_id: Uuid::new_v4().to_string(),
@@ -4498,7 +4863,9 @@ fn recompute_thread_aggregates(
     for m in &msgs {
         any_unread |= m.is_unread;
         any_starred |= m.is_starred;
-        any_draft |= m.is_draft;
+        // A draft that went to the Trash on its own leaves the rest of the conversation
+        // out of Drafts.
+        any_draft |= m.is_draft && (all_trash || !m.is_trash);
         any_inbox |= m.in_inbox;
         let gmail_key = m.provider_msg_id.as_deref().filter(|id| id.starts_with(GMAIL_IMAP_PREFIX));
         if gmail_key.is_none_or(|id| gmail_ids.insert((id, m.is_spam, m.is_trash))) {

@@ -10,6 +10,7 @@ import {
   Paperclip,
   Archive,
   Trash2,
+  RotateCcw,
   MailOpen,
   Mail,
   KeyRound,
@@ -42,6 +43,7 @@ import { SNOOZE_ICONS, SnoozePopover } from "@/components/SnoozePopover";
 import { rememberSnoozeChoice, snoozeChoices } from "@/lib/snooze";
 import { dragJustEnded, startThreadDrag } from "@/lib/threadDrag";
 import { threadsInListOrder } from "@/lib/threadSelection";
+import { deleteEntry } from "@/lib/deleteEntry";
 import { getAvatarStyle } from "@/lib/avatarPalette";
 import {
   EASE_APPLE,
@@ -175,6 +177,8 @@ interface ThreadRowProps {
   showBottomDivider: boolean;
   /** Minute-resolution clock, so relative timestamps stay current. */
   now: number;
+  /** The folder view the row is listed in: it decides what the delete control does. */
+  folderRole: string;
 }
 
 const ThreadRow = memo(function ThreadRow({
@@ -187,12 +191,14 @@ const ThreadRow = memo(function ThreadRow({
   isDark,
   showBottomDivider,
   now,
+  folderRole,
 }: ThreadRowProps) {
   useUiLanguage();
   const sender = t.participants[0] ?? { name: uiText("未知发件人"), email: "" };
   const avatarStyle = getAvatarStyle(sender.email || sender.name, isDark);
   const mutate = (action: ThreadAction) =>
     void useWaftmailStore.getState().mutateThreads([t.id], action);
+  const removal = deleteEntry(t.isTrash, folderRole, [t.isDraft]);
 
   return (
     <div
@@ -421,15 +427,27 @@ const ThreadRow = memo(function ThreadRow({
           >
             <MailOpen className="w-3.5 h-3.5" />
           </button>
-          <button
-            type="button"
-            title={uiText("删除")}
-            aria-label={uiText("移至废纸篓")}
-            onClick={() => mutate("trash")}
-            className="p-1 rounded hover:bg-[rgba(229,72,77,0.12)] text-[var(--waftmail-red)] press-scale"
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-          </button>
+          {removal.action === "restore" ? (
+            <button
+              type="button"
+              title={removal.label}
+              aria-label={removal.label}
+              onClick={() => mutate("restore")}
+              className="p-1 rounded hover:bg-[var(--waftmail-wash)] text-[var(--waftmail-ink-2)] press-scale"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              title={folderRole === "drafts" ? removal.label : uiText("删除")}
+              aria-label={removal.label}
+              onClick={() => mutate("trash")}
+              className="p-1 rounded hover:bg-[rgba(229,72,77,0.12)] text-[var(--waftmail-red)] press-scale"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
       </div>
     </div>
@@ -446,11 +464,12 @@ function ThreadMenuItems({ thread: t, ids, onCustomSnooze }: {
   thread: ThreadSummary; ids: string[]; onCustomSnooze: (ids: string[]) => void;
 }) {
   useUiLanguage();
-  const { mutateThreads, openReply, openMovePicker, threads } = useWaftmailStore.getState();
+  const { mutateThreads, openReply, openMovePicker, threads, activeFolderRole } = useWaftmailStore.getState();
   const multi = ids.length > 1;
   const members = multi ? threadsInListOrder(threads, ids) : [t];
   const anyUnread = members.some((x) => x.isUnread);
   const allStarred = members.length > 0 && members.every((x) => x.isStarred);
+  const removal = deleteEntry(members.length > 0 && members.every((x) => x.isTrash), activeFolderRole, members.map((x) => x.isDraft));
   return (
     <>
       {multi ? (
@@ -557,16 +576,23 @@ function ThreadMenuItems({ thread: t, ids, onCustomSnooze }: {
         <AlertOctagon className="w-3.5 h-3.5 text-[var(--waftmail-amber)]" />
         <span>{uiText("移入垃圾邮件")}</span>
       </ContextMenu.Item>
-      <ContextMenu.Item
-        onSelect={() => void mutateThreads(ids, "trash")}
-        className="flex items-center justify-between rounded-lg px-2.5 py-1.5 text-[var(--waftmail-red)] data-[highlighted]:bg-[rgba(220,38,38,0.1)] outline-none cursor-default"
-      >
-        <span className="flex items-center gap-2">
-          <Trash2 className="w-3.5 h-3.5" />
-          <span>{uiText("移至废纸篓")}</span>
-        </span>
-        <span className="text-[10.5px] font-mono opacity-70">⌫</span>
-      </ContextMenu.Item>
+      {removal.action === "restore" ? (
+        <ContextMenu.Item onSelect={() => void mutateThreads(ids, "restore")} className={MENU_ITEM}>
+          <RotateCcw className="w-3.5 h-3.5 text-[var(--waftmail-ink-2)]" />
+          <span>{removal.label}</span>
+        </ContextMenu.Item>
+      ) : (
+        <ContextMenu.Item
+          onSelect={() => void mutateThreads(ids, "trash")}
+          className="flex items-center justify-between rounded-lg px-2.5 py-1.5 text-[var(--waftmail-red)] data-[highlighted]:bg-[rgba(220,38,38,0.1)] outline-none cursor-default"
+        >
+          <span className="flex items-center gap-2">
+            <Trash2 className="w-3.5 h-3.5" />
+            <span>{removal.label}</span>
+          </span>
+          <span className="text-[10.5px] font-mono opacity-70">⌫</span>
+        </ContextMenu.Item>
+      )}
     </>
   );
 }
@@ -680,6 +706,11 @@ export const MessageList = memo(function MessageList() {
   const checkedUnread = checkedThreads.some((t) => t.isUnread);
   const checkedStarred =
     checkedThreads.length > 0 && checkedThreads.every((t) => t.isStarred);
+  const checkedRemoval = deleteEntry(
+    checkedThreads.length > 0 && checkedThreads.every((t) => t.isTrash),
+    activeFolderRole,
+    checkedThreads.map((t) => t.isDraft),
+  );
 
   const isCompact = settings.listDensity === "list";
   const visibleSyncs = Object.values(syncStatus).filter(
@@ -1069,15 +1100,25 @@ export const MessageList = memo(function MessageList() {
                   >
                     <FolderInput className="w-3.5 h-3.5" />
                   </PressButton>
-                  <PressButton
-                    size="icon"
-                    variant="danger"
-                    tooltip={uiText("移至废纸篓")}
-                    shortcut={DELETE_KEY}
-                    onClick={() => void mutateThreads(selectedIds, "trash")}
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </PressButton>
+                  {checkedRemoval.action === "restore" ? (
+                    <PressButton
+                      size="icon"
+                      tooltip={checkedRemoval.label}
+                      onClick={() => void mutateThreads(selectedIds, "restore")}
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                    </PressButton>
+                  ) : (
+                    <PressButton
+                      size="icon"
+                      variant="danger"
+                      tooltip={checkedRemoval.label}
+                      shortcut={DELETE_KEY}
+                      onClick={() => void mutateThreads(selectedIds, "trash")}
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </PressButton>
+                  )}
                   <PressButton
                     size="icon"
                     tooltip={uiText("取消")}
@@ -1256,6 +1297,7 @@ export const MessageList = memo(function MessageList() {
                         nextRow.thread.id !== selectedThreadId
                       }
                       now={now}
+                      folderRole={activeFolderRole}
                     />
                   );
                 })}

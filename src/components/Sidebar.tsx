@@ -705,7 +705,7 @@ export function Sidebar({ updater }: { updater: DesktopUpdater }) {
         )}
       </nav>
 
-      <DesktopUpdateCard updater={updater} collapsed={sidebarCollapsed} expand={toggleSidebar} />
+      <DesktopUpdateCard updater={updater} collapsed={sidebarCollapsed} />
 
       {/* Quiet 40px Footer Strip */}
       <div className="h-10 shrink-0 px-2.5 border-t border-[var(--waftmail-border)] flex items-center justify-between gap-1">
