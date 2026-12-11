@@ -150,7 +150,6 @@ export async function checkInstalledAi({ evaluate, waitFor, capture, composeWind
     const later = await evaluate(writing);
     assert.ok(later.length > first, "The reply did not grow while it was written: " + later);
     assert.ok(!later.trimStart().startsWith("{"), "The reply shows raw JSON while written: " + later);
-    await capture("ai-3-writing");
     await press("button", "停止");
     await until("!document.querySelector('[data-ai-writing]')", "Stop writing the reply");
     await waitFor(async () => service.of("reply").at(-1), (entry) => entry?.aborted, "Close the request to the service", 15);
@@ -243,7 +242,13 @@ export async function checkInstalledAi({ evaluate, waitFor, capture, composeWind
     await until(all("[role=dialog] button") + ".some((b) => b.textContent.trim() === '开始补分拣')", "Finish sorting", 90);
     await capture("sorting-1-settings");
     await closeSettings();
-    await until("!!(" + row(roadmap) + ")?.querySelector('[data-reply-badge]')", "Mark the roadmap thread as awaiting a reply", 60);
+    // On failure, say how the app filed each thread.
+    await waitFor(() => evaluate(`(async () => ({
+      badge: !!(${row(roadmap)})?.querySelector("[data-reply-badge]"),
+      threads: (await window.__TAURI_INTERNALS__.invoke("list_threads", {
+        accountId: "demo-waftmail", folderRole: "inbox", onlyUnread: false, hasAttachment: false,
+      })).map((t) => [t.subject.slice(0, 24), t.triageCategory ?? null, t.needsReply ?? null]),
+    }))()`), (state) => state.badge, "Mark the roadmap thread as awaiting a reply", 60);
     console.log("REAL_APP_SORTING: the decision model sorted the sample inbox and the list marked the thread waiting for a reply.");
 
     // 8. A category is changed from the reader, the reply mark from the list.

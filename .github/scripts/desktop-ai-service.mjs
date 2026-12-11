@@ -22,7 +22,8 @@ function decisionAnswer(payload) {
   const questions = payload.QUESTIONS ?? {};
   const text = ["subject", "body", "senderName", "senderDomain", "text", "draft"]
     .map((key) => String(state[key] ?? "")).join(" ").toLowerCase();
-  const category = guessCategory(text);
+  // The kind of mail comes from its subject: a colleague's message may well mention Figma.
+  const category = guessCategory(String(state.subject ?? "").toLowerCase() || text);
   const asks = ["？", "?", "请", "能否", "确认", "走查", "麻烦", "review"].some((word) => text.includes(word));
   const answers = {};
   for (const [key, question] of Object.entries(questions)) {
