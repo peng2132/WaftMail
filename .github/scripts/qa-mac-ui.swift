@@ -27,13 +27,14 @@ struct Line {
 
 func plain(_ text: String) -> String { text.lowercased().filter { !$0.isWhitespace } }
 
-/// Whether a line reads one of `labels` (already plain), allowing for an icon in front of the
-/// words that OCR reads as one or two stray characters ("9 Accounts").
+/// Whether a line reads one of `labels` (already plain), allowing for an icon before or after
+/// the words that OCR reads as one or two stray characters ("9 Accounts", "Connect v").
 func reads(_ text: String, _ labels: [String]) -> Bool {
-    if labels.contains(plain(text)) { return true }
-    let words = text.split(whereSeparator: \.isWhitespace)
-    guard words.count > 1, words[0].count <= 2 else { return false }
-    return labels.contains(plain(words.dropFirst().joined(separator: " ")))
+    var words = text.split(whereSeparator: \.isWhitespace).map(String.init)
+    if labels.contains(plain(words.joined())) { return true }
+    if words.count > 1, words[0].count <= 2 { words.removeFirst() }
+    if words.count > 1, words[words.count - 1].count <= 2 { words.removeLast() }
+    return labels.contains(plain(words.joined()))
 }
 
 func fail(_ message: String) -> Never {
