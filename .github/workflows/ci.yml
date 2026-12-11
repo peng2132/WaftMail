@@ -90,11 +90,11 @@ jobs:
         env:
           WAFT_REQUIRE_BROWSER: "1"
         run: WAFT_QA_SCREENSHOT_DIR="$RUNNER_TEMP/waft-community-ui/text-selection" node .github/scripts/run-ui-test.mjs --test-name-pattern '^Chromium:' tests/browser/mail-text-actions.test.mjs
-      - name: Verify mail certificate diagnostics and reply quoting
+      - name: Verify mail certificate diagnostics, reply quoting, address entry and AI drafts
         env:
           WAFT_REQUIRE_BROWSER: "1"
         run: |
-          node .github/scripts/run-ui-test.mjs --test-name-pattern '^Chromium: (certificate errors|reply quote)' tests/browser/mail-interactions.test.mjs
+          node .github/scripts/run-ui-test.mjs --test-name-pattern '^Chromium: (certificate errors|reply quote|address entry|AI polish|an AI reply|a stopped sorting pass)' tests/browser/mail-interactions.test.mjs
       - name: Verify unread navigation and reply indicators
         shell: bash
         env:
