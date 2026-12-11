@@ -94,7 +94,8 @@ for (const engine of availableEngines()) {
         assert.doesNotMatch(await read(q("[data-ai-reply-to]") + ".textContent"), /luca@example\.test/);
         await read(q("[role=switch]") + ".click(); void 0");
         await until(q("[role=switch]") + ".getAttribute('aria-checked') === 'true'");
-        await until("/luca@example\\.test/.test(" + q("[data-ai-reply-to]") + ".textContent)");
+        // The line fades out before the new one fades in, so for a moment there is none.
+        await until("/luca@example\\.test/.test(" + q("[data-ai-reply-to]") + "?.textContent ?? '')");
         assert.match(await read(q("[data-ai-reply-to]") + ".textContent"), /design@example\.test/);
         assert.doesNotMatch(await read(q("[data-ai-reply-to]") + ".textContent"), /alex@example\.test/);
         const prompt = "input[placeholder=\"输入你的回复要点…\"]";
@@ -120,7 +121,8 @@ for (const engine of availableEngines()) {
         // The line fades from one set of names to the other; wait until only the sender is named.
         await until("[...document.querySelectorAll('[data-ai-reply-to]')].every(n => !n.textContent.includes('luca@example.test'))");
         await read(q("[role=switch]") + ".click(); void 0");
-        await until("/luca@example\\.test/.test(" + q("[data-ai-reply-to]") + ".textContent)");
+        // The line fades out before the new one fades in, so for a moment there is none.
+        await until("/luca@example\\.test/.test(" + q("[data-ai-reply-to]") + "?.textContent ?? '')");
         await screenshot("b2-03-reply-all");
         await read("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true})); void 0");
       });
