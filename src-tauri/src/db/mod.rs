@@ -191,7 +191,13 @@ struct NewInbox {
     since: Option<i64>,
     started_at: i64,
     count: std::sync::atomic::AtomicUsize,
+    /// New sign-in letters, for the notch. A letter with a code is not in `count` unless
+    /// the notch hands it back; a letter with a link is in both.
+    sign_in: Mutex<Vec<crate::sign_in::SignInMail>>,
 }
+
+/// Enough for any burst of sign-in mail. Codes beyond it are announced as ordinary mail.
+const MAX_NEW_SIGN_IN_MAIL: usize = 8;
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) enum DraftWrite<'a> {
@@ -215,6 +221,8 @@ pub(crate) fn sent_copy_uuid(message_id: &str) -> Option<Uuid> {
 pub(crate) struct PreparedMessageWrite {
     input: UpsertMessageInput,
     otp_code: Option<String>,
+    /// Set for a received inbox letter with a sign-in code or link.
+    sign_in: Option<crate::sign_in::SignInMail>,
     to_json: String,
     cc_json: String,
     bcc_json: String,
@@ -257,9 +265,27 @@ impl PreparedMessageWrite {
         let fts_recipients = tokenize_for_fts(&recipients_str);
         let fts_snippet = tokenize_for_fts(&input.snippet);
         let fts_body = tokenize_for_fts(&truncated_body);
+        let received = input.in_inbox
+            && !(input.is_draft || input.is_sent || input.is_spam || input.is_trash);
+        let sign_in = received
+            .then(|| {
+                crate::sign_in::sign_in_mail(
+                    &input.id,
+                    &input.account_id,
+                    &input.from.name,
+                    &input.from.email,
+                    &input.subject,
+                    &input.text_body,
+                    &input.html_body,
+                    &truncated_body,
+                    otp_code.as_deref(),
+                )
+            })
+            .flatten();
         Ok(Self {
             input,
             otp_code,
+            sign_in,
             to_json,
             cc_json,
             bcc_json,
@@ -354,7 +380,7 @@ impl Database {
             Ok(since) => {
                 // IMAP INTERNALDATE has one-second precision. Only first inserts count across the overlap.
                 let started_at = Utc::now().timestamp_millis().saturating_sub(1_000);
-                Some(Arc::new(NewInbox { since, started_at, count: 0.into() }))
+                Some(Arc::new(NewInbox { since, started_at, count: 0.into(), sign_in: Mutex::default() }))
             }
             Err(error) => {
                 tracing::warn!(%error, "could not read inbox notification checkpoint");
@@ -378,10 +404,36 @@ impl Database {
         })
     }
 
-    fn record_new_inbox(&self, date: Option<i64>) {
+    /// Sign-in letters that arrived since the last look, for the notch.
+    pub(crate) fn take_new_sign_in_mail(&self) -> Vec<crate::sign_in::SignInMail> {
+        self.new_inbox.as_ref().map_or_else(Vec::new, |inbox| {
+            std::mem::take(&mut *inbox.sign_in.lock().unwrap_or_else(|e| e.into_inner()))
+        })
+    }
+
+    /// Letters the notch did not show are announced like any other new mail.
+    pub(crate) fn announce_as_new_mail(&self, letters: usize) {
+        if let Some(inbox) = &self.new_inbox {
+            inbox.count.fetch_add(letters, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn record_new_inbox(&self, date: Option<i64>, sign_in: Option<crate::sign_in::SignInMail>) {
         if let (Some(inbox), Some(date)) = (&self.new_inbox, date) {
             if inbox.since.is_some_and(|since| date >= since) {
-                inbox.count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let mut announced = true;
+                if let Some(mut mail) = sign_in {
+                    let mut waiting = inbox.sign_in.lock().unwrap_or_else(|e| e.into_inner());
+                    if waiting.len() < MAX_NEW_SIGN_IN_MAIL {
+                        // A code is announced by the notch alone.
+                        announced = mail.code.is_none();
+                        mail.received_at = date;
+                        waiting.push(mail);
+                    }
+                }
+                if announced {
+                    inbox.count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
             }
         }
     }
@@ -476,6 +528,34 @@ impl Database {
             [],
             |row| row.get(0),
         ).map_err(|err| err.to_string())
+    }
+
+    /// True the first time only: whether to show the bubble that points at the menu bar item.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn take_first_menu_bar_bubble(&self) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT OR IGNORE INTO kv_settings(key, value_json) VALUES('menu_bar_bubble_shown', 'true')",
+            [],
+        )
+        .map(|inserted| inserted == 1)
+        .map_err(|err| err.to_string())
+    }
+
+    /// Unread conversations in the inboxes of the user's own mailboxes (not the sample one),
+    /// the same mail `has_unread_inbox` looks for.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn unread_inbox_count(&self) -> Result<u64, String> {
+        let conn = self.quick.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT COUNT(*) FROM accounts a JOIN threads t ON t.account_id=a.id
+             WHERE a.provider!='demo' AND t.in_inbox=1 AND t.is_unread=1
+               AND t.is_trash=0 AND t.is_spam=0 AND t.snooze_until IS NULL",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|count| count.max(0) as u64)
+        .map_err(|err| err.to_string())
     }
 
     pub fn demo_account_ids(&self) -> Result<Vec<String>, String> {
@@ -1201,12 +1281,13 @@ impl Database {
     pub(crate) fn upsert_received_message(
         &self, input: UpsertMessageInput, received_at: Option<i64>,
     ) -> Result<String, String> {
-        let prepared = PreparedMessageWrite::new(input)?;
+        let mut prepared = PreparedMessageWrite::new(input)?;
+        let sign_in = prepared.sign_in.take();
         let guard = self.conn.lock().map_err(|e| e.to_string())?;
         let conn = guard.unchecked_transaction().map_err(|e| e.to_string())?;
         let (thread, previous_thread, new_inbox_date) = Self::write_message_prepared(&conn, prepared)?;
         conn.commit().map_err(|e| e.to_string())?;
-        self.record_new_inbox(new_inbox_date.map(|date| received_at.unwrap_or(date)));
+        self.record_new_inbox(new_inbox_date.map(|date| received_at.unwrap_or(date)), sign_in);
         self.record_sync_threads(std::iter::once(&thread).chain(previous_thread.as_ref()));
         Ok(thread)
     }
@@ -1228,11 +1309,12 @@ impl Database {
         {
             let guard = self.conn.lock().map_err(|e| e.to_string())?;
             let tx = guard.unchecked_transaction().map_err(|e| e.to_string())?;
-            for (item, received_at) in prepared {
+            for (mut item, received_at) in prepared {
+                let sign_in = item.sign_in.take();
                 let (thread, previous_thread, new_inbox_date) =
                     Self::write_message_prepared(&tx, item)?;
                 if let Some(date) = new_inbox_date {
-                    inbox_dates.push(received_at.unwrap_or(date));
+                    inbox_dates.push((received_at.unwrap_or(date), sign_in));
                 }
                 changed_threads.push(thread);
                 if let Some(prev) = previous_thread {
@@ -1241,8 +1323,8 @@ impl Database {
             }
             tx.commit().map_err(|e| e.to_string())?;
         }
-        for date in inbox_dates {
-            self.record_new_inbox(Some(date));
+        for (date, sign_in) in inbox_dates {
+            self.record_new_inbox(Some(date), sign_in);
         }
         self.record_sync_threads(changed_threads.iter());
         Ok(count)
@@ -1260,7 +1342,8 @@ impl Database {
     }
 
     pub(crate) fn store_pop3_message(&self, uidl: &str, input: UpsertMessageInput) -> Result<bool, String> {
-        let prepared = PreparedMessageWrite::new(input)?;
+        let mut prepared = PreparedMessageWrite::new(input)?;
+        let sign_in = prepared.sign_in.take();
         let guard = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = guard.unchecked_transaction().map_err(|e| e.to_string())?;
         // The receipt survives local deletion, and rolls back if storing the message fails.
@@ -1273,7 +1356,7 @@ impl Database {
         }
         let (thread, previous_thread, new_inbox_date) = Self::write_message_prepared(&tx, prepared)?;
         tx.commit().map_err(|e| e.to_string())?;
-        self.record_new_inbox(new_inbox_date.map(|_| Utc::now().timestamp_millis()));
+        self.record_new_inbox(new_inbox_date.map(|_| Utc::now().timestamp_millis()), sign_in);
         self.record_sync_threads(std::iter::once(&thread).chain(previous_thread.as_ref()));
         Ok(true)
     }
@@ -1292,6 +1375,7 @@ impl Database {
         let PreparedMessageWrite {
             mut input,
             otp_code,
+            sign_in: _,
             to_json,
             cc_json,
             bcc_json,
@@ -2463,7 +2547,7 @@ pub(crate) fn thread_list_query_triaged(
                    (SELECT sa.risk_level FROM security_analyses sa
                     JOIN messages m2 ON m2.id = sa.message_id
                     WHERE m2.thread_id = t.id AND m2.is_spam = {only_spam}
-                    ORDER BY CASE sa.risk_level WHEN 'danger' THEN 2 WHEN 'caution' THEN 1 ELSE 0 END DESC, sa.score DESC LIMIT 1) AS security_risk, t.is_answered
+                    ORDER BY CASE sa.risk_level WHEN 'danger' THEN 2 WHEN 'caution' THEN 1 ELSE 0 END DESC, sa.score DESC LIMIT 1) AS security_risk, t.is_answered, t.triage_reply, t.triage_category
             FROM threads t
             JOIN accounts a ON a.id = t.account_id
             {message_join}
@@ -2507,7 +2591,7 @@ impl Database {
                        (SELECT sa.risk_level FROM security_analyses sa
                         JOIN messages m2 ON m2.id = sa.message_id
                         WHERE m2.thread_id = t.id AND (?2 IS NULL OR m2.is_spam=?2)
-                        ORDER BY CASE sa.risk_level WHEN 'danger' THEN 2 WHEN 'caution' THEN 1 ELSE 0 END DESC, sa.score DESC LIMIT 1) AS security_risk, t.is_answered
+                        ORDER BY CASE sa.risk_level WHEN 'danger' THEN 2 WHEN 'caution' THEN 1 ELSE 0 END DESC, sa.score DESC LIMIT 1) AS security_risk, t.is_answered, t.triage_reply, t.triage_category
                 FROM threads t
                 JOIN accounts a ON a.id = t.account_id
                 WHERE t.id = ?1
@@ -3701,9 +3785,11 @@ impl Database {
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        Ok(json
+        let mut cfg: AiConfig = json
             .and_then(|stored| serde_json::from_str(&stored).ok())
-            .unwrap_or_default())
+            .unwrap_or_default();
+        cfg.model = crate::ai::current_model(&cfg.base_url, &cfg.model).to_string();
+        Ok(cfg)
     }
 
     pub fn save_ai_config(&self, config: &AiConfig) -> Result<(), String> {
@@ -3734,6 +3820,7 @@ impl Database {
         } else {
             TranslationConfig::default()
         };
+        cfg.custom_model = crate::ai::current_model(&cfg.custom_base_url, &cfg.custom_model).to_string();
         cfg.has_api_key = match cfg.provider.as_str() {
             "google" => true,
             "ai" => {
@@ -4680,6 +4767,12 @@ fn map_thread_row(row: &rusqlite::Row) -> rusqlite::Result<ThreadSummary> {
         folder_id: row.get(23)?,
         security_risk: row.get(24).ok().flatten(),
         is_answered: row.get(25)?,
+        needs_reply: row
+            .get::<_, Option<f64>>(26)
+            .ok()
+            .flatten()
+            .is_some_and(|p| p >= triage::REPLY_THRESHOLD),
+        triage_category: row.get(27).ok().flatten(),
     })
 }
 

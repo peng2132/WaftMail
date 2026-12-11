@@ -2,12 +2,17 @@ use reqwest::{
     header::{ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH},
     Client, Method, RequestBuilder, Response, StatusCode, Url,
 };
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 static DAV_CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
+/// Clients that accept one trusted device certificate, by fingerprint.
+static PINNED_CLIENTS: Mutex<Option<HashMap<String, Client>>> = Mutex::new(None);
 
 use super::crypto::MAX_FILE;
+use super::trust;
+use crate::local_network::{self, Recovery};
 
 const FILE: &str = "waftmail-accounts.v1.enc";
 const CREDENTIAL_FILE: &str = "waftmail-credentials.v1.enc";
@@ -21,6 +26,10 @@ pub(super) struct Dav {
     client: Client,
     collection: Url,
     file: Url,
+    /// Accepts only the device certificate the person trusted.
+    pinned: bool,
+    /// The person started this from settings, so macOS may ask for local network access.
+    asks: bool,
 }
 
 #[derive(PartialEq)]
@@ -65,12 +74,7 @@ impl Dav {
     fn for_file(collection: Url, file: &str) -> Result<Self, String> {
         let client = DAV_CLIENT
             .get_or_init(|| {
-                Client::builder()
-                    .https_only(!cfg!(test))
-                    .redirect(reqwest::redirect::Policy::none())
-                    .connect_timeout(Duration::from_secs(8))
-                    .timeout(Duration::from_secs(20))
-                    .no_gzip()
+                builder()
                     .build()
                     .map_err(|_| CONNECTION_ERROR.to_string())
             })
@@ -82,15 +86,66 @@ impl Dav {
             client,
             collection,
             file,
+            pinned: false,
+            asks: false,
         })
     }
 
-    async fn send(request: RequestBuilder, user: &str, password: &str) -> Result<Response, String> {
-        let response = request
-            .basic_auth(user, Some(password))
-            .send()
-            .await
-            .map_err(|_| CONNECTION_ERROR)?;
+    /// Connects only to the device whose certificate the person trusted, if they trusted one.
+    pub(super) fn pinned(mut self, certificate: Option<&str>) -> Result<Self, String> {
+        let Some(fingerprint) = certificate else {
+            return Ok(self);
+        };
+        if !trust::is_fingerprint(fingerprint) {
+            return Err(CONNECTION_ERROR.into());
+        }
+        let mut clients = PINNED_CLIENTS.lock().unwrap_or_else(|err| err.into_inner());
+        let clients = clients.get_or_insert_with(HashMap::new);
+        let client = match clients.get(fingerprint) {
+            Some(client) => client.clone(),
+            None => {
+                let client = builder()
+                    .use_preconfigured_tls(trust::pinned_config(fingerprint)?)
+                    .build()
+                    .map_err(|_| CONNECTION_ERROR)?;
+                clients.insert(fingerprint.to_owned(), client.clone());
+                client
+            }
+        };
+        self.client = client;
+        self.pinned = true;
+        Ok(self)
+    }
+
+    /// For connections the person starts from settings: a device on the local network may need
+    /// macOS to ask for permission first.
+    pub(super) fn asking(mut self) -> Self {
+        self.asks = true;
+        self
+    }
+
+    async fn send(
+        &self,
+        request: RequestBuilder,
+        user: &str,
+        password: &str,
+    ) -> Result<Response, String> {
+        let request = request.basic_auth(user, Some(password));
+        let retry = request.try_clone();
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(error) => match (self.asks, retry) {
+                (true, Some(retry)) => match local_network::recover(&error).await {
+                    Recovery::Retry => match retry.send().await {
+                        Ok(response) => response,
+                        Err(error) => return Err(self.failure(&error).await),
+                    },
+                    Recovery::Denied => return Err(local_network::DENIED.into()),
+                    Recovery::Other => return Err(self.failure(&error).await),
+                },
+                _ => return Err(self.failure(&error).await),
+            },
+        };
         match response.status() {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
                 Err("WebDAV 登录失败或没有文件夹权限".into())
@@ -102,6 +157,18 @@ impl Dav {
         }
     }
 
+    async fn failure(&self, error: &reqwest::Error) -> String {
+        if trust::rejected(error) {
+            if self.pinned {
+                return trust::CHANGED.into();
+            }
+            if trust::home_device(&self.collection).await {
+                return trust::UNTRUSTED.into();
+            }
+        }
+        CONNECTION_ERROR.into()
+    }
+
     pub(super) async fn check_folder(&self, user: &str, password: &str) -> Result<(), String> {
         let request = self
             .client
@@ -110,7 +177,7 @@ impl Dav {
                 self.collection.clone(),
             )
             .header("Depth", "0");
-        match Self::send(request, user, password).await?.status() {
+        match self.send(request, user, password).await?.status() {
             StatusCode::MULTI_STATUS => Ok(()),
             StatusCode::NOT_FOUND => Err("WebDAV 文件夹不存在，请先在网盘中创建".into()),
             _ => Err("这个地址未提供可用的 WebDAV 文件夹".into()),
@@ -124,6 +191,8 @@ impl Dav {
             client: self.client.clone(),
             collection: self.collection.clone(),
             file: self.collection.join(&filename).map_err(|_| UNSAFE_WRITES)?,
+            pinned: self.pinned,
+            asks: self.asks,
         };
         let first = filename.as_bytes();
         let next = format!("{filename}: updated");
@@ -161,11 +230,11 @@ impl Dav {
         // Only clean up a file that we can identify as ours.
         if let Ok(Some(file)) = probe.read(user, password).await {
             if file.blob == first || file.blob == next {
-                let mut delete = probe.client.delete(probe.file);
+                let mut delete = probe.client.delete(probe.file.clone());
                 if let Some(tag) = file.etag {
                     delete = delete.header(IF_MATCH, tag);
                 }
-                let _ = Self::send(delete, user, password).await;
+                let _ = probe.send(delete, user, password).await;
             }
         }
         result
@@ -221,7 +290,7 @@ impl Dav {
         if let Some(tag) = cached_etag {
             request = request.header(IF_NONE_MATCH, tag);
         }
-        let mut response = Self::send(request, user, password).await?;
+        let mut response = self.send(request, user, password).await?;
         match response.status() {
             StatusCode::NOT_MODIFIED => return Ok(ConditionalRead::NotModified),
             StatusCode::NOT_FOUND => return Ok(ConditionalRead::Fresh(None)),
@@ -276,7 +345,7 @@ impl Dav {
             ),
             None => request.header(IF_NONE_MATCH, "*"),
         };
-        match Self::send(request.body(blob), user, password)
+        match self.send(request.body(blob), user, password)
             .await?
             .status()
         {
@@ -302,7 +371,7 @@ impl Dav {
             .header(CONTENT_TYPE, "application/octet-stream")
             .body(blob);
         let result = async {
-            let uploaded = Self::send(upload, user, password).await?.status();
+            let uploaded = self.send(upload, user, password).await?.status();
             if !matches!(
                 uploaded,
                 StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT
@@ -317,7 +386,7 @@ impl Dav {
                 )
                 .header("Destination", self.file.as_str())
                 .header("Overwrite", "F");
-            let status = Self::send(publish, user, password).await?.status();
+            let status = self.send(publish, user, password).await?.status();
             match status {
                 StatusCode::CREATED | StatusCode::NO_CONTENT => Ok(true),
                 StatusCode::PRECONDITION_FAILED => Ok(false),
@@ -328,10 +397,19 @@ impl Dav {
         .await;
         if !matches!(result, Ok(true)) {
             // The move may have succeeded before the response was lost.
-            let _ = Self::send(self.client.delete(staging), user, password).await;
+            let _ = self.send(self.client.delete(staging), user, password).await;
         }
         result
     }
+}
+
+fn builder() -> reqwest::ClientBuilder {
+    Client::builder()
+        .https_only(!cfg!(test))
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(20))
+        .no_gzip()
 }
 
 fn strong_etag(value: &str) -> bool {

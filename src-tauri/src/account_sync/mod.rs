@@ -1,6 +1,7 @@
 mod crypto;
 mod dav;
 mod plan;
+mod trust;
 #[cfg(test)]
 mod tests;
 pub(crate) mod vault;
@@ -224,6 +225,9 @@ struct Connection {
     vault_id: String,
     #[serde(default)]
     verified_writes: bool,
+    /// Fingerprint of the self-made certificate the person trusted for a device on their network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    certificate: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -241,6 +245,9 @@ pub(crate) struct SetupRequest {
     username: String,
     password: String,
     passphrase: String,
+    /// Set once the person trusted the certificate of a device on their own network.
+    #[serde(default)]
+    certificate: Option<String>,
 }
 
 struct Secret {
@@ -440,7 +447,11 @@ async fn run_connected(
 ) -> Result<Option<Preview>, String> {
     let previous = db.account_sync_state()?.ok_or(NO_CONNECTION)?;
     let mut connection = previous.connection.clone();
-    let dav = Dav::new(dav::endpoint(&connection.url)?)?;
+    let mut dav =
+        Dav::new(dav::endpoint(&connection.url)?)?.pinned(connection.certificate.as_deref())?;
+    if review {
+        dav = dav.asking();
+    }
     // Credential stores on some platforms use blocking system IPC.
     let config = connection.clone();
     let mut secret = tokio::task::spawn_blocking(move || Secret::load(&config))
@@ -582,13 +593,21 @@ pub(crate) async fn preview_webdav_sync(
     {
         return Err("请输入有效的 WebDAV 用户名和应用密码".into());
     }
+    if let Some(certificate) = request.certificate.as_deref() {
+        if !trust::is_fingerprint(certificate) || !trust::home_device(&collection).await {
+            return Err(trust::NOT_HOME.into());
+        }
+    }
     let connection = Connection {
         url: collection.to_string(),
         username,
         vault_id: Uuid::new_v4().to_string(),
         verified_writes: false,
+        certificate: request.certificate.clone(),
     };
-    let dav = Dav::new(collection)?;
+    let dav = Dav::new(collection)?
+        .pinned(connection.certificate.as_deref())?
+        .asking();
     dav.check_folder(&connection.username, &password).await?;
     let remote = dav.read(&connection.username, &password).await?;
     let salt = match remote.as_ref() {
@@ -633,7 +652,9 @@ pub(crate) async fn confirm_webdav_sync(
     {
         return Err(EXPIRED.into());
     }
-    let dav = Dav::new(dav::endpoint(&prepared.connection.url)?)?;
+    let dav = Dav::new(dav::endpoint(&prepared.connection.url)?)?
+        .pinned(prepared.connection.certificate.as_deref())?
+        .asking();
     let plan = plan::build(
         previous.as_ref(),
         &prepared.local,
@@ -679,6 +700,12 @@ pub(crate) async fn confirm_webdav_sync(
     sync.set_issue(&app, None);
     let _ = app.emit(EVENT, changed);
     Ok(())
+}
+
+/// Shows the certificate of a device on the person's network before they decide to trust it.
+#[tauri::command]
+pub(crate) async fn inspect_webdav_certificate(url: String) -> Result<trust::CertificateInfo, String> {
+    trust::inspect(&dav::endpoint(&url)?).await
 }
 
 #[tauri::command(async)]

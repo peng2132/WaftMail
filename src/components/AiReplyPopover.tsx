@@ -2,9 +2,11 @@ import { uiDiagnostic, uiText, useUiLanguage } from "@/i18n";
 import { readMessageBody } from "@/lib/messageBody";
 import { replyFields } from "@/lib/reply";
 import type { MessageDetail } from "@/types/mail";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import * as Popover from "@radix-ui/react-popover";
-import { Sparkles, Send, Settings2 } from "lucide-react";
+import { ReplyAll, Sparkles, Send, Settings2, Square } from "lucide-react";
+import { AnimatePresence, motion } from "motion/react";
+import { EASE_APPLE } from "@/lib/motion";
 import { toast } from "sonner";
 import { api } from "@/lib/tauri";
 import { useWaftmailSelect } from "@/store/useWaftmailStore";
@@ -12,7 +14,36 @@ import { PressButton } from "@/components/motion/PressButton";
 import { KeyCap } from "@/components/KeyCap";
 import { cn } from "@/lib/cn";
 import { aiReplyOf, startingTone } from "@/lib/aiReplyPresets";
-import type { AiReplyPreset } from "@/types/mail";
+import type { AiReplyPreset, AiReplyRequest, Participant } from "@/types/mail";
+import { aiReady } from "@/lib/aiPresets";
+import { asAiFailure, type AiFailure } from "@/lib/aiStream";
+import { AiFailureNotice } from "@/components/AiFailureNotice";
+import { AiQuickSetup } from "@/components/AiQuickSetup";
+
+interface ReplyAsk {
+  choice: AiReplyPreset | null;
+  instruction: string;
+}
+
+/** "Name <address>" for each address, using the names the message gives. */
+function audienceOf(message: MessageDetail, addresses: string[]): string[] {
+  const people: Participant[] = [message.from, ...(message.replyTo ?? []), ...message.to, ...message.cc];
+  return addresses.map((address) => {
+    const key = address.trim().toLowerCase();
+    const name = people.find((p) => p.email.trim().toLowerCase() === key)?.name.trim();
+    return name && name.toLowerCase() !== key ? `${name} <${address}>` : address;
+  });
+}
+
+/** Addresses are listed, not joined with "and": the Chinese and Japanese comma, a comma elsewhere. */
+const addressSeparator = (language: string) => (/^(zh|ja)/.test(language) ? "、" : ", ");
+
+/** Up to three addresses, then a count. */
+function addressLine(addresses: string[], language: string): string {
+  const list = (items: string[]) => items.join(addressSeparator(language));
+  if (addresses.length <= 3) return list(addresses);
+  return uiText("{0} 等 {1} 人", list(addresses.slice(0, 2)), String(addresses.length));
+}
 
 export function AiReplyPopover({
   message,
@@ -25,7 +56,7 @@ export function AiReplyPopover({
   side?: "top" | "bottom";
   compact?: boolean;
 }) {
-  useUiLanguage();
+  const language = useUiLanguage();
   const { aiConfig, openCompose, setSettingsOpen, settings, updateSettings } = useWaftmailSelect(
     "aiConfig",
     "openCompose",
@@ -34,14 +65,25 @@ export function AiReplyPopover({
     "updateSettings"
   );
   const reply = replyFields(message, "reply", ownEmail, { includeQuote: false });
+  const everyone = replyFields(message, "replyAll", ownEmail, { includeQuote: false });
+  const everyoneList = [...everyone.to, ...everyone.cc];
+  // Offered only when the message went to more people than the one being answered.
+  const canReplyAll = everyoneList.length > reply.to.length;
+  const [toAll, setToAll] = useState(false);
+  const replyMode = toAll && canReplyAll ? "replyAll" : "reply";
+  const recipients = replyMode === "replyAll" ? everyoneList : reply.to;
   const prefs = aiReplyOf(settings);
   const [open, setOpen] = useState(false);
   // Null follows the default tone, which may have changed since this button was first drawn.
   const [toneId, setToneId] = useState<string | null>(null);
   const tone = prefs.tones.find((t) => t.id === toneId) ?? startingTone(prefs);
   // However it is opened (click or the I key), start from the current default tone.
+  // Each time it opens it answers the sender only, until "everyone" is chosen again.
   useEffect(() => {
-    if (open) setToneId(null);
+    if (open) {
+      setToneId(null);
+      setToAll(false);
+    }
   }, [open]);
   // The tone picked last time is the one offered next time.
   const pickTone = (id: string) => {
@@ -52,6 +94,16 @@ export function AiReplyPopover({
   };
   const [customPrompt, setCustomPrompt] = useState("");
   const [generating, setGenerating] = useState(false);
+  // The reply as the model writes it, before it opens in a compose window.
+  const [written, setWritten] = useState("");
+  const [failure, setFailure] = useState<AiFailure | null>(null);
+  // Setup shown because the last request needs it (a refused key, a missing model).
+  const [fixing, setFixing] = useState(false);
+  const lastAsk = useRef<ReplyAsk | null>(null);
+  // The request on screen; pieces and results of any other are ignored.
+  const running = useRef<{ stop?: () => void } | null>(null);
+  const writtenBox = useRef<HTMLDivElement>(null);
+  const ready = aiReady(aiConfig);
 
   // The I key opens this for the message on screen (see useHotkeys).
   useEffect(() => {
@@ -60,41 +112,82 @@ export function AiReplyPopover({
     return () => window.removeEventListener("waftmail:ai-reply", show);
   }, []);
 
+  // The newest words stay in view while the reply is written.
+  useEffect(() => {
+    const box = writtenBox.current;
+    if (box) box.scrollTop = box.scrollHeight;
+  }, [written]);
+
   const runGenerate = async (choice: AiReplyPreset | null, instruction = customPrompt) => {
-    if (!aiConfig?.enabled) {
-      setOpen(false);
-      toast.info(uiText("请先在「设置 → AI 助手」配置模型与 API Key"));
-      setSettingsOpen(true, "ai");
-      return;
-    }
+    lastAsk.current = { choice, instruction };
+    setFailure(null);
+    setWritten("");
     setGenerating(true);
+    const job: { stop?: () => void } = {};
+    running.current = job;
+    const mode = replyMode;
+    const request: AiReplyRequest = {
+      threadId: message.threadId,
+      intent: choice?.id ?? "custom",
+      tone: tone?.id ?? "",
+      customInstruction: instruction,
+      intentPrompt: choice?.prompt ?? "",
+      tonePrompt: tone?.prompt ?? "",
+      guidance: prefs.guidance,
+      audience: mode === "replyAll" ? audienceOf(message, everyoneList) : [],
+    };
+    const run = api.aiGenerateReply(
+      request,
+      (piece) => {
+        if (running.current === job) setWritten((text) => text + piece);
+      }
+    );
+    job.stop = run.stop;
     try {
       const [res, fullMessage] = await Promise.all([
-        api.aiGenerateReply({
-          threadId: message.threadId,
-          intent: choice?.id ?? "custom",
-          tone: tone?.id ?? "",
-          customInstruction: instruction,
-          intentPrompt: choice?.prompt ?? "",
-          tonePrompt: tone?.prompt ?? "",
-          guidance: prefs.guidance,
-        }),
+        run.result,
         readMessageBody(message).catch(() => message),
       ]);
-      const fullReply = replyFields(fullMessage, "reply", ownEmail);
-      setOpen(false);
-      setCustomPrompt("");
+      if (running.current !== job) return;
+      const fullReply = replyFields(fullMessage, mode, ownEmail);
       openCompose({
         ...fullReply,
         subject: res.subject,
         htmlBody: res.htmlBody,
+        aiReply: request,
       });
+      setOpen(false);
+      setCustomPrompt("");
       toast.success(uiText("AI 已生成回复草稿，可继续微调或润色"));
     } catch (e) {
-      toast.error(uiDiagnostic(e));
+      if (running.current !== job) return;
+      const failed = asAiFailure(e);
+      if (failed.kind !== "cancelled") setFailure(failed);
     } finally {
-      setGenerating(false);
+      if (running.current === job) {
+        running.current = null;
+        setGenerating(false);
+        setWritten("");
+      }
     }
+  };
+
+  const stop = () => {
+    running.current?.stop?.();
+    running.current = null;
+    setGenerating(false);
+    setWritten("");
+  };
+
+  const retry = () => {
+    const ask = lastAsk.current;
+    if (ask) void runGenerate(ask.choice, ask.instruction);
+  };
+
+  // Once AI works, whatever was asked before setup is asked again.
+  const setUp = () => {
+    setFixing(false);
+    if (failure) retry();
   };
 
   return (
@@ -149,29 +242,53 @@ export function AiReplyPopover({
               </button>
             </div>
             {reply.to.length > 0 && (
-              <div className="text-[11px] text-[var(--waftmail-ink-3)] truncate">
-                {uiText("回复给 {0}", reply.to.join("、"))}
+              <div className="flex items-center gap-2">
+                <AnimatePresence mode="wait" initial={false}>
+                  <motion.div
+                    key={replyMode}
+                    data-ai-reply-to
+                    initial={{ opacity: 0, y: 3 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: -3 }}
+                    transition={{ duration: 0.12, ease: EASE_APPLE }}
+                    title={recipients.join(addressSeparator(language))}
+                    className="min-w-0 flex-1 truncate text-[11px] text-[var(--waftmail-ink-3)]"
+                  >
+                    {uiText("回复给 {0}", addressLine(recipients, language))}
+                  </motion.div>
+                </AnimatePresence>
+                {canReplyAll && (
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={toAll}
+                    disabled={generating}
+                    onClick={() => setToAll((all) => !all)}
+                    title={uiText("回复全部 {0} 人", String(everyoneList.length))}
+                    className={cn(
+                      "shrink-0 inline-flex items-center gap-1 text-[11px] font-medium transition-colors duration-150 cursor-default disabled:opacity-50",
+                      toAll
+                        ? "text-[var(--waftmail-accent-text)]"
+                        : "text-[var(--waftmail-ink-3)] hover:text-[var(--waftmail-ink)]"
+                    )}
+                  >
+                    <ReplyAll className="w-3 h-3" />
+                    <span>{uiText("回复全部")}</span>
+                  </button>
+                )}
               </div>
             )}
           </div>
 
-          {!aiConfig?.enabled ? (
-            <div className="rounded-xl bg-[var(--waftmail-wash)] p-3 text-[12px] text-[var(--waftmail-ink-2)] space-y-2.5">
-              <p className="leading-relaxed">
-                {uiText("配置 DeepSeek、OpenAI 或本地 Ollama 后，即可结合上下文一键起草高质量回复。")}
-              </p>
-              <PressButton
-                variant="primary"
-                size="sm"
-                onClick={() => {
-                  setOpen(false);
-                  setSettingsOpen(true, "ai");
-                }}
-                className="w-full rounded-lg"
-              >
-                {uiText("前往配置 AI 助手")}
-              </PressButton>
-            </div>
+          {!ready || fixing ? (
+            <AiQuickSetup
+              onReady={setUp}
+              intro={
+                fixing && failure
+                  ? uiDiagnostic(failure.message)
+                  : uiText("选一个 AI 服务，粘贴它的密钥，就能结合往来邮件一键起草回复。")
+              }
+            />
           ) : (
             <>
               {prefs.tones.length > 0 && (
@@ -237,16 +354,37 @@ export function AiReplyPopover({
                 </button>
               </form>
 
+              {failure && !generating && (
+                <AiFailureNotice failure={failure} onRetry={retry} onSetup={() => setFixing(true)} />
+              )}
+
               {generating ? (
-                <div className="text-[11px] text-center text-[var(--waftmail-accent-text)] animate-pulse">
-                  {uiText("AI 正在结合往来邮件上下文撰写草稿…")}
+                <div className="space-y-2">
+                  <div
+                    ref={writtenBox}
+                    data-ai-writing
+                    aria-live="polite"
+                    className="max-h-40 overflow-y-auto rounded-xl bg-[var(--waftmail-wash)] px-2.5 py-2 text-[12px] leading-relaxed text-[var(--waftmail-ink)] whitespace-pre-wrap break-words"
+                  >
+                    {written || (
+                      <span className="text-[11px] text-[var(--waftmail-accent-text)] animate-pulse">
+                        {uiText("AI 正在结合往来邮件上下文撰写草稿…")}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex justify-end">
+                    <PressButton size="sm" variant="subtle" onClick={stop} className="rounded-lg">
+                      <Square className="w-3 h-3 fill-current" />
+                      {uiText("停止")}
+                    </PressButton>
+                  </div>
                 </div>
               ) : (
                 <button
                   type="button"
                   onClick={() => {
                     setOpen(false);
-                    setSettingsOpen(true, "ai");
+                    setSettingsOpen(true, "aiReply");
                   }}
                   className="block w-full text-center text-[11px] text-[var(--waftmail-ink-3)] hover:text-[var(--waftmail-ink)] cursor-default"
                 >

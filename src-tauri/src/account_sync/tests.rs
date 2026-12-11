@@ -2,8 +2,8 @@ use std::sync::{Arc, Mutex};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    net::TcpListener,
     task::JoinHandle,
 };
 
@@ -108,6 +108,7 @@ fn stored(remote: Snapshot, local: Profiles) -> Stored {
             username: "fixture".into(),
             vault_id: "fixture".into(),
             verified_writes: true,
+            certificate: None,
         },
         salt: [7; 16],
         remote,
@@ -591,6 +592,104 @@ async fn webdav_nutstore_connection_probe_checks_create_and_update_conditions() 
     server.abort();
 }
 
+/// The same WebDAV fixture behind HTTPS with a certificate the "NAS" made itself.
+async fn server_file_tls(
+    filename: &'static str,
+    certificate: &'static [u8],
+    key: &'static [u8],
+) -> (reqwest::Url, Arc<Mutex<Fixture>>, JoinHandle<()>) {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![CertificateDer::from(certificate.to_vec())],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec())),
+    )
+    .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}/files/", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let fixture = Arc::new(Mutex::new(Fixture::default()));
+    let peer = fixture.clone();
+    let task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let peer = peer.clone();
+            tokio::spawn(async move {
+                if let Ok(stream) = acceptor.accept(stream).await {
+                    respond(stream, peer, filename).await;
+                }
+            });
+        }
+    });
+    (url, fixture, task)
+}
+
+#[tokio::test]
+async fn webdav_on_a_home_device_with_a_self_made_certificate_needs_trust_once() {
+    let (url, fixture, server) = server_file_tls("probe-only", trust::fixtures::NAS_CERT, trust::fixtures::NAS_KEY).await;
+    let password = &secret().password;
+
+    // Before the person trusts it, the device is identified as needing trust, not as offline.
+    let untrusted = Dav::new(url.clone()).unwrap();
+    assert_eq!(untrusted.check_folder("fixture", password).await.err().as_deref(), Some(trust::UNTRUSTED));
+
+    // The window shows this certificate; nothing but the TLS handshake reaches the device.
+    let info = serde_json::to_value(trust::inspect(&url).await.unwrap()).unwrap();
+    let nas = trust::fingerprint(trust::fixtures::NAS_CERT);
+    assert_eq!(info["fingerprint"], nas.as_str());
+    assert_eq!(info["name"], "DiskStation");
+    assert!(info["expires"].as_i64().unwrap() > 0);
+
+    // Trusted: the full set of conditional writes works over the pinned connection.
+    let trusted = Dav::new(url.clone()).unwrap().pinned(Some(&nas)).unwrap();
+    trusted.check_folder("fixture", password).await.unwrap();
+    fixture.lock().unwrap().bare_etag = true;
+    trusted.check_writes("fixture", password).await.unwrap();
+    assert!(fixture.lock().unwrap().blob.is_none(), "the write check removes its own file");
+
+    // Only that certificate: a device presenting another one is refused.
+    let other = trust::fingerprint(trust::fixtures::OTHER_CERT);
+    let wrong = Dav::new(url).unwrap().pinned(Some(&other)).unwrap();
+    assert_eq!(wrong.check_folder("fixture", password).await.err().as_deref(), Some(trust::CHANGED));
+    assert!(Dav::new(reqwest::Url::parse("https://127.0.0.1/").unwrap())
+        .unwrap()
+        .pinned(Some("not-a-fingerprint"))
+        .is_err());
+    server.abort();
+}
+
+#[tokio::test]
+async fn webdav_stops_when_the_trusted_device_changes_its_certificate() {
+    let (url, _fixture, server) = server_file_tls("probe-only", trust::fixtures::OTHER_CERT, trust::fixtures::OTHER_KEY).await;
+    let password = &secret().password;
+    let nas = trust::fingerprint(trust::fixtures::NAS_CERT);
+    let dav = Dav::new(url.clone()).unwrap().pinned(Some(&nas)).unwrap();
+    assert_eq!(dav.check_folder("fixture", password).await.err().as_deref(), Some(trust::CHANGED));
+    let other = trust::fingerprint(trust::fixtures::OTHER_CERT);
+    Dav::new(url).unwrap().pinned(Some(&other)).unwrap().check_folder("fixture", password).await.unwrap();
+    server.abort();
+}
+
+#[test]
+fn a_trusted_certificate_is_kept_with_the_connection_and_old_connections_still_load() {
+    let mut connection = stored(Snapshot::default(), Profiles::new()).connection;
+    let saved = serde_json::to_value(&connection).unwrap();
+    assert!(saved.get("certificate").is_none(), "nothing extra is written for ordinary services");
+    let old: Connection = serde_json::from_value(saved).unwrap();
+    assert!(old.certificate.is_none());
+    connection.certificate = Some(trust::fingerprint(trust::fixtures::NAS_CERT));
+    let saved = serde_json::to_string(&connection).unwrap();
+    let loaded: Connection = serde_json::from_str(&saved).unwrap();
+    assert_eq!(loaded.certificate, connection.certificate);
+}
+
 async fn prepare(dav: &Dav, db: &Database, url: &reqwest::Url) -> Prepared {
     let mut connection = stored(Snapshot::default(), Profiles::new()).connection;
     connection.url = url.to_string();
@@ -646,7 +745,11 @@ pub(super) async fn server_file(
     (url, fixture, task)
 }
 
-async fn respond(mut stream: TcpStream, fixture: Arc<Mutex<Fixture>>, filename: &str) {
+async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    fixture: Arc<Mutex<Fixture>>,
+    filename: &str,
+) {
     let mut reader = BufReader::new(&mut stream);
     let mut request = String::new();
     reader.read_line(&mut request).await.unwrap();

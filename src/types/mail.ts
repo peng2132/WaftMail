@@ -129,6 +129,29 @@ export interface ThreadSummary {
   labels: string[];
   folderId: string;
   securityRisk?: "safe" | "caution" | "danger" | null;
+  /** Waiting for the user's reply, as the decision model or the user decided. */
+  needsReply?: boolean;
+  /** The category it is filed under, by the decision model, a local rule or the user. */
+  triageCategory?: string | null;
+}
+
+/** How background sorting by the decision model went last time. */
+export interface DecisionStatus {
+  working: boolean;
+  /** What stopped the last pass, in plain words; null when it went through. */
+  error?: string | null;
+  /** The service's own words. */
+  detail?: string | null;
+  failedAt?: number | null;
+  checkedAt?: number | null;
+  decided: number;
+}
+
+/** A correction to how conversations are filed. Absent parts stay as they are. */
+export interface ThreadTriageChange {
+  threadIds: string[];
+  category?: string;
+  needsReply?: boolean;
 }
 
 export type ThreadCursor = Pick<ThreadSummary, "id" | "lastDate">;
@@ -287,6 +310,8 @@ export interface ComposeDraft {
   references?: string | null;
   threadId?: string | null;
   draftId?: string | null;
+  /** How AI wrote this reply, so the compose window can write it again. */
+  aiReply?: AiReplyRequest | null;
 }
 
 export interface SendResponse {
@@ -325,6 +350,8 @@ export interface AppSettings {
   darkenMessages: boolean;
   sendDelaySeconds: number;
   newMailNotifications: boolean;
+  /** macOS: new sign-in codes, and trusted sign-in links, drop out of the notch. */
+  signInNotch: boolean;
   markReadOnOpen: boolean;
   archiveAfterReply: boolean;
   confirmBeforeTrash: boolean;
@@ -337,11 +364,15 @@ export interface AppSettings {
   launchAtLogin: boolean;
   /** Start Waft minimized/hidden to the tray or Dock instead of opening the main window. */
   startMinimized: boolean;
+  /** macOS: Waft in the menu bar with the unread count, and out of the Dock once its windows close. */
+  menuBarMode?: boolean;
   /** Absent until the user changes an AI reply choice; the built-in choices apply until then. */
   aiReply?: AiReplySettings | null;
   accountOrganization?: Record<string, AccountOrganization>;
   autoExtractTodos: boolean;
   todoScanHours: number;
+  /** The user's own rules for which to-dos to extract and how to word them. */
+  todoRules?: string;
 }
 
 export interface AccountOrganization {
@@ -354,6 +385,18 @@ export interface WebDavSetup {
   username: string;
   password: string;
   passphrase: string;
+  /** SHA-256 of the self-made certificate the person trusted for a device on their network. */
+  certificate?: string;
+}
+
+/** The certificate a device on the person's network presents, shown before they trust it. */
+export interface WebDavCertificate {
+  host: string;
+  /** SHA-256, lowercase hexadecimal. */
+  fingerprint: string;
+  name: string | null;
+  /** Milliseconds since the Unix epoch. */
+  expires: number | null;
 }
 
 export interface WebDavStatus {
@@ -414,8 +457,9 @@ export interface WebDavPreview {
 
 export interface MailTodo {
   id: string;
-  messageId: string;
-  threadId: string;
+  /** The message it came from; null for a to-do written by hand. */
+  messageId: string | null;
+  threadId: string | null;
   sourceSubject: string;
   title: string;
   dueOn: string | null;
@@ -598,6 +642,11 @@ export interface AiReplyRequest {
   intentPrompt?: string;
   tonePrompt?: string;
   guidance?: string;
+  /** Everyone the reply goes to, when it answers the whole conversation. */
+  audience?: string[];
+  /** A version of this reply to redo, and how. */
+  previousVersion?: string;
+  revision?: "different" | "shorter" | "longer";
 }
 
 export interface AiReplyResponse {
@@ -608,6 +657,8 @@ export interface AiReplyResponse {
 
 export interface AiPolishRequest {
   subject: string;
+  /** The draft as the editor holds it, so links and formatting are kept. */
+  draftHtml: string;
   draftText: string;
   action: string;
   customInstruction: string;
@@ -624,6 +675,8 @@ export interface AiPolishResponse {
 export interface AiTestResult {
   ok: boolean;
   message: string;
+  /** What the service itself said, when it refused. */
+  detail?: string;
   latencyMs: number;
 }
 

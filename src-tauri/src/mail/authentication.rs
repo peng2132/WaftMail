@@ -233,19 +233,47 @@ pub async fn verify_remote(
     };
     let client = crate::http::direct()?;
     let raw = fetch_original(client, base, id, token, gmail).await?;
-    let resolver = AUTHENTICATOR
+    verify_with_public_keys(&raw, from, sealer, service).await
+}
+
+fn authenticator() -> Result<&'static MessageAuthenticator, String> {
+    AUTHENTICATOR
         .get_or_init(|| {
             MessageAuthenticator::new_cloudflare_tls()
                 .map_err(|_| "无法初始化签名公钥查询".to_string())
         })
         .as_ref()
-        .map_err(Clone::clone)?;
+        .map_err(Clone::clone)
+}
+
+async fn verify_with_public_keys(
+    raw: &[u8],
+    from: &str,
+    sealer: &str,
+    service: &str,
+) -> Result<SenderDomainAuth, String> {
     tokio::time::timeout(
         Duration::from_secs(15),
-        verify_bytes(&raw, from, resolver, sealer, service),
+        verify_bytes(raw, from, authenticator()?, sealer, service),
     )
     .await
     .map_err(|_| "签名公钥查询超时，请稍后再试".into())
+}
+
+/// Verify an original read over IMAP. Gmail and Outlook seal their DMARC result in ARC;
+/// any other provider's letter can still carry the sender's own aligned DKIM signature.
+pub(crate) async fn verify_original(
+    provider: &ProviderKind,
+    raw: &[u8],
+    from: &str,
+) -> Result<SenderDomainAuth, String> {
+    let (sealer, service) = match provider {
+        ProviderKind::Gmail => ("google.com", "mx.google.com"),
+        ProviderKind::Outlook => ("microsoft.com", "mx.microsoft.com"),
+        // No ARC sealer is trusted: only the sender's own signature can pass.
+        _ => ("", ""),
+    };
+    verify_with_public_keys(raw, from, sealer, service).await
 }
 
 #[cfg(test)]

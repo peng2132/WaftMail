@@ -70,6 +70,8 @@ struct Missed {
     results: Vec<Value>,
     /// The latest sync status of each account, whoever heard it.
     statuses: HashMap<String, Value>,
+    /// A new message was asked for (from the menu bar) while no page was listening.
+    compose: bool,
 }
 
 /// Handed to the page that asks what it missed.
@@ -79,11 +81,15 @@ pub struct MissedEvents {
     deliveries: Vec<Value>,
     /// Empty for a page that was there from the start: it heard them itself.
     sync_statuses: Vec<Value>,
+    /// Start a new message once the page is ready.
+    compose_requested: bool,
 }
 
 /// More unseen results than this and the oldest are dropped.
 const MISSED_LIMIT: usize = 50;
 const DELIVERY: &str = "waftmail://delivery";
+/// Asks the main page to start a new message.
+const COMPOSE_REQUEST: &str = "waftmail://compose-requested";
 
 impl Missed {
     /// Whether the page hears this result now. Otherwise it is kept for the next page.
@@ -100,11 +106,21 @@ impl Missed {
         false
     }
 
+    /// Whether the page hears a request for a new message now. Otherwise it waits for the
+    /// next page.
+    fn hears_compose(&mut self) -> bool {
+        if !self.listening {
+            self.compose = true;
+        }
+        self.listening
+    }
+
     fn take(&mut self) -> MissedEvents {
         let late = !std::mem::replace(&mut self.listening, true);
         MissedEvents {
             deliveries: std::mem::take(&mut self.results),
             sync_statuses: if late { self.statuses.values().cloned().collect() } else { Vec::new() },
+            compose_requested: std::mem::take(&mut self.compose),
         }
     }
 }
@@ -154,6 +170,7 @@ impl MainWindow {
                 listening: true,
                 results: Vec::new(),
                 statuses: HashMap::new(),
+                compose: false,
             }),
         }
     }
@@ -418,6 +435,19 @@ pub fn start_released<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
+/// Asks the main page to start a new message in a compose window, building the page first
+/// if it was released. A page that is not listening yet finds the request when it asks what
+/// it missed.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn request_compose<R: Runtime>(app: &AppHandle<R>) {
+    let Some(state) = app.try_state::<MainWindow>() else { return };
+    let listening = state.missed.lock().map(|mut missed| missed.hears_compose());
+    let _ = open(app, Then::StayHidden);
+    if listening.unwrap_or(false) {
+        let _ = app.emit_to(MAIN_WINDOW, COMPOSE_REQUEST, ());
+    }
+}
+
 /// Tells the main page how a send ended. With no page there, the result waits for the
 /// next one, which shows it as the hidden page would have on coming back.
 pub fn announce_delivery<R: Runtime>(app: &AppHandle<R>, result: &crate::models::SendResponse) {
@@ -506,7 +536,7 @@ mod tests {
 
     #[test]
     fn send_results_wait_for_a_page_that_is_listening() {
-        let mut missed = Missed { listening: true, results: Vec::new(), statuses: HashMap::new() };
+        let mut missed = Missed { listening: true, results: Vec::new(), statuses: HashMap::new(), compose: false };
         assert!(missed.hears(|| unreachable!("a listening page is told directly")));
         missed.statuses.insert("a".into(), Value::from("error"));
         // The page that was there from the start heard the status itself.
@@ -526,6 +556,20 @@ mod tests {
         assert!(missed.hears(|| unreachable!("the page that asked is listening")));
         let again = missed.take();
         assert!(again.deliveries.is_empty() && again.sync_statuses.is_empty());
+    }
+
+    #[test]
+    fn a_new_message_asked_for_with_no_page_waits_for_the_next_one_and_is_started_once() {
+        let mut missed = Missed { listening: true, results: Vec::new(), statuses: HashMap::new(), compose: false };
+        assert!(missed.hears_compose(), "a listening page is asked directly");
+        assert!(!missed.take().compose_requested);
+
+        missed.listening = false;
+        assert!(!missed.hears_compose());
+        assert!(!missed.hears_compose(), "asked twice, it is still one new message");
+        assert!(missed.take().compose_requested);
+        assert!(!missed.take().compose_requested, "the page that took it is the one to start it");
+        assert!(missed.hears_compose());
     }
 
     #[test]

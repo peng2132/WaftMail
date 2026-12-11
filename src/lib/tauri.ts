@@ -1,12 +1,15 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
+import { streamAi } from "@/lib/aiStream";
 import type { UiLanguage } from "@/i18n/languages";
 import type {
   Account,
   AccountOrganization,
   AiConfig,
   DecisionConfig,
+  DecisionStatus,
+  ThreadTriageChange,
   MessageTriage,
   SaveDecisionConfigRequest,
   TriageCounts,
@@ -56,6 +59,7 @@ import type {
   WebDavCredentialStatus,
   WebDavPreview,
   WebDavSetup,
+  WebDavCertificate,
   WebDavStatus,
 } from "@/types/mail";
 
@@ -271,8 +275,12 @@ export const api = {
   keepMainWindow: (turn: number, reasons: string[]) =>
     invoke<void>("keep_main_window", { turn, reasons }),
   takeReleasedView: () => invoke<unknown>("take_released_view"),
+  /** macOS lightweight mode: whether the menu bar has room to show Waft's icon. */
+  menuBarIconInView: () => invoke<boolean | null>("menu_bar_icon_in_view"),
   takeMissedEvents: () =>
-    invoke<{ deliveries?: unknown; syncStatuses?: unknown } | null>("take_missed_events"),
+    invoke<{ deliveries?: unknown; syncStatuses?: unknown; composeRequested?: unknown } | null>(
+      "take_missed_events",
+    ),
   /** `turn` names the request; the answer hands it back so a stale one is ignored. */
   onReleaseRequested: (cb: (turn: number) => void): Promise<UnlistenFn> =>
     listen<number>("waftmail://release-main-window", (event) => cb(event.payload)),
@@ -283,6 +291,12 @@ export const api = {
     invoke<void>("confirm_webdav_sync", { token, choices }),
   cancelWebdavPreview: (token: string) =>
     invoke<void>("cancel_webdav_preview", { token }),
+  inspectWebdavCertificate: (url: string) =>
+    invoke<WebDavCertificate>("inspect_webdav_certificate", { url }),
+  openLocalNetworkSettings: () => invoke<void>("open_local_network_settings"),
+  /** True while macOS asks whether Waft may reach a device on the local network. */
+  onLocalNetworkWaiting: (cb: (waiting: boolean) => void): Promise<UnlistenFn> =>
+    listen<boolean>("waftmail://local-network-waiting", (event) => cb(event.payload)),
   syncWebdavAccounts: () => invoke<WebDavPreview | null>("sync_webdav_accounts"),
   disconnectWebdav: () => invoke<void>("disconnect_webdav"),
   webdavCredentialsStatus: () => invoke<WebDavCredentialStatus>("webdav_credentials_status"),
@@ -329,6 +343,13 @@ export const api = {
   /** How likely the draft mentions an attachment; null when the decision model has no opinion. */
   decisionCheckDraft: (subject: string, text: string) =>
     invoke<number | null>("decision_check_draft", { subject, text }),
+  getDecisionStatus: () => invoke<DecisionStatus>("get_decision_status"),
+  /** Sorts what is waiting now instead of at the next sync. */
+  decisionRetry: () => invoke<void>("decision_retry"),
+  onDecisionStatus: (cb: (status: DecisionStatus) => void): Promise<UnlistenFn> =>
+    listen<DecisionStatus>("waftmail://decision-status", (event) => cb(event.payload)),
+  /** Files conversations the way the user says; returns how many were changed. */
+  setThreadTriage: (change: ThreadTriageChange) => invoke<number>("set_thread_triage", { change }),
   getMessageTriage: (messageId: string) =>
     invoke<MessageTriage | null>("get_message_triage", { messageId }),
   getTriageCounts: (accountId: string | null) =>
@@ -338,6 +359,10 @@ export const api = {
     invoke<MailTodo[]>("list_mail_todos", { accountId }),
   extractMailTodos: (accountId: string, messageId: string) =>
     invoke<{ scanned: number; added: number }>("extract_mail_todos", { accountId, messageId }),
+  /** A to-do written by hand; without an account it shows in every mailbox. */
+  addMailTodo: (title: string, accountId: string | null, dueOn?: string | null) =>
+    invoke<string>("add_mail_todo", { title, accountId, dueOn: dueOn ?? null }),
+  renameMailTodo: (id: string, title: string) => invoke<void>("rename_mail_todo", { id, title }),
   updateMailTodo: (id: string, completed: boolean | null) =>
     invoke<void>("update_mail_todo", { id, completed }),
   onMailTodosChanged: (cb: () => void): Promise<UnlistenFn> =>
@@ -346,12 +371,21 @@ export const api = {
     invoke<AiConfig>("save_ai_config", { req }),
   testAiConnection: (req: SaveAiConfigRequest) =>
     invoke<AiTestResult>("test_ai_connection", { req }),
-  aiGenerateReply: (req: AiReplyRequest) =>
-    invoke<AiReplyResponse>("ai_generate_reply", { req }),
-  aiAskMailSelection: (text: string, question: string, contextMessageId?: string) =>
-    invoke<string>("ai_ask_mail_selection", { text, question, contextMessageId }),
-  aiPolishDraft: (req: AiPolishRequest) =>
-    invoke<AiPolishResponse>("ai_polish_draft", { req }),
+  /** The reply's text arrives through `onText` as it is written; the result is the whole reply. */
+  aiGenerateReply: (req: AiReplyRequest, onText: (piece: string) => void) =>
+    streamAi<AiReplyResponse>("ai_generate_reply", { req }, onText),
+  aiAskMailSelection: (
+    text: string,
+    question: string,
+    contextMessageId: string | undefined,
+    onText: (piece: string) => void
+  ) => streamAi<string>("ai_ask_mail_selection", { text, question, contextMessageId }, onText),
+  /** The revised draft's HTML arrives through `onText` as it is written. */
+  aiPolishDraft: (req: AiPolishRequest, onText: (piece: string) => void) =>
+    streamAi<AiPolishResponse>("ai_polish_draft", { req }, onText),
+  /** AI settings saved in any window. */
+  onAiConfigChanged: (cb: (cfg: AiConfig) => void): Promise<UnlistenFn> =>
+    listen<AiConfig>("waftmail://ai-config-changed", (event) => cb(event.payload)),
   getTranslationConfig: () =>
     invoke<TranslationConfig>("get_translation_config"),
   saveTranslationConfig: (req: SaveTranslationConfigRequest) =>

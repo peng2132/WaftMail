@@ -10,6 +10,7 @@ import type { ComposeDraft } from "@/types/mail";
 const LABEL_PREFIX = "compose-";
 const FINISHED = "waftmail://compose-finished";
 const OPEN_SETTINGS = "waftmail://compose-open-settings";
+const COMPOSE_REQUESTED = "waftmail://compose-requested";
 
 export type ComposeFinished =
   | { kind: "queued"; deliveryId: string; sendAt: number; isReply: boolean; threadId: string | null }
@@ -43,6 +44,10 @@ export const requestSettings = (tab: string) => emitTo("main", OPEN_SETTINGS, ta
 
 export const onSettingsRequested = (cb: (tab: string) => void): Promise<UnlistenFn> =>
   listen<string>(OPEN_SETTINGS, (event) => cb(event.payload));
+
+/** A new message asked for from outside the window (the menu bar item on macOS). */
+export const onComposeRequested = (cb: () => void): Promise<UnlistenFn> =>
+  listen(COMPOSE_REQUESTED, () => cb());
 
 /**
  * Asks every compose window to close the way the user would: each saves its draft first.

@@ -8,6 +8,7 @@ import { passwordHelpUrl } from "@/lib/passwordHelp";
 import { api } from "@/lib/tauri";
 import { cn } from "@/lib/cn";
 import type { Account } from "@/types/mail";
+import { MACHINE_TEXT } from "@/lib/machineText";
 
 /**
  * Replaces the password or authorization code of an account the server stopped accepting.
@@ -97,7 +98,7 @@ export function AccountPasswordForm({
       )}
       <div className="flex items-center gap-1.5">
         <div className="relative min-w-0 flex-1">
-          <input
+          <input {...MACHINE_TEXT}
             ref={inputRef}
             autoFocus
             type={visible ? "text" : "password"}

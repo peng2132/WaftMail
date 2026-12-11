@@ -137,10 +137,12 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
 
         CREATE TABLE IF NOT EXISTS mail_todos (
             id TEXT PRIMARY KEY NOT NULL,
-            message_id TEXT NOT NULL REFERENCES mail_todo_scans(message_id) ON DELETE CASCADE,
+            message_id TEXT REFERENCES mail_todo_scans(message_id) ON DELETE CASCADE,
+            account_id TEXT REFERENCES accounts(id) ON DELETE CASCADE,
             title TEXT NOT NULL,
             due_on TEXT,
-            completed INTEGER NOT NULL DEFAULT 0
+            completed INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER
         );
         CREATE INDEX IF NOT EXISTS idx_mail_todos_message ON mail_todos(message_id);
         CREATE INDEX IF NOT EXISTS idx_messages_todo_recency ON messages(date DESC)
@@ -387,6 +389,7 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
     upgrade_to_v11(conn)?;
     upgrade_to_v12(conn)?;
     upgrade_to_v13(conn)?;
+    upgrade_to_v14(conn)?;
     ensure_perf_aux_schema(conn)?;
     revalidate_cached_otp(conn)
 }
@@ -440,6 +443,43 @@ fn ensure_perf_aux_schema(conn: &Connection) -> rusqlite::Result<()> {
              WHERE m.is_sent = 1 AND m.is_draft = 0 AND json_valid(m.to_json)
                AND trim(COALESCE(json_extract(r.value, '$.email'), '')) != '';",
         )?;
+    }
+    tx.commit()
+}
+
+/// To-dos the user writes themselves belong to no message. The table is rebuilt once with
+/// `message_id` optional, an account for to-dos without a message, and when each was added.
+/// Every existing to-do is copied over as it is, in the same order.
+fn upgrade_to_v14(conn: &Connection) -> rusqlite::Result<()> {
+    if conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? >= 14 {
+        return Ok(());
+    }
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? < 14 {
+        let rebuilt = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('mail_todos') WHERE name='created_at')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !rebuilt {
+            tx.execute_batch(
+                "CREATE TABLE mail_todos_v14 (
+                     id TEXT PRIMARY KEY NOT NULL,
+                     message_id TEXT REFERENCES mail_todo_scans(message_id) ON DELETE CASCADE,
+                     account_id TEXT REFERENCES accounts(id) ON DELETE CASCADE,
+                     title TEXT NOT NULL,
+                     due_on TEXT,
+                     completed INTEGER NOT NULL DEFAULT 0,
+                     created_at INTEGER
+                 );
+                 INSERT INTO mail_todos_v14(rowid,id,message_id,title,due_on,completed)
+                     SELECT rowid,id,message_id,title,due_on,completed FROM mail_todos;
+                 DROP TABLE mail_todos;
+                 ALTER TABLE mail_todos_v14 RENAME TO mail_todos;
+                 CREATE INDEX IF NOT EXISTS idx_mail_todos_message ON mail_todos(message_id);",
+            )?;
+        }
+        tx.pragma_update(None, "user_version", 14)?;
     }
     tx.commit()
 }

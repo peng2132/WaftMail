@@ -10,6 +10,7 @@ import { checkInstalledLabels } from "./desktop-label-fixture.mjs";
 import { checkInstalledContacts } from "./desktop-contacts-fixture.mjs";
 import { checkInstalledTextSelection } from "./desktop-text-selection-fixture.mjs";
 import { checkInstalledAccountSync } from "./desktop-account-sync-fixture.mjs";
+import { checkInstalledAi } from "./desktop-ai-fixture.mjs";
 
 const [binary, directory] = process.argv.slice(2);
 assert.ok(binary && directory && process.env.XDG_DATA_HOME, "Provide a binary, screenshot directory and isolated profile.");
@@ -40,8 +41,8 @@ async function request(method, route, data) {
   return value;
 }
 
-async function waitFor(read, accepts, description) {
-  const deadline = Date.now() + 15_000;
+async function waitFor(read, accepts, description, seconds = 15) {
+  const deadline = Date.now() + seconds * 1000;
   let result;
   while (Date.now() < deadline) {
     try {
@@ -69,6 +70,7 @@ const inspect = String.raw`(() => {
   return {
     width: innerWidth, dark: document.documentElement.classList.contains("dark"),
     language: document.documentElement.lang, list: !!document.querySelector('[data-tour=list]'),
+    reader: !!reader,
     platform: document.documentElement.dataset.windowPlatform,
     sidebar: document.querySelector('[data-tour=sidebar]')?.getBoundingClientRect().width > 0
       ? getComputedStyle(document.querySelector('[data-tour=sidebar]')).backgroundColor : null,
@@ -184,6 +186,41 @@ try {
     }
     console.log(`Installed WebKitGTK layout passed in ${language}, ${theme}, ${width}px.`);
   }
+
+  // The AI features, sorting and to-dos against a pretend AI service on this machine. Last,
+  // so what they change in the sample mailbox stays out of the layout checks above.
+  execFileSync("xdotool", ["windowsize", windowId, "1280", "820"]);
+  await evaluate(`(async () => {
+    const ipc = window.__TAURI_INTERNALS__;
+    const settings = await ipc.invoke("get_settings");
+    await ipc.invoke("save_settings", { settings: { ...settings, theme: "light", language: "zh-CN" } });
+    localStorage.setItem("waftmail.theme", "light");
+    return true;
+  })()`);
+  await command("POST", "/refresh", {});
+  await waitFor(() => evaluate(inspect), (view) => view.language === "zh-CN" && !view.dark
+    && Math.abs(view.width - 1280) <= 24 && view.list && view.reader, "Lay out the installed inbox for the AI checks");
+  await waitFor(() => evaluate("!!document.querySelector(" + JSON.stringify(inboxRow) + ")"), Boolean, "Load the synthetic inbox");
+  const mainHandle = await command("GET", "/window");
+  await checkInstalledAi({
+    platform: "Linux", evaluate, waitFor,
+    capture: (stage) => capture("ai-" + stage + ".png"),
+    // WebKitWebDriver reaches another window of the app through its window handle, if it lists one.
+    composeWindow: async () => {
+      const handle = await waitFor(async () => (await command("GET", "/window/handles")).find((h) => h !== mainHandle),
+        Boolean, "Find the compose window", 20).catch(() => null);
+      if (!handle) return null;
+      await command("POST", "/window", { handle });
+      return {
+        evaluate,
+        done: async () => {
+          await waitFor(async () => (await command("GET", "/window/handles")).includes(handle), (open) => !open,
+            "Close the compose window", 20).catch(() => {});
+          await command("POST", "/window", { handle: mainHandle });
+        },
+      };
+    },
+  });
 } catch (error) {
   if (windowId) {
     try { snapshot("failure.png"); } catch {}

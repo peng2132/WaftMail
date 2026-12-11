@@ -534,8 +534,15 @@ fn todo_extractions_are_scoped_and_idempotent_and_keep_local_state() {
     let item = ProposedTodo { title: "Send your review".into(), due_on: Some("2026-12-15".into()) };
     assert_eq!(db.save_todo_scans([(recent.id.clone(), vec![item.clone()]), (old.id.clone(), vec![])]).unwrap(), 1);
     assert_eq!(db.save_todo_scans([(recent.id.clone(), vec![item.clone()])]).unwrap(), 0);
-    assert!(db.todo_sources(Some(&account), Some(&old.id), 0).unwrap().is_empty());
+    // The automatic pass skips mail it has read; a message picked by hand is read again.
+    assert!(db.todo_sources(Some(&account), None, 0).unwrap().iter().all(|row| row.id != old.id));
+    assert_eq!(db.todo_sources(Some(&account), Some(&old.id), 0).unwrap().len(), 1);
+    // Reading it again adds only what is new, whatever the case of the title.
+    let again = ProposedTodo { title: "SEND YOUR REVIEW".into(), due_on: None };
+    let extra = ProposedTodo { title: "Book the room".into(), due_on: None };
+    assert_eq!(db.save_todo_scans([(recent.id.clone(), vec![again, extra])]).unwrap(), 1);
     let tasks = serde_json::to_value(db.list_mail_todos(Some(&account), Some(&recent.id)).unwrap()).unwrap();
+    assert_eq!(tasks.as_array().unwrap().len(), 2);
     let id = tasks[0]["id"].as_str().unwrap();
     assert_eq!(tasks[0]["title"], "Send your review");
     assert_eq!(tasks[0]["messageId"], recent.id);
@@ -545,10 +552,99 @@ fn todo_extractions_are_scoped_and_idempotent_and_keep_local_state() {
     drop(db);
 
     let db = Database::open(&path).unwrap();
-    assert_eq!(serde_json::to_value(db.list_mail_todos(None, None).unwrap()).unwrap()[0]["completed"], true);
+    let kept = serde_json::to_value(db.list_mail_todos(None, None).unwrap()).unwrap();
+    // Done to-dos are listed after open ones.
+    assert_eq!((kept[1]["id"].as_str(), &kept[1]["completed"]), (Some(id), &Value::Bool(true)));
     db.update_mail_todo(id, None).unwrap();
-    assert!(db.list_mail_todos(None, None).unwrap().is_empty());
-    assert!(db.todo_sources(Some(&account), Some(&recent.id), 0).unwrap().is_empty());
+    assert_eq!(db.list_mail_todos(None, None).unwrap().len(), 1);
+    assert!(db.todo_sources(Some(&account), None, 0).unwrap().iter().all(|row| row.id != recent.id));
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn todos_can_be_written_by_hand_renamed_and_kept_per_mailbox() {
+    let dir = scratch();
+    let path = dir.join("own-todo.sqlite");
+    let db = Database::open(&path).unwrap();
+    let account = account(&db);
+    let everywhere = db.add_mail_todo("  Call   the bank ", None, Some("2026-12-20")).unwrap();
+    let here = db.add_mail_todo("Renew the domain", Some(&account), Some("not a date")).unwrap();
+    assert!(db.add_mail_todo("   ", None, None).is_err());
+    assert!(db.add_mail_todo(&"x".repeat(161), None, None).is_err());
+
+    let all = serde_json::to_value(db.list_mail_todos(None, None).unwrap()).unwrap();
+    let titles: Vec<&str> = all.as_array().unwrap().iter().map(|t| t["title"].as_str().unwrap()).collect();
+    assert_eq!(titles, ["Call the bank", "Renew the domain"], "dated first, then newest");
+    assert_eq!(all[0]["messageId"], Value::Null);
+    assert_eq!(all[0]["threadId"], Value::Null);
+    assert_eq!(all[0]["sourceSubject"], "");
+    assert_eq!(all[0]["dueOn"], "2026-12-20");
+    assert_eq!(all[1]["dueOn"], Value::Null);
+    // A mailbox shows its own and the ones that belong to every mailbox.
+    assert_eq!(db.list_mail_todos(Some(&account), None).unwrap().len(), 2);
+    assert_eq!(db.list_mail_todos(Some("other"), None).unwrap().len(), 1);
+
+    db.rename_mail_todo(&here, " Renew   example.invalid ").unwrap();
+    assert!(db.rename_mail_todo(&here, "").is_err());
+    db.update_mail_todo(&everywhere, Some(true)).unwrap();
+    drop(db);
+
+    let db = Database::open(&path).unwrap();
+    let all = serde_json::to_value(db.list_mail_todos(None, None).unwrap()).unwrap();
+    assert_eq!(all[0]["title"], "Renew example.invalid");
+    assert_eq!(all[1]["completed"], true);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn todos_from_the_previous_version_survive_the_upgrade_in_order() {
+    use crate::db::todos::ProposedTodo;
+
+    let dir = scratch();
+    let path = dir.join("todo-upgrade.sqlite");
+    {
+        let db = Database::open(&path).unwrap();
+        let account = account(&db);
+        let mut mail = source(&account, &format!("{account}:inbox"), 40, "Plan");
+        mail.text_body = "Please plan the trip.".into();
+        db.upsert_message(mail.clone()).unwrap();
+        let items = vec![
+            ProposedTodo { title: "Plan the trip".into(), due_on: Some("2026-12-24".into()) },
+            ProposedTodo { title: "Book hotels".into(), due_on: None },
+        ];
+        assert_eq!(db.save_todo_scans([(mail.id.clone(), items)]).unwrap(), 2);
+        // What version 13 looked like: every to-do belonged to a message.
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        raw.execute_batch(
+            "CREATE TABLE old_todos (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 message_id TEXT NOT NULL REFERENCES mail_todo_scans(message_id) ON DELETE CASCADE,
+                 title TEXT NOT NULL, due_on TEXT, completed INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO old_todos SELECT id,message_id,title,due_on,1 FROM mail_todos ORDER BY rowid;
+             DROP TABLE mail_todos;
+             ALTER TABLE old_todos RENAME TO mail_todos;
+             PRAGMA user_version=13;",
+        )
+        .unwrap();
+    }
+    let db = Database::open(&path).unwrap();
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(raw.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 14);
+    assert_eq!(raw.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok");
+    assert!(raw.prepare("PRAGMA foreign_key_check").unwrap().query([]).unwrap().next().unwrap().is_none());
+    let all = serde_json::to_value(db.list_mail_todos(None, None).unwrap()).unwrap();
+    let titles: Vec<&str> = all.as_array().unwrap().iter().map(|t| t["title"].as_str().unwrap()).collect();
+    assert_eq!(titles, ["Plan the trip", "Book hotels"]);
+    assert!(all.as_array().unwrap().iter().all(|t| t["completed"] == true && t["messageId"].is_string()));
+    // The upgraded table takes to-dos of both kinds.
+    db.add_mail_todo("Pack", None, None).unwrap();
+    assert_eq!(db.list_mail_todos(None, None).unwrap().len(), 3);
+    drop((db, raw));
+    let db = Database::open(&path).unwrap();
+    assert_eq!(db.list_mail_todos(None, None).unwrap().len(), 3);
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -767,6 +863,59 @@ fn incoming_notification_counts_only_new_unread_inbox_mail() {
 }
 
 #[test]
+fn a_new_sign_in_code_is_left_to_the_notch_and_a_sign_in_link_is_also_announced() {
+    let db = Database::open_in_memory().unwrap();
+    let account = account(&db);
+    let inbox = format!("{account}:inbox");
+    let tracked = db.track_sync_changes(&account).track_inbox_notifications(&account, Some(60_200));
+    let letter = |uid: i64, subject: &str, text: &str, html: &str| {
+        let mut mail = source(&account, &inbox, 42, subject);
+        mail.remote_uid = Some(uid);
+        mail.id = format!("{account}:sign-in:{uid}");
+        mail.provider_msg_id = Some(format!("fixture:{uid}"));
+        mail.from = Participant { name: "Northwind".into(), email: "hello@northwind.example".into() };
+        mail.text_body = text.into();
+        mail.html_body = html.into();
+        mail
+    };
+    let code = letter(1, "Your Northwind sign-in code", "Your verification code is 482913", "");
+    let link = letter(
+        2,
+        "Sign in to Northwind",
+        "",
+        r#"<p>Hi,</p><a href="https://northwind.example/auth/verify?token=0123456789abcdef0123">Sign in to Northwind</a>"#,
+    );
+    let ordinary = letter(3, "Lunch on Friday", "See you at noon", "");
+    tracked.upsert_received_message(code.clone(), Some(201)).unwrap();
+    tracked.upsert_received_messages_batch(vec![(link, Some(202)), (ordinary, Some(203))]).unwrap();
+    // The same letter seen again is not new.
+    tracked.upsert_received_message(code, Some(201)).unwrap();
+    let mut mails = tracked.take_new_sign_in_mail();
+    mails.sort_by_key(|mail| mail.received_at);
+    assert_eq!(mails.len(), 2);
+    assert_eq!((mails[0].code.as_deref(), mails[0].received_at, mails[0].sender.as_str()), (Some("482913"), 201, "Northwind"));
+    assert_eq!(
+        (mails[1].link.as_deref(), mails[1].received_at),
+        (Some("https://northwind.example/auth/verify?token=0123456789abcdef0123"), 202)
+    );
+    assert!(tracked.take_new_sign_in_mail().is_empty());
+    // The code waits for the notch; the link and the ordinary letter are announced as usual.
+    assert_eq!(tracked.take_new_inbox_count(), 2);
+    // A code the notch could not show is announced after all.
+    tracked.announce_as_new_mail(1);
+    assert_eq!(tracked.take_new_inbox_count(), 1);
+    // Sent mail and mail that was already there never reach the notch.
+    let mut sent = letter(4, "Your code", "Your verification code is 111222", "");
+    sent.is_sent = true;
+    tracked.upsert_received_message(sent, Some(204)).unwrap();
+    let mut early = letter(5, "Your code", "Your verification code is 333444", "");
+    early.remote_uid = Some(5);
+    tracked.upsert_received_message(early, Some(150)).unwrap();
+    assert!(tracked.take_new_sign_in_mail().is_empty());
+    assert_eq!(tracked.take_new_inbox_count(), 0);
+}
+
+#[test]
 fn contacts_csv_is_previewed_deduplicated_and_preserved_independently_of_mail() {
     let db = Database::open_in_memory().unwrap();
     let account = own_account(&db, "csv-test", ProviderKind::CustomImap, AuthMethod::Password).id;
@@ -902,10 +1051,13 @@ async fn mail_todos_use_the_configured_model_and_can_retry_a_failed_request() {
     db.upsert_message(mail).unwrap();
     let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = requests.clone();
+    let instructions = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let told = instructions.clone();
     let (url, provider) = provider_server(Some("Bearer fixture-token"), move |method, path, body, _| {
         assert_eq!((method, path), ("POST", "/v1/chat/completions"));
         let data: Value = serde_json::from_slice(body).unwrap();
         assert_eq!(data["model"], "sample-todo-model");
+        told.lock().unwrap().push(data["messages"][0]["content"].as_str().unwrap().to_owned());
         let input: Value = serde_json::from_str(data["messages"][1]["content"].as_str().unwrap()).unwrap();
         assert_eq!(input["sources"], json!([{
             "index": 0, "subject": "Review draft", "body": "Please approve the sample draft by 2026-12-12."
@@ -926,8 +1078,19 @@ async fn mail_todos_use_the_configured_model_and_can_retry_a_failed_request() {
     assert!(extract().await.is_err());
     assert!(db.list_mail_todos(None, None).unwrap().is_empty());
     assert_eq!(extract().await.unwrap().added, 1);
-    assert_eq!(extract().await.unwrap().scanned, 0);
-    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    // Asked again by hand, the mail is read again and the same to-do is not added twice;
+    // the rules the user has written since go along with it.
+    let mut settings = db.get_settings().unwrap();
+    settings.todo_rules = "Only what I must do myself.\nTitles under six words.".into();
+    db.save_settings(&settings).unwrap();
+    let again = extract().await.unwrap();
+    assert_eq!((again.scanned, again.added), (1, 0));
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+    assert_eq!(db.list_mail_todos(None, None).unwrap().len(), 1);
+    let told = instructions.lock().unwrap().clone();
+    assert_eq!(told[1], crate::todos::extraction_prompt(""));
+    assert!(told[2].starts_with(&told[1]), "the built-in rules stay first");
+    assert!(told[2].ends_with("Only what I must do myself.\nTitles under six words."), "{}", told[2]);
     provider.abort();
 }
 
@@ -3164,10 +3327,19 @@ async fn confirmed_reply_marks_the_original_and_syncs_its_imap_flag() {
 }
 
 #[test]
+fn the_menu_bar_bubble_is_shown_once_ever() {
+    let db = Database::open_in_memory().unwrap();
+    assert!(db.take_first_menu_bar_bubble().unwrap());
+    assert!(!db.take_first_menu_bar_bubble().unwrap());
+    assert!(!db.take_first_menu_bar_bubble().unwrap());
+}
+
+#[test]
 fn tray_unread_uses_only_real_inbox_threads() {
     let db = Database::open_in_memory().unwrap();
     db.seed_demo_if_empty().unwrap();
     assert!(!db.has_unread_inbox().unwrap());
+    assert_eq!(db.unread_inbox_count().unwrap(), 0, "the sample mailbox is never counted");
     let a = own_account(&db, "tray", ProviderKind::CustomImap, AuthMethod::Password);
     let inbox = format!("{}:inbox", a.id);
     let mut mail = source(&a.id, &inbox, 1, "new inbox mail");
@@ -3178,11 +3350,18 @@ fn tray_unread_uses_only_real_inbox_threads() {
     spam.is_spam = true;
     db.upsert_message(spam).unwrap();
     assert!(!db.has_unread_inbox().unwrap());
+    assert_eq!(db.unread_inbox_count().unwrap(), 0);
     db.upsert_message(mail.clone()).unwrap();
     assert!(db.has_unread_inbox().unwrap());
+    assert_eq!(db.unread_inbox_count().unwrap(), 1);
+    let mut other = source(&a.id, &inbox, 2, "another conversation");
+    other.remote_uid = Some(9);
+    db.upsert_message(other).unwrap();
+    assert_eq!(db.unread_inbox_count().unwrap(), 2);
     mail.is_unread = false;
     db.upsert_message(mail).unwrap();
-    assert!(!db.has_unread_inbox().unwrap());
+    assert!(db.has_unread_inbox().unwrap());
+    assert_eq!(db.unread_inbox_count().unwrap(), 1);
 }
 
 #[test]

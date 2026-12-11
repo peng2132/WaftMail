@@ -240,6 +240,12 @@ pub struct ThreadSummary {
     pub labels: Vec<String>,
     pub folder_id: String,
     pub security_risk: Option<String>,
+    /// The conversation is waiting for the user's reply (decision model or the user).
+    #[serde(default)]
+    pub needs_reply: bool,
+    /// The category it is filed under, by the decision model, a local rule or the user.
+    #[serde(default)]
+    pub triage_category: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -511,6 +517,10 @@ pub struct AppSettings {
     pub send_delay_seconds: i64,
     #[serde(default = "default_new_mail_notifications")]
     pub new_mail_notifications: bool,
+    /// macOS: a new sign-in code, or a sign-in link from a sender the provider vouches for,
+    /// drops out of the notch at the top of the screen.
+    #[serde(default = "default_sign_in_notch")]
+    pub sign_in_notch: bool,
     pub mark_read_on_open: bool,
     pub archive_after_reply: bool,
     pub confirm_before_trash: bool,
@@ -533,12 +543,19 @@ pub struct AppSettings {
     /// Hide Waft to the notification area (or Dock on macOS) on startup instead of opening the main window.
     #[serde(default)]
     pub start_minimized: bool,
+    /// macOS lightweight mode: Waft sits in the menu bar with its unread count, and its Dock
+    /// icon is there only while a Waft window is on screen. Closing the window keeps it running.
+    #[serde(default)]
+    pub menu_bar_mode: bool,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub account_organization: std::collections::BTreeMap<String, AccountOrganization>,
     #[serde(default)]
     pub auto_extract_todos: bool,
     #[serde(default = "default_todo_scan_hours")]
     pub todo_scan_hours: u32,
+    /// The user's own rules for which to-dos to extract and how to word them.
+    #[serde(default)]
+    pub todo_rules: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -564,6 +581,10 @@ pub fn default_close_to_tray() -> bool {
 }
 
 fn default_new_mail_notifications() -> bool {
+    true
+}
+
+fn default_sign_in_notch() -> bool {
     true
 }
 
@@ -612,6 +633,7 @@ impl Default for AppSettings {
             darken_messages: true,
             send_delay_seconds: 0,
             new_mail_notifications: default_new_mail_notifications(),
+            sign_in_notch: default_sign_in_notch(),
             mark_read_on_open: true,
             archive_after_reply: false,
             confirm_before_trash: false,
@@ -621,9 +643,11 @@ impl Default for AppSettings {
             close_to_tray: default_close_to_tray(),
             launch_at_login: false,
             start_minimized: false,
+            menu_bar_mode: false,
             account_organization: Default::default(),
             auto_extract_todos: false,
             todo_scan_hours: default_todo_scan_hours(),
+            todo_rules: String::new(),
         }
     }
 }
@@ -776,7 +800,7 @@ impl Default for AiConfig {
             enabled: false,
             provider_preset: "deepseek".to_string(),
             base_url: "https://api.deepseek.com/v1".to_string(),
-            model: "deepseek-chat".to_string(),
+            model: "deepseek-flash".to_string(),
             auto_analyze_phishing: false,
             has_api_key: false,
         }
@@ -810,6 +834,14 @@ pub struct AiReplyRequest {
     /// The user's standing preferences for every reply.
     #[serde(default)]
     pub guidance: String,
+    /// Everyone the reply goes to, when it answers the whole conversation.
+    #[serde(default)]
+    pub audience: Vec<String>,
+    /// A version of this reply to redo, and how: "different", "shorter" or "longer".
+    #[serde(default)]
+    pub previous_version: String,
+    #[serde(default)]
+    pub revision: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -824,6 +856,9 @@ pub struct AiReplyResponse {
 #[serde(rename_all = "camelCase")]
 pub struct AiPolishRequest {
     pub subject: String,
+    /// The draft as the editor holds it, so links and formatting can be kept.
+    #[serde(default)]
+    pub draft_html: String,
     pub draft_text: String,
     pub action: String,
     pub custom_instruction: String,
@@ -844,6 +879,9 @@ pub struct AiPolishResponse {
 pub struct AiTestResult {
     pub ok: bool,
     pub message: String,
+    /// What the service itself said, for anyone who wants the specifics.
+    #[serde(default)]
+    pub detail: String,
     pub latency_ms: u64,
 }
 

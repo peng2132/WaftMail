@@ -558,10 +558,16 @@ pub async fn test_connection(cfg: &DecisionConfig, api_key: Option<&str>) -> AiT
         Ok(Some(Answer::Noul(_))) => AiTestResult {
             ok: true,
             message: format!("连接成功（模型：{}）", cfg.model.trim()),
+            detail: String::new(),
             latency_ms,
         },
-        Ok(_) => AiTestResult { ok: false, message: "决策模型没有返回答案".into(), latency_ms },
-        Err(message) => AiTestResult { ok: false, message, latency_ms },
+        Ok(_) => AiTestResult {
+            ok: false,
+            message: "决策模型没有返回答案".into(),
+            detail: String::new(),
+            latency_ms,
+        },
+        Err(message) => AiTestResult { ok: false, message, detail: String::new(), latency_ms },
     }
 }
 
@@ -571,6 +577,8 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 static ASKED_AGAIN: AtomicBool = AtomicBool::new(false);
 static CONFIG_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static BACKFILL: std::sync::Mutex<Option<std::sync::Arc<AtomicBool>>> = std::sync::Mutex::new(None);
+/// The pass that failed last was one over earlier mail; trying again resumes it.
+static RETRY_BACKFILL: AtomicBool = AtomicBool::new(false);
 const BATCH: i64 = 24;
 const SIDE_BY_SIDE: usize = 4;
 
@@ -638,12 +646,95 @@ pub async fn decide_pending(
     Ok(decided)
 }
 
+/// How background sorting went last time, for the settings page. Kept in memory: after a
+/// restart the next pass reports afresh.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DecisionStatus {
+    pub working: bool,
+    /// What stopped the last pass, in words the user can act on. `None` when it went through.
+    pub error: Option<String>,
+    /// The service's own words, for a tooltip.
+    pub detail: Option<String>,
+    pub failed_at: Option<i64>,
+    /// When a pass last went through.
+    pub checked_at: Option<i64>,
+    /// How many messages that pass sorted.
+    pub decided: usize,
+}
+
+static STATUS: std::sync::Mutex<DecisionStatus> = std::sync::Mutex::new(DecisionStatus {
+    working: false,
+    error: None,
+    detail: None,
+    failed_at: None,
+    checked_at: None,
+    decided: 0,
+});
+
+pub fn status() -> DecisionStatus {
+    STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn update_status(app: &tauri::AppHandle, change: impl FnOnce(&mut DecisionStatus)) {
+    use tauri::Emitter;
+    let changed = {
+        let mut status = STATUS.lock().unwrap_or_else(|e| e.into_inner());
+        let before = status.clone();
+        change(&mut status);
+        (*status != before).then(|| status.clone())
+    };
+    if let Some(status) = changed {
+        let _ = app.emit("waftmail://decision-status", status);
+    }
+}
+
+/// Why a pass stopped, said so the user knows what to do about it.
+pub fn explain_failure(error: &str) -> String {
+    let code = error
+        .split_once("错误 (")
+        .and_then(|(_, rest)| rest.get(..3))
+        .and_then(|code| code.parse::<u16>().ok());
+    match code {
+        Some(401 | 403) => "决策模型拒绝了 API 密钥，请更新密钥".into(),
+        Some(402) => "决策模型的额度已用完，请到服务商处充值".into(),
+        Some(429) => "决策模型的请求太频繁或额度不足，稍后会自动再试".into(),
+        Some(404) => "找不到这个决策模型，请检查模型名称和服务地址".into(),
+        Some(400 | 422) => "决策模型不接受这次请求，请检查模型名称和接口类型".into(),
+        Some(code) if code >= 500 => "决策模型服务暂时出错，下次同步时会自动再试".into(),
+        _ if error.contains("没有及时响应") => "决策模型没有及时响应，下次同步时会自动再试".into(),
+        _ if error.contains("无法连接") => "连不上决策模型，请检查网络和服务地址".into(),
+        _ if error.contains("无法解析") => "决策模型的回答格式不对，请检查接口类型".into(),
+        _ if error.contains("服务地址无效") => "决策模型的服务地址无效，请检查后重新填写".into(),
+        _ => "决策模型暂时无法分拣，下次同步时会自动再试".into(),
+    }
+}
+
 pub fn config_changed(app: &tauri::AppHandle, db: &Database) {
+    // A failure from before the change says nothing about the new settings.
+    update_status(app, |status| {
+        status.error = None;
+        status.detail = None;
+        status.failed_at = None;
+    });
     CONFIG_REVISION.fetch_add(1, Ordering::SeqCst);
+    RETRY_BACKFILL.store(false, Ordering::SeqCst);
     if let Some(running) = BACKFILL.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         running.store(false, Ordering::SeqCst);
     }
     schedule(app, db);
+}
+
+/// Tries a stopped pass again now: the one over earlier mail if that is what failed,
+/// otherwise the usual one over new mail.
+pub fn retry(app: &tauri::AppHandle, db: &Database) -> Result<(), String> {
+    use tauri::Emitter;
+    if RETRY_BACKFILL.swap(false, Ordering::SeqCst) && backfill(app, db, Some(true))? {
+        let _ = app.emit("waftmail://decision-backfill", true);
+        return Ok(());
+    }
+    schedule(app, db);
+    Ok(())
 }
 
 /// Returns whether a manual pass is queued or draining its last requests.
@@ -688,6 +779,7 @@ pub fn schedule(app: &tauri::AppHandle, db: &Database) {
                 let key = crate::credentials::load_decision_api_key(&cfg.provider, &cfg.base_url);
                 cfg.has_api_key = key.is_some();
                 if cfg.usable() {
+                    update_status(&app, |status| status.working = true);
                     let since = manual.is_none().then(|| db.decision_auto_since().unwrap_or(i64::MAX));
                     let outcome = decide_pending(
                         &db, &cfg, key.as_deref(), since,
@@ -695,10 +787,34 @@ pub fn schedule(app: &tauri::AppHandle, db: &Database) {
                             && manual.as_ref().is_none_or(|run| run.load(Ordering::SeqCst)),
                         || { let _ = app.emit("waftmail://data-changed", ()); },
                     ).await;
-                    if let Err(error) = outcome {
-                        tracing::warn!("决策模型未能完成判断: {error}");
+                    let now = chrono::Utc::now().timestamp_millis();
+                    match outcome {
+                        Ok(decided) => {
+                            if manual.is_some() {
+                                RETRY_BACKFILL.store(false, Ordering::SeqCst);
+                            }
+                            update_status(&app, |status| {
+                                *status = DecisionStatus { checked_at: Some(now), decided, ..Default::default() };
+                            });
+                        }
+                        Err(error) => {
+                            tracing::warn!("决策模型未能完成判断: {error}");
+                            if manual.is_some() {
+                                RETRY_BACKFILL.store(true, Ordering::SeqCst);
+                            }
+                            update_status(&app, |status| {
+                                status.working = false;
+                                status.error = Some(explain_failure(&error));
+                                status.detail = Some(error.chars().take(300).collect());
+                                status.failed_at = Some(now);
+                            });
+                        }
                     }
+                } else {
+                    update_status(&app, |status| *status = DecisionStatus::default());
                 }
+            } else {
+                update_status(&app, |status| *status = DecisionStatus::default());
             }
             if manual.is_some() {
                 BACKFILL.lock().unwrap_or_else(|e| e.into_inner()).take();

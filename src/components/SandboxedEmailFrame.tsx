@@ -380,41 +380,52 @@ export const SandboxedEmailFrame = memo(function SandboxedEmailFrame({
       let failedCount = 0;
       let firstError: string | null = null;
 
+      const batches: (typeof records)[] = [];
       for (let start = 0; start < records.length; start += batchSize) {
-        if (jobId !== translationJobRef.current) return;
-        const slice = records.slice(start, start + batchSize);
-        try {
-          const res = await api.translateSegments({
-            messageId: messageIdRef.current || "inline-mail",
-            targetLang,
-            segments: slice.map((r) => r.html),
-            forceRefresh,
-          });
-          if (jobId !== translationJobRef.current) return;
-          if (!detectedLanguage && res.detectedLanguage) {
-            detectedLanguage = res.detectedLanguage;
-          }
-          if (res.providerLabel) {
-            resolvedLabel = res.providerLabel;
-          }
-          res.translations.forEach((tr, idx) => {
-            const rec = slice[idx];
-            if (rec && tr && tr.trim().length > 0) {
-              applyTranslatedRecord(doc, rec, tr);
-            }
-          });
-          measureHeight(doc);
-        } catch (err) {
-          if (jobId !== translationJobRef.current) return;
-          failedCount += 1;
-          if (!firstError) firstError = String(err);
-        }
+        batches.push(records.slice(start, start + batchSize));
       }
+      // An AI service answers each batch slowly but takes several at once. Batches are
+      // started in reading order, so the top of the mail still turns over first.
+      const lanes = isLlm ? 3 : 1;
+      let next = 0;
+      const translateNext = async () => {
+        while (next < batches.length) {
+          if (jobId !== translationJobRef.current) return;
+          const slice = batches[next++];
+          try {
+            const res = await api.translateSegments({
+              messageId: messageIdRef.current || "inline-mail",
+              targetLang,
+              segments: slice.map((r) => r.html),
+              forceRefresh,
+            });
+            if (jobId !== translationJobRef.current) return;
+            if (!detectedLanguage && res.detectedLanguage) {
+              detectedLanguage = res.detectedLanguage;
+            }
+            if (res.providerLabel) {
+              resolvedLabel = res.providerLabel;
+            }
+            res.translations.forEach((tr, idx) => {
+              const rec = slice[idx];
+              if (rec && tr && tr.trim().length > 0) {
+                applyTranslatedRecord(doc, rec, tr);
+              }
+            });
+            measureHeight(doc);
+          } catch (err) {
+            if (jobId !== translationJobRef.current) return;
+            failedCount += 1;
+            if (!firstError) firstError = String(err);
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(lanes, batches.length) }, translateNext));
 
       if (jobId !== translationJobRef.current) return;
       recomputeScale(doc);
 
-      if (failedCount > 0 && failedCount === Math.ceil(records.length / batchSize)) {
+      if (failedCount > 0 && failedCount === batches.length) {
         restoreDocumentTranslation(doc);
         recomputeScale(doc);
         onTranslationUpdateRef.current?.({

@@ -531,26 +531,121 @@ body.waftmail-resizing iframe {
   height: 0;
 }
 
-.tiptap.ProseMirror blockquote {
+.tiptap.ProseMirror blockquote,
+.waftmail-ai-preview blockquote {
   border-left: 2.5px solid var(--waftmail-border-strong);
   padding-left: 12px;
   color: var(--waftmail-ink-2);
   margin: 8px 0;
 }
 
-.tiptap.ProseMirror ul {
+.tiptap.ProseMirror ul,
+.waftmail-ai-preview ul {
   list-style: disc;
   padding-left: 20px;
 }
 
-.tiptap.ProseMirror ol {
+.tiptap.ProseMirror ol,
+.waftmail-ai-preview ol {
   list-style: decimal;
   padding-left: 20px;
 }
 
-.tiptap.ProseMirror a {
+.tiptap.ProseMirror a,
+.waftmail-ai-preview a {
   color: var(--waftmail-accent-text);
   text-decoration: underline;
+}
+
+/* AI writing: a light sweep over the status words, a soft caret, placeholder lines. */
+.waftmail-ai-shimmer {
+  background: linear-gradient(
+    100deg,
+    var(--waftmail-ink-3) 0%,
+    var(--waftmail-ink-3) 35%,
+    var(--waftmail-accent-text) 50%,
+    var(--waftmail-ink-3) 65%,
+    var(--waftmail-ink-3) 100%
+  );
+  background-size: 250% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  animation: waftmail-ai-shimmer 1.8s linear infinite;
+}
+
+@keyframes waftmail-ai-shimmer {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: 0% 0;
+  }
+}
+
+.waftmail-ai-breathe {
+  animation: waftmail-ai-breathe 1.6s ease-in-out infinite;
+}
+
+@keyframes waftmail-ai-breathe {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.55;
+    transform: scale(0.88);
+  }
+}
+
+.waftmail-ai-caret {
+  display: inline-block;
+  width: 2px;
+  height: 1.05em;
+  margin-left: 2px;
+  vertical-align: -0.16em;
+  border-radius: 1px;
+  background: var(--waftmail-accent);
+  animation: waftmail-ai-caret 1s ease-in-out infinite;
+}
+
+@keyframes waftmail-ai-caret {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.2;
+  }
+}
+
+.waftmail-ai-skeleton {
+  background: var(--waftmail-wash-strong);
+  animation: waftmail-ai-skeleton 1.4s ease-in-out infinite;
+}
+
+@keyframes waftmail-ai-skeleton {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .waftmail-ai-shimmer {
+    background: none;
+    -webkit-text-fill-color: currentColor;
+    color: var(--waftmail-accent-text);
+  }
+  .waftmail-ai-breathe,
+  .waftmail-ai-caret,
+  .waftmail-ai-skeleton {
+    animation: none;
+  }
 }
 
 /* Welcome scene: the one control on it. Sized in em so it scales with the scene. */

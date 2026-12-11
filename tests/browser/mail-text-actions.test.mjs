@@ -124,7 +124,7 @@ for (const engine of availableEngines()) {
       assert.equal(dragged, passage, JSON.stringify(await read("({active:document.activeElement?.tagName, width:innerWidth, height:innerHeight})")));
       await delay(320);
       assert.ok(!await read("document.querySelector('" + overlay + "')"));
-      assert.deepEqual(await read("qa.requests()"), { translationRequests: [], aiRequests: [], clipboard: [] });
+      assert.deepEqual(await read("qa.requests()"), { translationRequests: [], aiRequests: [], aiCancels: [], aiSetups: [], clipboard: [] });
       await screenshot("00-drag-selection");
 
       const [[x, y]] = await passagePoints();
@@ -217,13 +217,43 @@ for (const engine of availableEngines()) {
       await click(part("ai") + " button", "重试");
       await until(result("对方希望你在周五前确认交付日期。你需要回复具体的交付日期。"));
       assert.deepEqual(await read("qa.requests().aiRequests[2]"), await read("qa.requests().aiRequests[1]"));
+
+      // A refused key is fixed in the card, and the same question is asked again by itself.
+      await run("failAi", "key");
+      await click(part("ai") + " button", "解释这段");
+      await until("document.querySelector('" + part("ai") + " [data-ai-failure=key]')?.innerText.includes('AI 服务不认这个密钥')");
+      await click(part("ai") + " button", "更新密钥");
+      await until("!!document.querySelector('" + part("ai") + " [data-ai-quick-setup]')");
+      await read("(() => {const input=document.querySelector('" + part("ai") + " [data-ai-quick-setup] input[type=password]');" +
+        "Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'sk-new-key');" +
+        "input.dispatchEvent(new Event('input',{bubbles:true}));})()");
+      await click(part("ai") + " [data-ai-quick-setup] button", "连接");
+      await until("qa.requests().aiRequests.length === 5");
+      await until(result("对方希望你在周五前确认交付日期。你需要回复具体的交付日期。"));
+      assert.deepEqual(await read("qa.requests().aiRequests[4]"), await read("qa.requests().aiRequests[3]"));
+      assert.deepEqual(await read("qa.requests().aiSetups.map(({ enabled, apiKey }) => ({ enabled, apiKey }))"), [
+        { enabled: true, apiKey: "sk-new-key" },
+      ]);
+
+      // The answer shows as it is written, and Stop keeps what was written so far.
+      await run("defer");
+      await click(part("ai") + " button", "解释这段");
+      await until("document.querySelector('[data-mail-text-result]')?.textContent === 'Unrelated early words'");
+      await click(part("ai") + " [role=status] button", "停止");
+      await until("qa.requests().aiCancels.length === 1");
+      await until("![...document.querySelectorAll('" + part("ai") + " [role=status]')].some(e => e.innerText.includes('生成中'))");
+      assert.equal(await read("document.querySelector('[data-mail-text-result]')?.textContent"), "Unrelated early words");
+      assert.ok(!await read("!!document.querySelector('" + part("ai") + " [role=alert]')"));
+
       await run("defer");
       await click(part("ai") + " button", "提炼要点");
-      await until("qa.requests().aiRequests.length === 4");
+      await until("qa.requests().aiRequests.length === 7");
       await until("document.querySelector('" + part("ai") + " [role=status]')?.innerText.includes('生成中')");
       await run("readThread", 1);
       await until(frame + "?.dataset.mailSelectionSource === 'message-1'");
       assert.ok(!await read(visible("ai")));
+      // Closing the card stops the answer it was waiting for.
+      await until("qa.requests().aiCancels.length === 2");
       await run("resolve");
       await delay(150);
       assert.ok(!await read("document.body.innerText.includes('Unrelated late response')"));
@@ -256,8 +286,13 @@ for (const engine of availableEngines()) {
       await select();
       await openMenu();
       await click(part("menu") + " button", "问 AI");
-      await until("document.querySelector('" + part("ai") + "')?.innerText.includes('配置 AI')");
-      assert.equal(await read("qa.requests().aiRequests.length"), 4);
+      // AI is set up where it was asked for.
+      await until("!!document.querySelector('" + part("ai") + " [data-ai-quick-setup]')");
+      assert.equal(await read("qa.requests().aiRequests.length"), 7);
+      await click(part("ai") + " [data-ai-quick-setup] button", "连接");
+      await until("[...document.querySelectorAll('" + part("ai") + " button')].some(b => b.textContent.trim() === '解释这段')");
+      assert.equal(await read("qa.requests().aiSetups.at(-1).enabled"), true);
+      assert.equal(await read("qa.requests().aiSetups.at(-1).apiKey"), null);
       await close();
       await clear();
       await until("!document.querySelector('" + overlay + "')");
@@ -289,6 +324,33 @@ for (const engine of availableEngines()) {
         await click(notice + " button", "撤销发送");
         await until("document.body.innerText.includes('邮件已进入投递流程')");
         assert.equal(await read("qa.undoResults().reopenedDrafts.length"), 1);
+      });
+
+      await t.test("an AI reply shows as it is written, can be stopped, and opens whole", async () => {
+        const cancelsBefore = (await read("qa.replies().aiCancels")).length;
+        await run("readThread", 0);
+        await until("!!document.querySelector('button[aria-label=\"AI 智能回复\"]')");
+        await read("document.querySelector('button[aria-label=\"AI 智能回复\"]').click(); void 0");
+        const prompt = "input[placeholder=\"输入你的回复要点…\"]";
+        await until("!!document.querySelector('" + prompt + "')");
+        const ask = (words) => read("(() => {const input=document.querySelector('" + prompt + "');" +
+          "Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input," + JSON.stringify(words) + ");" +
+          "input.dispatchEvent(new Event('input',{bubbles:true}));" +
+          "setTimeout(() => input.form.requestSubmit(), 0);})()");
+        await run("holdNextReply");
+        await ask("告诉她周四交付");
+        await until("document.querySelector('[data-ai-writing]')?.innerText.includes('交付日期')");
+        await click("button", "停止");
+        await until("qa.replies().aiCancels.length === " + (cancelsBefore + 1));
+        await until("!document.querySelector('[data-ai-writing]')");
+        assert.equal(await read("qa.replies().reopenedDrafts.length"), 1);
+
+        await ask("告诉她周四交付");
+        await until("qa.replies().reopenedDrafts.length === 2");
+        const opened = (await read("qa.replies().reopenedDrafts"))[1];
+        assert.equal(opened.subject, "Re: 交付时间确认");
+        assert.ok(opened.htmlBody.includes("交付日期定在周四。"), opened.htmlBody);
+        assert.equal((await read("qa.replies().replyRequests")).length, 2);
       });
       assert.deepEqual(page.getApplicationErrors?.() ?? [], []);
     } finally {

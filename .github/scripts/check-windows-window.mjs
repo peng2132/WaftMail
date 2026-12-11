@@ -12,8 +12,8 @@ const width = Number(widthArg);
 const palette = JSON.parse(readFileSync(new URL("../../src/lib/windowsPalette.json", import.meta.url), "utf8"));
 const surface = "rgb(" + palette[theme].surface.join(", ") + ")";
 
-async function waitFor(read, accept, description) {
-  const deadline = Date.now() + 15_000;
+async function waitFor(read, accept, description, seconds = 15) {
+  const deadline = Date.now() + seconds * 1000;
   let last;
   while (Date.now() < deadline) {
     try {

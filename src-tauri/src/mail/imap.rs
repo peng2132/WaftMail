@@ -865,6 +865,22 @@ fn note_account_name(
     }
 }
 
+/// The original bytes of one letter, as the server stores them, for checking its signatures.
+pub(crate) async fn download_message(
+    cfg: &ServerConfig,
+    email: &str,
+    secret: &str,
+    oauth: bool,
+    folder: &str,
+    epoch: i64,
+    uid: u32,
+) -> Result<Vec<u8>, String> {
+    let mut session = connect_imap(cfg, email, secret, oauth).await?;
+    let res = read_location_bytes(&mut session, folder, epoch, uid).await;
+    close(Some(session)).await;
+    res
+}
+
 pub async fn download_attachment(
     cfg: &ServerConfig,
     email: &str,

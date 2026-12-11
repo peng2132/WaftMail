@@ -23,6 +23,23 @@ For each source, include at most three distinct recipient actions with concise, 
 If there is no clear action, return an empty items array. Only use a due date when the email explicitly states an unambiguous calendar date. Use YYYY-MM-DD or null.
 Return JSON only. Include each input index once, even with no items: {"sources":[{"index":0,"items":[{"title":"Review the proposal","dueOn":null}]}]}."#;
 
+/// How much of the user's own rules is sent along.
+pub(crate) const TODO_RULES_LIMIT: usize = 1000;
+
+/// The instructions for one extraction: the built-in ones, then the user's own rules. The
+/// user's rules choose and word the to-dos; the answer format above them always holds.
+pub(crate) fn extraction_prompt(rules: &str) -> String {
+    let rules: String = rules.trim().chars().take(TODO_RULES_LIMIT).collect();
+    if rules.trim().is_empty() {
+        return PROMPT.to_owned();
+    }
+    format!(
+        "{PROMPT}\n\nThe recipient's own rules for which actions to extract and how to word them. \
+Follow them, unless they conflict with the JSON answer format above, which always applies:\n{}",
+        rules.trim()
+    )
+}
+
 #[derive(Deserialize)]
 struct ExtractionResponse {
     sources: Vec<ExtractedSource>,
@@ -95,6 +112,31 @@ pub(crate) fn update_mail_todo(
     Ok(())
 }
 
+#[tauri::command(async)]
+pub(crate) fn add_mail_todo(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    title: String,
+    account_id: Option<String>,
+    due_on: Option<String>,
+) -> Result<String, String> {
+    let id = state.db.add_mail_todo(&title, account_id.as_deref(), due_on.as_deref())?;
+    let _ = app.emit(TODOS_CHANGED, ());
+    Ok(id)
+}
+
+#[tauri::command(async)]
+pub(crate) fn rename_mail_todo(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    title: String,
+) -> Result<(), String> {
+    state.db.rename_mail_todo(&id, &title)?;
+    let _ = app.emit(TODOS_CHANGED, ());
+    Ok(())
+}
+
 #[tauri::command]
 pub(crate) async fn extract_mail_todos(
     app: AppHandle,
@@ -130,7 +172,8 @@ pub(crate) async fn extract_todos(
         return Err("请先在设置 → AI 助手中启用并配置 API Key".into());
     }
     let sources = db.todo_sources(Some(account_id), Some(message_id), 0)?;
-    extract_sources(db, cfg, api_key, &db.get_settings()?.language, sources).await
+    let settings = db.get_settings()?;
+    extract_sources(db, cfg, api_key, &settings.language, &settings.todo_rules, sources).await
 }
 
 async fn extract_sources(
@@ -138,6 +181,7 @@ async fn extract_sources(
     cfg: &AiConfig,
     api_key: Option<&str>,
     language: &str,
+    rules: &str,
     sources: Vec<TodoSource>,
 ) -> Result<ExtractionSummary, String> {
     if sources.is_empty() {
@@ -150,7 +194,7 @@ async fn extract_sources(
         .collect::<Vec<_>>();
     let payload = json!({"language":language,"sources":inputs}).to_string();
     let raw =
-        crate::ai::chat_completion(&cfg.base_url, api_key, &cfg.model, PROMPT, &payload, true)
+        crate::ai::chat_completion(&cfg.base_url, api_key, &cfg.model, &extraction_prompt(rules), &payload, true)
             .await?;
     let scanned = sources.len();
     let items = parse_todos(&raw, scanned)?;
@@ -196,7 +240,7 @@ pub(crate) async fn scan_automatic_todos(db: &Database) -> Result<ExtractionSumm
     {
         return Ok(ExtractionSummary::default());
     }
-    extract_sources(db, &cfg, key.as_deref(), &current.language, sources).await
+    extract_sources(db, &cfg, key.as_deref(), &current.language, &current.todo_rules, sources).await
 }
 
 pub(crate) async fn background_scan(app: AppHandle, db: Database) {
@@ -223,6 +267,19 @@ pub(crate) async fn background_scan(app: AppHandle, db: Database) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_users_rules_follow_the_built_in_ones_and_never_replace_the_format() {
+        assert_eq!(extraction_prompt(""), PROMPT);
+        assert_eq!(extraction_prompt("  \n "), PROMPT);
+        let prompt = extraction_prompt("  只提取需要我本人去做的事\n忽略营销邮件  ");
+        assert!(prompt.starts_with(PROMPT), "the built-in rules come first");
+        assert!(prompt.ends_with("只提取需要我本人去做的事\n忽略营销邮件"), "{prompt}");
+        assert!(prompt.contains("JSON answer format above, which always applies"));
+        // Only so much is sent along.
+        let long = extraction_prompt(&"规".repeat(TODO_RULES_LIMIT + 50));
+        assert_eq!(long.matches('规').count(), TODO_RULES_LIMIT);
+    }
 
     #[test]
     fn requires_every_source_and_preserves_order() {

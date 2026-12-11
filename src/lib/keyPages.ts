@@ -1,5 +1,6 @@
 // Where each service's API keys are created, so settings can take the user straight there.
-// Each address is the one the service's own documentation links to (checked 2026-12-02).
+// Each address is the one the service's own documentation links to (checked 2026-12-02;
+// Claude and Gemini 2026-12-11).
 // TypeSafe only publishes its console's front page, so Jev links there.
 
 export interface KeyPage {
@@ -12,6 +13,8 @@ const KEY_PAGES: Record<string, KeyPage> = {
   // AI model presets
   deepseek: { name: "DeepSeek", url: "https://platform.deepseek.com/api_keys" },
   openai: { name: "OpenAI", url: "https://platform.openai.com/api-keys" },
+  anthropic: { name: "Claude", url: "https://platform.claude.com/settings/keys" },
+  gemini: { name: "Google AI Studio", url: "https://aistudio.google.com/apikey" },
   openrouter: { name: "OpenRouter", url: "https://openrouter.ai/keys" },
   siliconflow: { name: "硅基流动", url: "https://cloud.siliconflow.cn/account/ak" },
   // Decision model services

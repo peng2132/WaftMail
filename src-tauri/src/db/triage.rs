@@ -118,7 +118,8 @@ impl Database {
                  LEFT JOIN gmail_message_bodies g ON g.id=b.shared_body_id
                  LEFT JOIN message_triage t ON t.message_id=m.id
                  JOIN accounts a ON a.id=m.account_id
-                 WHERE (t.message_id IS NULL OR t.body_version IS NOT COALESCE(b.body_version,0))
+                 WHERE (t.message_id IS NULL
+                        OR (t.source IS NOT 'user' AND t.body_version IS NOT COALESCE(b.body_version,0)))
                    AND COALESCE(b.evicted,0)=0
                    AND (?3 IS NULL OR (a.provider!='demo'
                         AND a.decision_baseline_at IS NOT NULL
@@ -170,12 +171,13 @@ impl Database {
             .map(|signals| serde_json::to_string(&signals))
             .transpose()
             .map_err(|e| e.to_string())?;
-        tx.execute(
+        let written = tx.execute(
             "INSERT INTO message_triage(message_id,body_version,source,category,category_p,reply_p,phishing_json,decided_at)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
              ON CONFLICT(message_id) DO UPDATE SET body_version=excluded.body_version,
                source=excluded.source, category=excluded.category, category_p=excluded.category_p,
-               reply_p=excluded.reply_p, phishing_json=excluded.phishing_json, decided_at=excluded.decided_at",
+               reply_p=excluded.reply_p, phishing_json=excluded.phishing_json, decided_at=excluded.decided_at
+             WHERE message_triage.source IS NOT 'user'",
             params![
                 source.message_id,
                 source.body_version,
@@ -188,7 +190,56 @@ impl Database {
             ],
         )
         .map_err(|e| e.to_string())?;
+        if written == 0 {
+            return Ok(false);
+        }
         refresh_thread_triage(&tx, &source.thread_id)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    /// Files a conversation the way the user says: under `category`, and as needing a reply
+    /// or not. The correction is kept on its latest incoming message and the decision model
+    /// does not overwrite it. `None` leaves that part as it is. Returns whether anything
+    /// was stored (a conversation with no incoming mail has nothing to file).
+    pub fn set_thread_triage(
+        &self,
+        thread_id: &str,
+        category: Option<&str>,
+        needs_reply: Option<bool>,
+    ) -> Result<bool, String> {
+        if category.is_some_and(|c| !CATEGORIES.contains(&c)) {
+            return Err("未知的邮件分类".into());
+        }
+        let guard = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = guard.unchecked_transaction().map_err(|e| e.to_string())?;
+        let latest: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT m.id, COALESCE(b.body_version,0) FROM messages m
+                 LEFT JOIN message_bodies b ON b.message_id=m.id
+                 WHERE m.thread_id=?1 AND m.is_sent=0 AND m.is_draft=0 AND m.is_spam=0 AND m.is_trash=0
+                 ORDER BY m.date DESC, m.rowid DESC LIMIT 1",
+                [thread_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some((message_id, body_version)) = latest else {
+            return Ok(false);
+        };
+        let reply_p = needs_reply.map(|yes| if yes { 1.0 } else { 0.0 });
+        tx.execute(
+            "INSERT INTO message_triage(message_id,body_version,source,category,category_p,reply_p,phishing_json,decided_at)
+             VALUES (?1,?2,'user',?3,CASE WHEN ?3 IS NULL THEN NULL ELSE 1.0 END,?4,NULL,?5)
+             ON CONFLICT(message_id) DO UPDATE SET source='user',
+               category=COALESCE(?3, message_triage.category),
+               category_p=CASE WHEN ?3 IS NULL THEN message_triage.category_p ELSE 1.0 END,
+               reply_p=CASE WHEN ?4 IS NULL THEN message_triage.reply_p ELSE ?4 END,
+               decided_at=excluded.decided_at",
+            params![message_id, body_version, category, reply_p, chrono::Utc::now().timestamp_millis()],
+        )
+        .map_err(|e| e.to_string())?;
+        refresh_thread_triage(&tx, thread_id)?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(true)
     }

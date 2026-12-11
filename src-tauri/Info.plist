@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Waft 会连接你在设置中填写的局域网设备，例如 NAS 上的 WebDAV 同步文件夹。Waft connects to devices on your network that you add in Settings, such as a WebDAV folder on your NAS.</string>
+</dict>
+</plist>

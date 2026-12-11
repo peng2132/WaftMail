@@ -62,6 +62,7 @@ fn setup_db() -> (Database, Connection) {
         username: "fixture".into(),
         vault_id: Uuid::new_v4().to_string(),
         verified_writes: true,
+        certificate: None,
     };
     let mut stored = super::super::Stored {
         connection: connection.clone(),
@@ -228,6 +229,7 @@ async fn webdav_credential_file_only_stores_selected_ciphertext_and_refuses_stal
         username: "fixture".into(),
         vault_id: Uuid::new_v4().to_string(),
         verified_writes: true,
+        certificate: None,
     };
     let service = Service {
         connection,
@@ -301,6 +303,7 @@ async fn webdav_backup_recovers_or_withdraws_after_lost_writes_and_local_commit_
                 username: "fixture".into(),
                 vault_id: Uuid::new_v4().to_string(),
                 verified_writes: true,
+                certificate: None,
             };
             let dav = if nutstore {
                 fixture.lock().unwrap().nutstore = true;

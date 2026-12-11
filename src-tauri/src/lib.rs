@@ -25,8 +25,12 @@ mod reliability_tests;
 pub mod security;
 pub mod translate;
 mod tray;
+mod menu_bar;
+mod local_network;
 mod todos;
 mod mail_notifications;
+mod sign_in;
+mod sign_in_notch;
 mod main_window;
 #[cfg(target_os = "windows")]
 mod windows_appearance;
@@ -352,6 +356,10 @@ pub fn run() {
             tray::create(app.handle(), &saved_settings.language);
             #[cfg(not(target_os = "macos"))]
             tray::track_unread(app.handle(), &db);
+            #[cfg(target_os = "macos")]
+            menu_bar::setup(app.handle(), &db, &saved_settings);
+            #[cfg(target_os = "macos")]
+            local_network::setup(app.handle());
 
             if saved_settings.launch_at_login {
                 if let Err(err) = autostart::apply(app.handle(), true, saved_settings.start_minimized) {
@@ -367,12 +375,17 @@ pub fn run() {
                         main_window::remember_frame(app.handle());
                         let _ = window.hide();
                         main_window::hidden(app.handle());
+                        #[cfg(target_os = "macos")]
+                        menu_bar::window_hidden(app.handle());
                     }
                     Some(window) => {
                         let _ = window.show();
                         let _ = window.minimize();
                     }
-                    None if way_back => {}
+                    None if way_back => {
+                        #[cfg(target_os = "macos")]
+                        menu_bar::window_hidden(app.handle());
+                    }
                     None => {
                         let _ = main_window::open(app.handle(), main_window::Then::Minimize);
                     }
@@ -384,6 +397,8 @@ pub fn run() {
             }
 
             tauri::async_runtime::spawn(mail::sync::background_sync(app.handle().clone(), db.clone()));
+            #[cfg(all(debug_assertions, target_os = "macos"))]
+            sign_in_notch::deliver_test_letters(app.handle().clone(), db.clone());
             tauri::async_runtime::spawn(todos::background_scan(app.handle().clone(), db.clone()));
             app.manage(account_sync::WebDavSync::default());
             tauri::async_runtime::spawn(account_sync::background(app.handle().clone(), db.clone()));
@@ -418,6 +433,8 @@ pub fn run() {
             account_sync::preview_webdav_sync,
             account_sync::confirm_webdav_sync,
             account_sync::cancel_webdav_preview,
+            account_sync::inspect_webdav_certificate,
+            local_network::open_local_network_settings,
             account_sync::sync_webdav_accounts,
             account_sync::disconnect_webdav,
             account_sync::vault::webdav_credentials_status,
@@ -444,6 +461,9 @@ pub fn run() {
             commands::test_decision_connection,
             commands::decision_check_draft,
             commands::get_message_triage,
+            commands::get_decision_status,
+            commands::decision_retry,
+            commands::set_thread_triage,
             commands::get_triage_counts,
             commands::list_provider_presets,
             commands::discover_email_autoconfig,
@@ -499,11 +519,14 @@ pub fn run() {
             todos::list_mail_todos,
             todos::extract_mail_todos,
             todos::update_mail_todo,
+            todos::add_mail_todo,
+            todos::rename_mail_todo,
             commands::save_ai_config,
             commands::test_ai_connection,
             commands::ai_generate_reply,
             commands::ai_ask_mail_selection,
             commands::ai_polish_draft,
+            commands::ai_cancel,
             commands::get_translation_config,
             commands::save_translation_config,
             commands::test_translation_config,
@@ -522,6 +545,7 @@ pub fn run() {
             commands::unsubscribe_message,
             commands::export_message_eml,
             commands::get_message_raw_source,
+            menu_bar::menu_bar_icon_in_view,
         ])
         .build(context)
         .expect("error while running Waft")

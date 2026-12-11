@@ -84,6 +84,7 @@ const profileUpdates: unknown[] = [];
 const mutations: unknown[] = [];
 const removed = new Set<string>();
 const webdavCalls: string[] = [];
+const NAS_FINGERPRINT = "7a5b58603c4383e2809344d54554b64a69b221bb1e6d853b516034fa4dac08de";
 const externalUrls: string[] = [];
 let webdav: WebDavStatus = { url: null, accountCount: 0, lastSyncedAt: null, issue: null };
 const credentialCalls: string[] = [];
@@ -186,8 +187,27 @@ export function mount() {
       case "webdav_status": return webdav;
       case "preview_webdav_sync":
         webdavCalls.push("preview");
+        // A NAS on the home network: macOS refuses local network access after asking.
+        if (args.request?.url.startsWith("https://192.168.1.20")) {
+          void emit("waftmail://local-network-waiting", true);
+          return new Promise((_, reject) => setTimeout(() => {
+            void emit("waftmail://local-network-waiting", false);
+            reject(new Error("macOS 未允许 Waft 访问本地网络。请在“隐私与安全性 › 本地网络”中打开 Waft"));
+          }, 700));
+        }
+        // A NAS with a certificate it made itself.
+        if (args.request?.url.startsWith("https://192.168.1.10")) {
+          if (args.request.certificate !== NAS_FINGERPRINT) throw new Error("这台设备使用自己签发的证书，需要确认后才能连接");
+          webdavCalls.push("trusted:" + args.request.certificate.slice(0, 8));
+        }
         if (args.request?.passphrase !== "fixture correct sync phrase") throw new Error("同步密码错误或 WebDAV 文件已损坏");
         return importPreview;
+      case "inspect_webdav_certificate":
+        webdavCalls.push("inspect");
+        return { host: "192.168.1.10", fingerprint: NAS_FINGERPRINT, name: "DiskStation", expires: Date.UTC(2036, 11, 8) };
+      case "open_local_network_settings":
+        webdavCalls.push("local-network-settings");
+        return null;
       case "confirm_webdav_sync":
         webdavCalls.push("confirmed:" + args.token + ":" + (args.choices?.work ?? ""));
         if (args.token === "setup") {
@@ -349,6 +369,20 @@ export function clickTodo(title: string) {
 
 export const openAccounts = () => useWaftmailStore.getState().setSettingsOpen(true, "accounts");
 export const openGeneral = () => useWaftmailStore.getState().setSettingsOpen(true, "general");
+export const openAiReplySettings = () => useWaftmailStore.getState().setSettingsOpen(true, "aiReply");
+
+export function writeTodoRules(value: string) {
+  const box = document.querySelector<HTMLTextAreaElement>("[data-todo-rules]")!;
+  Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(box, value);
+  box.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+export function clickRuleExample(text: string) {
+  const chip = [...document.querySelectorAll<HTMLButtonElement>("[data-todo-rule-example]")]
+    .find((item) => item.textContent?.trim() === text);
+  if (!chip) throw new Error("Missing rule example " + text);
+  chip.click();
+}
 export const selectThread = (id: string) => useWaftmailStore.getState().selectThread(id);
 export const confirmTrash = (confirmBeforeTrash: boolean) => useWaftmailStore.getState().updateSettings({ confirmBeforeTrash });
 export const darkMode = () => useWaftmailStore.getState().updateSettings({ theme: "dark" });

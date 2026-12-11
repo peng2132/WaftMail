@@ -610,6 +610,7 @@ async fn sync_locked(app: &AppHandle, db: &Database, account_id: &str) -> Result
             done = &mut work => break done,
             _ = tick.tick() => {
                 emit_data_changes(app, db);
+                crate::sign_in_notch::present(app, db);
                 if !notified {
                     notified = crate::mail_notifications::announce(app, db);
                 }
@@ -655,6 +656,7 @@ async fn sync_locked(app: &AppHandle, db: &Database, account_id: &str) -> Result
     };
     // Publish unannounced commits even if the provider failed partway through the sync.
     emit_data_changes(app, db);
+    crate::sign_in_notch::present(app, db);
     if !notified {
         crate::mail_notifications::announce(app, db);
     }

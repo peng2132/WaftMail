@@ -28,6 +28,7 @@ import {
   ListTodo,
   FolderInput,
   CheckCheck,
+  Tags,
 } from "lucide-react";
 import { toast } from "sonner";
 import { useWaftmailSelect, useWaftmailStore } from "@/store/useWaftmailStore";
@@ -36,7 +37,8 @@ import { DELETE_KEY } from "@/components/KeyCap";
 import { AnimatedNumber } from "@/components/motion/AnimatedNumber";
 import { MailListError } from "@/components/MailListError";
 import { TriageChips } from "@/components/TriageChips";
-import { effectiveTriageFilter } from "@/lib/triage";
+import { TRIAGE_CATEGORIES, effectiveTriageFilter, triageFiltersOffered } from "@/lib/triage";
+import { ReplyBadge } from "@/components/TriageTag";
 import { AccountPasswordForm } from "@/components/AccountPasswordForm";
 import { CustomSnoozeDialog } from "@/components/CustomSnoozeDialog";
 import { SNOOZE_ICONS, SnoozePopover } from "@/components/SnoozePopover";
@@ -179,6 +181,8 @@ interface ThreadRowProps {
   now: number;
   /** The folder view the row is listed in: it decides what the delete control does. */
   folderRole: string;
+  /** The decision model sorts this list, so mail waiting for a reply is marked. */
+  replyBadges: boolean;
 }
 
 const ThreadRow = memo(function ThreadRow({
@@ -192,6 +196,7 @@ const ThreadRow = memo(function ThreadRow({
   showBottomDivider,
   now,
   folderRole,
+  replyBadges,
 }: ThreadRowProps) {
   useUiLanguage();
   const sender = t.participants[0] ?? { name: uiText("未知发件人"), email: "" };
@@ -374,15 +379,20 @@ const ThreadRow = memo(function ThreadRow({
 
           {!isCompact ? (
             <>
-              <div
-                className={cn(
-                  "truncate text-[12.5px] mt-0.5",
-                  t.isUnread
-                    ? "font-medium text-[var(--waftmail-ink)]"
-                    : "font-normal text-[var(--waftmail-ink-2)]"
-                )}
-              >
-                {t.subject || uiText("(无主题)")}
+              <div className="mt-0.5 flex min-w-0 items-center gap-1.5">
+                <AnimatePresence initial={false}>
+                  {replyBadges && t.needsReply && <ReplyBadge key="reply" />}
+                </AnimatePresence>
+                <span
+                  className={cn(
+                    "truncate text-[12.5px]",
+                    t.isUnread
+                      ? "font-medium text-[var(--waftmail-ink)]"
+                      : "font-normal text-[var(--waftmail-ink-2)]"
+                  )}
+                >
+                  {t.subject || uiText("(无主题)")}
+                </span>
               </div>
               <div className="truncate text-[11.5px] text-[var(--waftmail-ink-3)] mt-0.5 leading-snug">
                 {t.snippet}
@@ -390,6 +400,9 @@ const ThreadRow = memo(function ThreadRow({
             </>
           ) : (
             <div className="truncate text-[11.5px] text-[var(--waftmail-ink-3)] mt-0.5">
+              <AnimatePresence initial={false}>
+                {replyBadges && t.needsReply && <ReplyBadge key="reply" className="mr-1.5 align-[1px]" />}
+              </AnimatePresence>
               <span className="text-[var(--waftmail-ink-2)] font-medium">
                 {t.subject}
               </span>
@@ -464,12 +477,18 @@ function ThreadMenuItems({ thread: t, ids, onCustomSnooze }: {
   thread: ThreadSummary; ids: string[]; onCustomSnooze: (ids: string[]) => void;
 }) {
   useUiLanguage();
-  const { mutateThreads, openReply, openMovePicker, threads, activeFolderRole } = useWaftmailStore.getState();
+  const { mutateThreads, openReply, openMovePicker, threads, activeFolderRole, decisionConfig, fileThreads } =
+    useWaftmailStore.getState();
   const multi = ids.length > 1;
   const members = multi ? threadsInListOrder(threads, ids) : [t];
   const anyUnread = members.some((x) => x.isUnread);
   const allStarred = members.length > 0 && members.every((x) => x.isStarred);
   const removal = deleteEntry(members.length > 0 && members.every((x) => x.isTrash), activeFolderRole, members.map((x) => x.isDraft));
+  const filing = triageFiltersOffered(decisionConfig, activeFolderRole);
+  const allNeedReply = members.length > 0 && members.every((x) => x.needsReply);
+  const sameCategory = members.every((x) => x.triageCategory === members[0]?.triageCategory)
+    ? members[0]?.triageCategory
+    : undefined;
   return (
     <>
       {multi ? (
@@ -558,6 +577,49 @@ function ThreadMenuItems({ thread: t, ids, onCustomSnooze }: {
           </ContextMenu.SubContent>
         </ContextMenu.Portal>
       </ContextMenu.Sub>
+      {(filing.reply || filing.categories) && (
+        <ContextMenu.Sub>
+          <ContextMenu.SubTrigger className="flex items-center justify-between rounded-lg px-2.5 py-1.5 text-[var(--waftmail-ink)] data-[highlighted]:bg-[var(--waftmail-wash)] data-[state=open]:bg-[var(--waftmail-wash)] outline-none cursor-default">
+            <span className="flex items-center gap-2">
+              <Tags className="w-3.5 h-3.5 text-[var(--waftmail-ink-2)]" />
+              <span>{uiText("分类")}</span>
+            </span>
+            <ChevronRight className="w-3 h-3 text-[var(--waftmail-ink-3)]" />
+          </ContextMenu.SubTrigger>
+          <ContextMenu.Portal>
+            <ContextMenu.SubContent
+              sideOffset={4}
+              data-triage-menu
+              className="waftmail-context-content z-[220] min-w-44 rounded-xl border border-[var(--waftmail-border-strong)] bg-[var(--waftmail-surface-elevated)] p-1 shadow-[var(--waftmail-modal-shadow)] text-[12.5px]"
+            >
+              {filing.reply && (
+                <ContextMenu.CheckboxItem
+                  checked={allNeedReply}
+                  onCheckedChange={(checked) => void fileThreads(ids, { needsReply: checked })}
+                  className={MENU_ITEM}
+                >
+                  <Check className={cn("w-3.5 h-3.5 shrink-0", allNeedReply ? "opacity-100" : "opacity-0")} />
+                  <span>{uiText("待回复")}</span>
+                </ContextMenu.CheckboxItem>
+              )}
+              {filing.reply && filing.categories && (
+                <ContextMenu.Separator className="my-1 h-px bg-[var(--waftmail-border-subtle)]" />
+              )}
+              {filing.categories &&
+                TRIAGE_CATEGORIES.map((item) => (
+                  <ContextMenu.Item
+                    key={item.id}
+                    onSelect={() => void fileThreads(ids, { category: item.id })}
+                    className={MENU_ITEM}
+                  >
+                    <Check className={cn("w-3.5 h-3.5 shrink-0", sameCategory === item.id ? "opacity-100" : "opacity-0")} />
+                    <span>{uiText(item.label)}</span>
+                  </ContextMenu.Item>
+                ))}
+            </ContextMenu.SubContent>
+          </ContextMenu.Portal>
+        </ContextMenu.Sub>
+      )}
       <ContextMenu.Item
         onSelect={() => openMovePicker(ids)}
         className={MENU_ITEM_KEYED}
@@ -740,6 +802,7 @@ export const MessageList = memo(function MessageList() {
   const isDark = resolvedTheme === "dark";
   // What the decision model concluded can narrow the inbox as well (see TriageChips).
   const triageActive = effectiveTriageFilter(decisionConfig, activeFolderRole, triageFilter) !== null;
+  const replyBadges = triageFiltersOffered(decisionConfig, activeFolderRole).reply;
   const filtersActive = onlyUnread || hasAttachment || triageActive;
 
   // The virtualizer lays every row out again whenever this function is a new one, so it
@@ -1298,6 +1361,7 @@ export const MessageList = memo(function MessageList() {
                       }
                       now={now}
                       folderRole={activeFolderRole}
+                      replyBadges={replyBadges}
                     />
                   );
                 })}

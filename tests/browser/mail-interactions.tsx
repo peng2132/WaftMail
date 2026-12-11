@@ -1,4 +1,6 @@
 import * as Tooltip from "@radix-ui/react-tooltip";
+import type { Channel } from "@tauri-apps/api/core";
+import { emit } from "@tauri-apps/api/event";
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { createRoot, type Root } from "react-dom/client";
 import { flushSync } from "react-dom";
@@ -10,12 +12,17 @@ import { applyUiLanguage } from "@/i18n";
 import type { UiLanguage } from "@/i18n/languages";
 import { replyFields } from "@/lib/reply";
 import { useWaftmailStore } from "@/store/useWaftmailStore";
-import type { ComposeDraft, MessageDetail, ProviderPreset } from "@/types/mail";
+import type {
+  AiConfig, AiPolishRequest, AiReplyRequest, ComposeDraft, DecisionStatus, MessageDetail, ProviderPreset, SaveAiConfigRequest,
+} from "@/types/mail";
 
 const account = { id: "demo", displayName: "Example", email: "sender@example.test", provider: "demo" };
 const preset = { id: "customImap", name: "自定义邮箱", authMethod: "password",
   imapHost: "imap.example.test", imapPort: 993, smtpHost: "smtp.example.test", smtpPort: 465,
   imapTls: true, smtpTls: "tls", accentColor: "#2563eb" } as ProviderPreset;
+const qqPreset = { id: "qq", name: "QQ 邮箱 / Foxmail", authMethod: "password", authHint: "Fixture QQ hint",
+  imapHost: "imap.qq.com", imapPort: 993, smtpHost: "smtp.qq.com", smtpPort: 465,
+  imapTls: true, smtpTls: "tls", needsImapId: false, accentColor: "#1677ff" } as ProviderPreset;
 const baseDraft: ComposeDraft = { accountId: "demo", mode: "new", to: [], cc: [], bcc: [], subject: "", htmlBody: "<p>请查阅附件。</p>", attachments: [] };
 const originalReplyMessage: MessageDetail = {
   id: "orig-1",
@@ -56,6 +63,65 @@ export const pickedTimes = () => reminders;
 export const accountsSubmitted = () => accountRequests;
 export const stagedImages = () => pastedFiles;
 
+// AI polish: set up from the drawer, an answer that streams until it is finished or stopped.
+let aiFixture: AiConfig | null = null;
+const polishRequests: AiPolishRequest[] = [];
+const aiCancelled: string[] = [];
+let finishing: (() => void) | undefined;
+let stopping: (() => void) | undefined;
+const POLISHED =
+  '<p>请查看<a href="https://example.test/plan">方案</a>，<strong>周五</strong>前回复。</p>' +
+  '<img src="https://tracker.example.test/x.gif" onerror="window.__polishRan=1">' +
+  '<p><a href="javascript:window.__polishRan=1">点这里</a></p>';
+export const polishFixture = () => ({ polishRequests, aiCancelled, aiFixture });
+export const finishPolish = () => { finishing?.(); finishing = undefined; };
+export function openPolishFixture() {
+  open("compose", "zh-CN", {
+    ...baseDraft,
+    subject: "方案确认",
+    htmlBody: '<p>请看下<a href="https://example.test/plan">方案</a>，<strong>周五</strong>前回我。</p>',
+  });
+}
+
+// An AI reply opened in the compose window, written again from there.
+const redoRequests: AiReplyRequest[] = [];
+let redoFinishing: (() => void) | undefined;
+let aiAtStart: AiConfig | null = null;
+const REDONE = "<p>林老师，您好！</p><p>报价已核对无误，下周一前发合同。</p>";
+export const redoFixture = () => ({ redoRequests, aiCancelled });
+export const finishRedo = () => { redoFinishing?.(); redoFinishing = undefined; };
+export function openAiDraftFixture() {
+  aiAtStart = {
+    enabled: true, providerPreset: "custom", baseUrl: "https://ai.example.test",
+    model: "sample", autoAnalyzePhishing: false, hasApiKey: true,
+  };
+  redoRequests.length = 0;
+  const aiReply: AiReplyRequest = { threadId: "thread-orig-1", intent: "confirm", tone: "formal", customInstruction: "" };
+  open("compose", "zh-CN", {
+    ...replyFields(originalReplyMessage, "reply", account.email, { includeQuote: false }),
+    cc: [], bcc: [], attachments: [], quotedReply: null,
+    htmlBody: "<p>林老师，您好！</p><p>报价单我已经逐项核对过了，价格和数量都没有问题。我们这边可以按这个报价推进，下周一前把合同发给您。</p>",
+    aiReply,
+  });
+}
+
+// The decision model has stopped; settings says why and offers to try again.
+let statusAtStart: DecisionStatus = { working: false, decided: 0 };
+let decisionAtStart: Record<string, unknown> = {};
+const retries: number[] = [];
+export const decisionRetries = () => retries.length;
+export function openDecisionFailure() {
+  decisionAtStart = { enabled: true, hasApiKey: true };
+  statusAtStart = {
+    working: false, error: "决策模型拒绝了 API 密钥，请更新密钥", detail: "HTTP 401: invalid key",
+    failedAt: Date.now() - 60_000, decided: 0,
+  };
+  retries.length = 0;
+  open("decision");
+}
+export const decisionRecovered = (decided: number) =>
+  emit("waftmail://decision-status", { working: false, checkedAt: Date.now(), decided });
+
 export function open(
   view: "compose" | "snooze" | "account" | "decision",
   language: UiLanguage = "zh-CN",
@@ -69,10 +135,17 @@ export function open(
   decisions.length = 0;
   backfills.length = 0;
   pastedFiles.length = 0;
+  aiFixture = aiAtStart;
+  aiAtStart = null;
+  polishRequests.length = aiCancelled.length = 0;
   let decision = {
     enabled: false, provider: "jev", baseUrl: "https://decision.example.test", model: "synthetic",
     protocol: "systemone", reply: true, categories: true, sendCheck: true, phishing: true, hasApiKey: false,
+    ...decisionAtStart,
   };
+  let decisionStatus = statusAtStart;
+  decisionAtStart = {};
+  statusAtStart = { working: false, decided: 0 };
   let backfill = false;
   applyUiLanguage(language);
   mockWindows(view === "compose" ? "compose-fixture" : "main");
@@ -148,13 +221,56 @@ export function open(
         }
         return backfill;
       }
+      case "get_ai_config": return aiFixture;
+      case "get_decision_status": return decisionStatus;
+      case "decision_retry":
+        retries.push(Date.now());
+        decisionStatus = { ...decisionStatus, working: true };
+        void emit("waftmail://decision-status", decisionStatus);
+        return null;
+      case "ai_generate_reply": {
+        const { req, onEvent } = args as { req: AiReplyRequest; onEvent: Channel<{ delta: string }> };
+        redoRequests.push(req);
+        onEvent.onmessage({ delta: "林老师，您好！\n\n报价已核对" });
+        return new Promise((resolve, reject) => {
+          redoFinishing = () => resolve({
+            subject: "Re: 项目报价核对", htmlBody: REDONE, textBody: "林老师，您好！\n\n报价已核对无误，下周一前发合同。",
+          });
+          stopping = () => reject({ kind: "cancelled", message: "已停止", detail: "" });
+        });
+      }
+      case "test_ai_connection": return { ok: true, message: "连接成功（模型：sample）", detail: "", latencyMs: 3 };
+      case "save_ai_config": {
+        const { req } = args as { req: SaveAiConfigRequest };
+        const { apiKey: _key, ...kept } = req;
+        aiFixture = { ...kept, hasApiKey: true };
+        return aiFixture;
+      }
+      case "ai_polish_draft": {
+        const { req, onEvent } = args as { req: AiPolishRequest; onEvent: Channel<{ delta: string }> };
+        polishRequests.push(req);
+        // What the model has written so far, a link cut off partway.
+        onEvent.onmessage({ delta: '<p>请查看<a href="https://exa' });
+        onEvent.onmessage({ delta: 'mple.test/plan">方案</a>，' });
+        return new Promise((resolve, reject) => {
+          finishing = () => resolve({
+            revisedSubject: null, revisedHtml: POLISHED, revisedText: "请查看方案，周五前回复。", changeSummary: "更简洁",
+          });
+          stopping = () => reject({ kind: "cancelled", message: "已停止", detail: "" });
+        });
+      }
+      case "ai_cancel":
+        aiCancelled.push((args as { requestId: string }).requestId);
+        stopping?.();
+        stopping = undefined;
+        return true;
       case "add_password_account": accountRequests.push({ command, args }); return account;
       case "list_folders":
       case "list_threads": return [];
       default: return null;
     }
   }, { shouldMockEvents: true });
-  useWaftmailStore.setState({ presets: [preset], addAccountOpen: view === "account" });
+  useWaftmailStore.setState({ presets: [preset, qqPreset], addAccountOpen: view === "account" });
   const host = document.getElementById("root") ?? document.body.appendChild(document.createElement("div"));
   host.id = "root";
   root = createRoot(host);
@@ -212,6 +328,16 @@ export function reopenReplyDraftHtml(savedHtmlBody: string, language: UiLanguage
     draftId: "draft:reply-quote-reopened",
   };
   open("compose", language, savedDraft);
+}
+
+/** Opens a Radix menu the way a mouse press does, then picks the item that starts with `text`. */
+export function openMenu(selector: string) {
+  document.querySelector(selector)!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }));
+}
+export function pickMenuItem(text: string) {
+  const item = [...document.querySelectorAll<HTMLElement>("[role=menuitem]")].find((node) => (node.textContent ?? "").trim().startsWith(text));
+  if (!item) throw new Error("Missing menu item " + text);
+  item.click();
 }
 
 export function click(text: string) {
