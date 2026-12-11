@@ -27,6 +27,15 @@ struct Line {
 
 func plain(_ text: String) -> String { text.lowercased().filter { !$0.isWhitespace } }
 
+/// Whether a line reads one of `labels` (already plain), allowing for an icon in front of the
+/// words that OCR reads as one or two stray characters ("9 Accounts").
+func reads(_ text: String, _ labels: [String]) -> Bool {
+    if labels.contains(plain(text)) { return true }
+    let words = text.split(whereSeparator: \.isWhitespace)
+    guard words.count > 1, words[0].count <= 2 else { return false }
+    return labels.contains(plain(words.dropFirst().joined(separator: " ")))
+}
+
 func fail(_ message: String) -> Never {
     FileHandle.standardError.write(Data((message + "\n").utf8))
     exit(1)
@@ -161,10 +170,10 @@ case "click":
     }
     let labels = rest.map(plain)
     let (hit, lines) = find(20) { lines in
-        let row = anchor.flatMap { anchor in lines.first { $0.plain == anchor } }
+        let row = anchor.flatMap { anchor in lines.first { reads($0.text, [anchor]) } }
         if anchor != nil && row == nil { return nil }
         return lines.filter { line in
-            labels.contains(line.plain) && (row.map { abs($0.point.y - line.point.y) < 14 && line.point.x > $0.point.x } ?? true)
+            reads(line.text, labels) && (row.map { abs($0.point.y - line.point.y) < 14 && line.point.x > $0.point.x } ?? true)
         }.max { $0.point.y < $1.point.y }
     }
     guard let hit else { fail("Nothing reads \(rest.joined(separator: " / ")). The window reads: " + listing(lines)) }

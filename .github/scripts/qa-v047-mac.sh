@@ -54,6 +54,8 @@ settings() { # JSON path and value pairs
     /usr/bin/sqlite3 "$db" "UPDATE kv_settings SET value_json = json_set(value_json, $1) WHERE key='app_settings'"
 }
 step() { echo; echo "=== $1"; }
+# A helper step that must work: on failure, say which and keep a picture of the screen.
+must() { "$ui" "$@" || fail "This step did not work: $*"; }
 
 step "First launch with the sample mailbox"
 start
@@ -105,24 +107,24 @@ for ((n=0; n<50; n++)); do [[ -s "$tools/nas.json" ]] && break; sleep 0.2; done
 nas_read() { python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); print(eval(sys.argv[2], {}, s))' "$tools/nas.json" "$1"; }
 url=$(nas_read url)
 echo "pretend NAS at $url"
-"$ui" key "$pid" 43 command # Command-comma opens Settings
-"$ui" click "$pid" "$shots" "Accounts"
-"$ui" scroll "$pid" "$shots" "WebDAV sync"
-"$ui" click "$pid" "$shots" "Connect" --row "WebDAV sync"
-"$ui" see "$pid" "$shots" 85-1-form 20 "WebDAV folder URL"
+must key "$pid" 43 command # Command-comma opens Settings
+must click "$pid" "$shots" "Accounts"
+must scroll "$pid" "$shots" "WebDAV sync"
+must click "$pid" "$shots" "Connect" --row "WebDAV sync"
+must see "$pid" "$shots" 85-1-form 20 "WebDAV folder URL"
 fill_form() { # url
-    "$ui" field "$pid" "$shots" "WebDAV folder URL" "$1"
-    "$ui" field "$pid" "$shots" "WebDAV username" nas
-    "$ui" field "$pid" "$shots" "WebDAV app password" nas-ci-password
-    "$ui" field "$pid" "$shots" "Sync passphrase" waft-ci-sync-passphrase
+    must field "$pid" "$shots" "WebDAV folder URL" "$1"
+    must field "$pid" "$shots" "WebDAV username" nas
+    must field "$pid" "$shots" "WebDAV app password" nas-ci-password
+    must field "$pid" "$shots" "Sync passphrase" waft-ci-sync-passphrase
 }
 fill_form "$url"
-"$ui" click "$pid" "$shots" "Connect and preview"
+must click "$pid" "$shots" "Connect and preview"
 "$ui" see "$pid" "$shots" 85-2-certificate 60 "Confirm this device" || fail 'The self-made NAS certificate was not shown for confirmation.'
 [[ $(nas_read 'len(requests)') == 0 ]] || fail 'Waft sent a request before the certificate was trusted.'
-"$ui" click "$pid" "$shots" "Trust and connect"
+must click "$pid" "$shots" "Trust and connect"
 "$ui" see "$pid" "$shots" 85-3-preview 60 "Sync preview" || fail 'Trusting the certificate did not lead to the sync preview.'
-"$ui" click "$pid" "$shots" "Start syncing"
+must click "$pid" "$shots" "Start syncing"
 for ((n=0; n<120; n++)); do
     [[ $(nas_read '"/WaftMail/waftmail-accounts.v1.enc" in files') == True ]] && break
     sleep 0.5
@@ -132,11 +134,11 @@ done
 seen=$(nas_read 'len(requests)')
 kill -USR2 "$nas"
 for ((n=0; n<25; n++)); do [[ $(nas_read certificate) == other ]] && break; sleep 0.2; done
-"$ui" click "$pid" "$shots" "Sync now"
+must click "$pid" "$shots" "Sync now"
 "$ui" see "$pid" "$shots" 85-5-certificate-changed 60 "certificate has changed" || fail 'A changed NAS certificate did not pause sync.'
 [[ $(nas_read 'len(requests)') == "$seen" ]] || fail 'Waft sent a request to the NAS with a different certificate.'
-"$ui" click "$pid" "$shots" "Disconnect"
-"$ui" click "$pid" "$shots" "Confirm disconnect"
+must click "$pid" "$shots" "Disconnect"
+must click "$pid" "$shots" "Confirm disconnect"
 sleep 2
 echo "MAC_HOME_NAS: the self-made certificate was shown, trusted and synced with; a changed certificate paused sync."
 
@@ -147,10 +149,10 @@ if ! python3 -c 'import ipaddress,sys; sys.exit(0 if ipaddress.ip_address(sys.ar
     echo "LOCAL_NETWORK_NOT_CHECKED: the runner has no private gateway to stand in for a NAS."
     exit 0
 fi
-"$ui" scroll "$pid" "$shots" "WebDAV sync"
-"$ui" click "$pid" "$shots" "Connect" --row "WebDAV sync"
+must scroll "$pid" "$shots" "WebDAV sync"
+must click "$pid" "$shots" "Connect" --row "WebDAV sync"
 fill_form "https://$gateway:5006/WaftMail/"
-"$ui" click "$pid" "$shots" "Connect and preview"
+must click "$pid" "$shots" "Connect and preview"
 if "$ax" alert "$pid" 45 "local network" "本地网络" | tee "$shots/85-6-macos-prompt.txt"; then
     "$ui" desktop "$pid" "$shots" 85-6-macos-prompt
     "$ui" see "$pid" "$shots" 85-7-waiting 10 "Waiting for macOS" || fail 'Waft did not say it is waiting for macOS while the prompt was open.'
@@ -163,7 +165,7 @@ if "$ax" alert "$pid" 45 "local network" "本地网络" | tee "$shots/85-6-macos
     else
         "$ax" alert-press "$pid" "local network" "Don’t Allow" "Don't Allow" "不允许" || fail "Could not press Don't Allow in the macOS prompt."
         "$ui" see "$pid" "$shots" 85-8-denied 60 "allowed Waft" || fail 'Waft did not explain the refusal.'
-        "$ui" click "$pid" "$shots" "Open Privacy & Security"
+        must click "$pid" "$shots" "Open Privacy & Security"
         sleep 3
         front=$(lsappinfo info -only bundleid "$(lsappinfo front)" | sed -E 's/.*="?([^"]*)"?/\1/')
         "$ui" desktop "$pid" "$shots" 85-9-privacy-settings
