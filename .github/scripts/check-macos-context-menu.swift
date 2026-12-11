@@ -286,8 +286,12 @@ let nativeMenu = { (lines: [VisibleText]) in
 }
 guard !nativeMenu(capture(desktop: true)) else { fail("A WebKit menu covered the Waft menu.") }
 click(ai)
+// With no AI service yet, the card sets one up in place (a key field); otherwise it links to settings.
 _ = settled("Ask AI did not open its compact card") {
-    $0.first { hasLabel($0, ["configure ai", "configure al", "配置 ai", "配置 al"]) }
+    $0.first {
+        hasLabel($0, ["configure ai", "configure al", "配置 ai", "配置 al",
+                      "paste api key", "paste al key", "粘贴 api 密钥", "粘贴 al 密钥"])
+    }
 }
 _ = capture("macos-ask-ai")
 key(53)
