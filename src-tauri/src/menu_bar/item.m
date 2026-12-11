@@ -116,33 +116,40 @@ static CGPathRef bubble_outline(NSSize size, CGFloat arrowX) {
 
 /// The bubble's content: the app icon beside a line saying where Waft is and one saying what
 /// the icon does.
+/// The size `field` needs with its lines at most `width` wide.
+static NSSize text_size(NSTextField *field, CGFloat width) {
+    NSSize size = [field.cell cellSizeForBounds:NSMakeRect(0, 0, width, CGFLOAT_MAX)];
+    return NSMakeSize(ceil(MIN(size.width, width)), ceil(size.height));
+}
+
 NSView *waft_menu_bar_bubble_content(NSString *title, NSString *detail) {
+    // Laid out from the measured text, so the bubble is exactly as tall as its wrapped lines
+    // (sized by Auto Layout, a second line of detail spilled over the top edge).
+    const CGFloat iconSize = 34, gap = 10, lineGap = 2, textWidth = 236;
+    const NSEdgeInsets insets = NSEdgeInsetsMake(12, 12, 12, 16);
+
     NSImageView *icon = [NSImageView imageViewWithImage:NSApp.applicationIconImage ?: [NSImage new]];
     icon.imageScaling = NSImageScaleProportionallyUpOrDown;
-    [icon.widthAnchor constraintEqualToConstant:34].active = YES;
-    [icon.heightAnchor constraintEqualToConstant:34].active = YES;
-
-    NSTextField *heading = [NSTextField labelWithString:title];
+    NSTextField *heading = [NSTextField wrappingLabelWithString:title];
     heading.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
     heading.textColor = NSColor.labelColor;
     NSTextField *body = [NSTextField wrappingLabelWithString:detail];
     body.font = [NSFont systemFontOfSize:12];
     body.textColor = NSColor.secondaryLabelColor;
-    body.preferredMaxLayoutWidth = 228;
-    [body.widthAnchor constraintLessThanOrEqualToConstant:228].active = YES;
 
-    NSStackView *words = [NSStackView stackViewWithViews:@[heading, body]];
-    words.orientation = NSUserInterfaceLayoutOrientationVertical;
-    words.alignment = NSLayoutAttributeLeading;
-    words.spacing = 2;
+    NSSize headingSize = text_size(heading, textWidth), bodySize = text_size(body, textWidth);
+    CGFloat wordsWidth = MAX(headingSize.width, bodySize.width);
+    CGFloat wordsHeight = headingSize.height + lineGap + bodySize.height;
+    CGFloat height = MAX(iconSize, wordsHeight) + insets.top + insets.bottom;
+    CGFloat wordsX = insets.left + iconSize + gap, wordsY = round((height - wordsHeight) / 2);
 
-    NSStackView *row = [NSStackView stackViewWithViews:@[icon, words]];
-    row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-    row.alignment = NSLayoutAttributeCenterY;
-    row.spacing = 10;
-    row.edgeInsets = NSEdgeInsetsMake(12, 12, 12, 16);
-    [row layoutSubtreeIfNeeded];
-    [row setFrameSize:row.fittingSize];
+    NSView *row = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, wordsX + wordsWidth + insets.right, height)];
+    icon.frame = NSMakeRect(insets.left, round((height - iconSize) / 2), iconSize, iconSize);
+    body.frame = NSMakeRect(wordsX, wordsY, wordsWidth, bodySize.height);
+    heading.frame = NSMakeRect(wordsX, wordsY + bodySize.height + lineGap, wordsWidth, headingSize.height);
+    [row addSubview:icon];
+    [row addSubview:heading];
+    [row addSubview:body];
     return row;
 }
 
