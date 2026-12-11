@@ -16,7 +16,9 @@ def seed_legacy_todo(conn):
 mode, db = sys.argv[1:3]
 with sqlite3.connect(Path(db).resolve().as_uri() + "?mode=rw", uri=True,timeout=15) as conn:
     assert conn.execute("pragma integrity_check").fetchone() == ("ok",)
-    assert conn.execute("pragma user_version").fetchone() == (13,)
+    # 0.4.6 left the database at schema 13; 0.4.7 moves it to 14 when it first opens it.
+    expected = 13 if mode in ("seed-todo", "before") else 14
+    assert conn.execute("pragma user_version").fetchone() == (expected,), conn.execute("pragma user_version").fetchone()
     accounts = conn.execute("select id,email from accounts order by id").fetchall()
     assert accounts and accounts[0][0] == "demo-waftmail"
     if mode == "seed-todo":
