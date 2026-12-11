@@ -8,6 +8,7 @@ import { useWaftmailSelect } from "@/store/useWaftmailStore";
 import { KeyPageLink } from "@/components/KeyPageLink";
 import { PressButton } from "@/components/motion/PressButton";
 import type { AiConfig, AiTestResult, SaveAiConfigRequest } from "@/types/mail";
+import { MACHINE_TEXT } from "@/lib/machineText";
 
 const FIELD =
   "w-full h-7 rounded-[7px] border border-[var(--waftmail-border)] bg-[var(--waftmail-paper)] px-2 text-[12px] text-[var(--waftmail-ink)] outline-none focus:border-[var(--waftmail-accent)] placeholder:text-[var(--waftmail-ink-3)]";
@@ -179,7 +180,7 @@ export function AiQuickSetup({
 
       {more && (
         <div className="space-y-1.5">
-          <input
+          <input {...MACHINE_TEXT}
             aria-label={uiText("API 基础地址")}
             value={baseUrl}
             disabled={busy}
@@ -190,7 +191,7 @@ export function AiQuickSetup({
             placeholder="https://api.example.com/v1"
             className={FIELD}
           />
-          <input
+          <input {...MACHINE_TEXT}
             aria-label={uiText("模型名称")}
             value={model}
             disabled={busy}

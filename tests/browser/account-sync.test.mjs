@@ -161,6 +161,10 @@ for (const engine of availableEngines()) {
 
       await run("edit", "WebDAV 文件夹地址", "https://dav.example.test/waft");
       await run("edit", "WebDAV 用户名", "fixture");
+      // macOS capitalizes and corrects as you type unless a field opts out: "nas" became "Nas".
+      assert.deepEqual(await read("[...document.querySelectorAll(" + JSON.stringify(card + " form input:not([type=password]):not([type=radio])") + ")]" +
+        ".map(input => [input.getAttribute('autocapitalize'), input.getAttribute('autocorrect'), input.spellcheck])"),
+        [["off", "off", false], ["off", "off", false]]);
       const presets = "[..." + guide + ".querySelectorAll('button')].filter(el => el.textContent.trim() === '填入地址')";
       await until(presets + ".filter(el => el.disabled).length === 2");
       await run("click", "坚果云 · 填入地址", guideSelector);
