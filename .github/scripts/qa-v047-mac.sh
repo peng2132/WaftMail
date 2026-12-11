@@ -1,0 +1,171 @@
+#!/bin/bash
+# The real app on a hosted Mac:
+#  - menu bar mode (#83): closing the window leaves the Dock and keeps the menu bar icon, whose
+#    menu opens Waft again;
+#  - a home NAS (#85): a self-made certificate is shown and trusted, sync runs, and a changed
+#    certificate pauses it; a device on the local network makes macOS ask first, and Waft waits
+#    for the answer (WAFT_QA_ANSWER=allow) or explains the refusal (WAFT_QA_ANSWER=deny).
+set -euo pipefail
+source_app="${WAFT_QA_APP:?Set the built Waft.app}"
+answer="${WAFT_QA_ANSWER:-allow}"
+shots="$RUNNER_TEMP/waft-v047-mac"
+tools="$RUNNER_TEMP/waft-v047-tools"
+mkdir -p "$shots" "$tools"
+app=/Applications/Waft.app
+db="$HOME/Library/Application Support/app.waftmail.desktop/waftmail.sqlite"
+sw_vers
+test ! -e "$db"
+
+ditto "$source_app" "$app"
+# macOS remembers local network answers by code identity; give the copy a sealed signature.
+codesign --force --deep --sign - "$app"
+plutil -extract NSLocalNetworkUsageDescription raw "$app/Contents/Info.plist"
+xcrun swiftc -O .github/scripts/qa-mac-ax.swift -o "$tools/ax"
+xcrun swiftc -O .github/scripts/qa-mac-ui.swift -o "$tools/ui"
+ax="$tools/ax"
+ui="$tools/ui"
+"$ax" trusted || { echo '::error::This runner does not allow accessibility.'; exit 1; }
+
+pid=
+running() { pgrep -x Waft | head -1 || true; }
+start() {
+    # Through Launch Services, so macOS treats Waft as the app asking for local network access.
+    open -n "$app"
+    pid=
+    for ((n=0; n<120; n++)); do pid=$(running); [[ -n $pid ]] && break; sleep 0.5; done
+    [[ -n $pid ]] || { echo '::error::Waft did not start.'; exit 1; }
+}
+stop() {
+    local current
+    current=$(running)
+    [[ -n $current ]] || return 0
+    kill "$current"
+    for ((n=0; n<50; n++)); do kill -0 "$current" 2>/dev/null || return 0; sleep 0.2; done
+    kill -9 "$current" 2>/dev/null || true
+}
+fail() {
+    echo "::error::$1"
+    "$ui" desktop "${pid:-0}" "$shots" "failed" || true
+    exit 1
+}
+settings() { # JSON path and value pairs
+    /usr/bin/sqlite3 "$db" "UPDATE kv_settings SET value_json = json_set(value_json, $1) WHERE key='app_settings'"
+}
+step() { echo; echo "=== $1"; }
+
+step "First launch with the sample mailbox"
+start
+for ((n=0; n<90; n++)); do
+    seeded=$(/usr/bin/sqlite3 -readonly "$db" "SELECT COUNT(*) FROM messages WHERE account_id='demo-waftmail'" 2>/dev/null || true)
+    [[ "$seeded" =~ ^[0-9]+$ ]] && (( seeded >= 6 )) && break
+    sleep 1
+done
+sleep 3
+"$ui" onboard "$pid" "$shots" || fail 'Could not reach the sample inbox.'
+stop
+settings "'\$.menuBarMode', json('true'), '\$.closeToTray', json('true'), '\$.newMailNotifications', json('false')"
+start
+for ((n=0; n<60; n++)); do [[ $("$ax" windows "$pid") == main=1* ]] && break; sleep 0.5; done
+sleep 3
+
+step "#83 Menu bar mode"
+"$ax" menubar "$pid" | tee "$shots/83-menu-bar-item.txt" || fail 'Waft has no menu bar icon in menu bar mode.'
+[[ $("$ax" policy "$pid") == regular ]] || fail 'Waft is not in the Dock while its window is open.'
+[[ $("$ax" dock Waft) == 1 ]] || fail 'Waft has no Dock icon while its window is open.'
+"$ui" desktop "$pid" "$shots" 83-1-window-open
+"$ax" close "$pid"
+for ((n=0; n<20; n++)); do [[ $("$ax" policy "$pid") == accessory ]] && break; sleep 0.5; done
+sleep 1
+"$ui" desktop "$pid" "$shots" 83-2-window-closed
+[[ $("$ax" windows "$pid") == main=0* ]] || fail 'The window is still on screen after Close.'
+[[ $("$ax" policy "$pid") == accessory ]] || fail 'Waft stayed in the Dock after its window closed in menu bar mode.'
+[[ $("$ax" dock Waft) == 0 ]] || fail 'The Dock still shows Waft after its window closed in menu bar mode.'
+"$ax" menubar "$pid" || fail 'The menu bar icon went away with the window.'
+kill -0 "$pid" || fail 'Waft quit when its window closed.'
+WAFT_QA_MENU_SHOT="$shots/83-3-menu.png" "$ax" menubar-choose "$pid" "Open Waft" "打开 Waft" || fail 'Could not choose Open Waft in the menu bar menu.'
+for ((n=0; n<20; n++)); do [[ $("$ax" windows "$pid") == main=1* ]] && break; sleep 0.5; done
+sleep 1
+"$ui" desktop "$pid" "$shots" 83-4-reopened
+[[ $("$ax" windows "$pid") == main=1* ]] || fail 'Open Waft in the menu bar menu did not bring the window back.'
+[[ $("$ax" policy "$pid") == regular ]] || fail 'Waft did not come back to the Dock with its window.'
+[[ $("$ax" dock Waft) == 1 ]] || fail 'The Dock icon did not come back with the window.'
+echo "MAC_MENU_BAR_MODE: closing the window took Waft out of the Dock, the menu bar icon stayed, and its menu opened Waft again."
+
+step "#85 A home NAS with a certificate it made itself"
+node .github/scripts/qa-nas-serve.mjs "$tools/nas.json" > "$tools/nas.log" 2>&1 &
+nas=$!
+trap 'kill "$nas" 2>/dev/null || true' EXIT
+for ((n=0; n<50; n++)); do [[ -s "$tools/nas.json" ]] && break; sleep 0.2; done
+nas_read() { python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); print(eval(sys.argv[2], {}, s))' "$tools/nas.json" "$1"; }
+url=$(nas_read url)
+echo "pretend NAS at $url"
+"$ui" key "$pid" 43 command # Command-comma opens Settings
+"$ui" click "$pid" "$shots" "Accounts"
+"$ui" scroll "$pid" "$shots" "WebDAV sync"
+"$ui" click "$pid" "$shots" "Connect" --row "WebDAV sync"
+"$ui" see "$pid" "$shots" 85-1-form 20 "WebDAV folder URL"
+fill_form() { # url
+    "$ui" field "$pid" "$shots" "WebDAV folder URL" "$1"
+    "$ui" field "$pid" "$shots" "WebDAV username" nas
+    "$ui" field "$pid" "$shots" "WebDAV app password" nas-ci-password
+    "$ui" field "$pid" "$shots" "Sync passphrase" waft-ci-sync-passphrase
+}
+fill_form "$url"
+"$ui" click "$pid" "$shots" "Connect and preview"
+"$ui" see "$pid" "$shots" 85-2-certificate 60 "Confirm this device" || fail 'The self-made NAS certificate was not shown for confirmation.'
+[[ $(nas_read 'len(requests)') == 0 ]] || fail 'Waft sent a request before the certificate was trusted.'
+"$ui" click "$pid" "$shots" "Trust and connect"
+"$ui" see "$pid" "$shots" 85-3-preview 60 "Sync preview" || fail 'Trusting the certificate did not lead to the sync preview.'
+"$ui" click "$pid" "$shots" "Start syncing"
+for ((n=0; n<120; n++)); do
+    [[ $(nas_read '"/WaftMail/waftmail-accounts.v1.enc" in files') == True ]] && break
+    sleep 0.5
+done
+[[ $(nas_read '"/WaftMail/waftmail-accounts.v1.enc" in files') == True ]] || fail 'Sync did not write the accounts file to the NAS.'
+"$ui" see "$pid" "$shots" 85-4-connected 30 "Sync now" || fail 'WebDAV did not show as connected.'
+seen=$(nas_read 'len(requests)')
+kill -USR2 "$nas"
+for ((n=0; n<25; n++)); do [[ $(nas_read certificate) == other ]] && break; sleep 0.2; done
+"$ui" click "$pid" "$shots" "Sync now"
+"$ui" see "$pid" "$shots" 85-5-certificate-changed 60 "certificate has changed" || fail 'A changed NAS certificate did not pause sync.'
+[[ $(nas_read 'len(requests)') == "$seen" ]] || fail 'Waft sent a request to the NAS with a different certificate.'
+"$ui" click "$pid" "$shots" "Disconnect"
+"$ui" click "$pid" "$shots" "Confirm disconnect"
+sleep 2
+echo "MAC_HOME_NAS: the self-made certificate was shown, trusted and synced with; a changed certificate paused sync."
+
+step "#85 macOS asks before Waft reaches a device on the local network"
+gateway=$(route -n get default 2>/dev/null | awk '/gateway:/ {print $2}')
+echo "default gateway: ${gateway:-none}"
+if ! python3 -c 'import ipaddress,sys; sys.exit(0 if ipaddress.ip_address(sys.argv[1]).is_private else 1)' "${gateway:-x}" 2>/dev/null; then
+    echo "LOCAL_NETWORK_NOT_CHECKED: the runner has no private gateway to stand in for a NAS."
+    exit 0
+fi
+"$ui" scroll "$pid" "$shots" "WebDAV sync"
+"$ui" click "$pid" "$shots" "Connect" --row "WebDAV sync"
+fill_form "https://$gateway:5006/WaftMail/"
+"$ui" click "$pid" "$shots" "Connect and preview"
+if "$ax" alert "$pid" 45 "local network" "本地网络" | tee "$shots/85-6-macos-prompt.txt"; then
+    "$ui" desktop "$pid" "$shots" 85-6-macos-prompt
+    "$ui" see "$pid" "$shots" 85-7-waiting 10 "Waiting for macOS" || fail 'Waft did not say it is waiting for macOS while the prompt was open.'
+    if [[ $answer == allow ]]; then
+        "$ax" alert-press "$pid" "local network" "Allow" "允许" || fail 'Could not press Allow in the macOS prompt.'
+        "$ui" see "$pid" "$shots" 85-8-allowed 60 "Could not connect to WebDAV" "Confirm this device" "Sync preview" ||
+            fail 'Waft did not carry on after macOS allowed local network access.'
+        "$ax" gone "$pid" 5 "Waiting for macOS" || fail 'The waiting line stayed after macOS allowed access.'
+        echo "MAC_LOCAL_NETWORK_ALLOWED: macOS asked, Waft waited, and carried on by itself once allowed."
+    else
+        "$ax" alert-press "$pid" "local network" "Don’t Allow" "Don't Allow" "不允许" || fail "Could not press Don't Allow in the macOS prompt."
+        "$ui" see "$pid" "$shots" 85-8-denied 60 "allowed Waft" || fail 'Waft did not explain the refusal.'
+        "$ui" click "$pid" "$shots" "Open Privacy & Security"
+        sleep 3
+        front=$(lsappinfo info -only bundleid "$(lsappinfo front)" | sed -E 's/.*="?([^"]*)"?/\1/')
+        "$ui" desktop "$pid" "$shots" 85-9-privacy-settings
+        [[ $front == com.apple.systempreferences || $front == com.apple.Settings ]] || fail "The button opened $front instead of System Settings."
+        echo "MAC_LOCAL_NETWORK_DENIED: macOS asked, Waft explained the refusal and opened Privacy & Security."
+    fi
+else
+    "$ui" see "$pid" "$shots" 85-6-no-prompt 60 "Could not connect" "allowed Waft" "Confirm this device" "Sync preview" || true
+    echo "LOCAL_NETWORK_PROMPT_NOT_SHOWN: macOS did not ask on this runner; see 85-6-no-prompt.png for what Waft showed."
+fi
+stop

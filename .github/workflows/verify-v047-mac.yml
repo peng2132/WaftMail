@@ -1,0 +1,66 @@
+name: Verify menu bar mode and a home NAS on a Mac
+on:
+  push:
+    branches: [peng/verify-v047-mac]
+permissions:
+  contents: read
+jobs:
+  macos:
+    name: macOS Apple silicon, real app (local network answer ${{ matrix.answer }})
+    runs-on: macos-26
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        answer: [allow, deny]
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - name: Reuse the app built from this source
+        id: app
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: waft-qa-app
+          key: v047-mac-app-${{ hashFiles('src/**', 'src-tauri/src/**', 'src-tauri/Info.plist', 'src-tauri/build.rs', 'src-tauri/Cargo.lock', 'src-tauri/tauri.conf.json', 'src-tauri/capabilities/**', 'package.json', 'pnpm-lock.yaml') }}
+      - name: Install the pinned Rust toolchain
+        if: steps.app.outputs.cache-hit != 'true'
+        run: rustc --version
+      - name: Build the app
+        if: steps.app.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          TAURI_BUNDLER_DMG_IGNORE_CI: 'true'
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm tauri build --debug --target aarch64-apple-darwin --bundles app --ci --no-sign -- --locked
+          mkdir -p waft-qa-app
+          ditto src-tauri/target/aarch64-apple-darwin/debug/bundle/macos/Waft.app waft-qa-app/Waft.app
+      - name: Keep the app for the next run of this source
+        if: steps.app.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: waft-qa-app
+          key: ${{ steps.app.outputs.cache-primary-key }}
+      - name: Menu bar mode, a home NAS and the local network prompt in the real app
+        shell: bash
+        timeout-minutes: 20
+        env:
+          WAFT_QA_ANSWER: ${{ matrix.answer }}
+        run: WAFT_QA_APP="$PWD/waft-qa-app/Waft.app" bash .github/scripts/qa-v047-mac.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: v047-mac-${{ matrix.answer }}
+          path: ${{ runner.temp }}/waft-v047-mac
+          if-no-files-found: warn
+          retention-days: 7
