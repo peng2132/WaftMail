@@ -143,7 +143,9 @@ export async function checkInstalledAi({ evaluate, waitFor, capture, composeWind
     // 4. Fixed, the request runs again by itself; it is written as it arrives and can be stopped.
     await evaluate(one("[data-ai-quick-setup] form") + ".requestSubmit(), true");
     const writing = "(" + one("[data-ai-writing]") + "?.innerText ?? '')";
-    const first = await waitFor(() => evaluate(writing + ".length"), (length) => length >= 4, "Show the reply as it is written", 45);
+    // Until the first words arrive, the box says the reply is being written.
+    const first = await waitFor(() => evaluate("document.querySelector('[data-ai-writing] .animate-pulse') ? 0 : " + writing + ".length"),
+      (length) => length >= 4, "Show the reply as it is written", 45);
     await delay(600);
     const later = await evaluate(writing);
     assert.ok(later.length > first, "The reply did not grow while it was written: " + later);
