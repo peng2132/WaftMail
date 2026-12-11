@@ -155,9 +155,13 @@ NSView *waft_menu_bar_bubble_view(NSView *content, CGFloat arrowX) {
     material.material = NSVisualEffectMaterialPopover;
     material.blendingMode = NSVisualEffectBlendingModeBehindWindow;
     material.state = NSVisualEffectStateActive;
+    // macOS draws the mask whenever it renders the bubble, after this function has released the
+    // outline, so the drawing keeps its own reference. (Without one, the mask came out empty and
+    // hid the whole bubble.)
+    id maskOutline = CFBridgingRelease(CGPathCreateCopy(outline));
     material.maskImage = [NSImage imageWithSize:size flipped:NO drawingHandler:^BOOL(__unused NSRect rect) {
         CGContextRef context = NSGraphicsContext.currentContext.CGContext;
-        CGContextAddPath(context, outline);
+        CGContextAddPath(context, (__bridge CGPathRef)maskOutline);
         CGContextSetFillColorWithColor(context, CGColorGetConstantColor(kCGColorBlack));
         CGContextFillPath(context);
         return YES;
