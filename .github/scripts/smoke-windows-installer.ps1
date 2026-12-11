@@ -174,6 +174,10 @@ public static class WaftWindowFrame {
             $expected = [Drawing.Color]::FromArgb($rgb[0], $rgb[1], $rgb[2])
             Test-WaftCaption $hwnd $expected ($image -replace '\.png$', '-caption.png')
         }
+        # The AI features, sorting and to-dos against a pretend AI service on this machine.
+        # Last, so what they change in the sample mailbox stays out of the layout checks above.
+        node (Join-Path $PSScriptRoot 'check-windows-ai.mjs') $port $VisualDirectory
+        if ($LASTEXITCODE -ne 0) { throw 'The AI features failed in the installed app.' }
     }
 
     & (Join-Path $PSScriptRoot 'check-windows-icons.ps1') -Installer $installers[0].FullName `
