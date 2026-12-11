@@ -12,6 +12,8 @@ import Vision
 //   onboard PID DIR                       get from the first-run welcome to the sample inbox
 //   key PID CODE [command]                press a key (with Command)
 //   desktop PID DIR NAME                  save the whole screen as DIR/NAME.png
+//   desktop-text PID DIR NAME TEXT...     read the whole screen; print the line with TEXT
+//   desktop-click PID DIR NAME SECONDS TEXT...  click TEXT anywhere on screen
 
 let args = Array(CommandLine.arguments.dropFirst())
 guard args.count >= 2, let pid = Int32(args[1]) else { exit(2) }
@@ -266,6 +268,40 @@ case "desktop-text":
         fail("Not on screen: \(args.dropFirst(4).joined(separator: " / ")). The screen reads: " + texts.joined(separator: " | "))
     }
     print(hit)
+
+case "desktop-click":
+    // Anywhere on screen, for panels outside the window: wait up to SECONDS for a line that
+    // reads TEXT, click it without bringing Waft forward, and save the screen as DIR/NAME.png.
+    let path = args[2] + "/" + args[3] + ".png", seconds = Double(args[4]) ?? 10
+    let labels = args.dropFirst(5).map(plain)
+    let screen = CGDisplayBounds(CGMainDisplayID())
+    let deadline = Date().addingTimeInterval(seconds)
+    var texts: [String] = []
+    repeat {
+        screenshot(path, area: nil)
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.recognitionLanguages = ["en-US", "zh-Hans"]
+        if (try? VNImageRequestHandler(url: URL(fileURLWithPath: path)).perform([request])) != nil {
+            let lines = (request.results ?? []).compactMap { item -> Line? in
+                guard let text = item.topCandidates(1).first?.string else { return nil }
+                let rect = item.boundingBox
+                return Line(text: text, box: CGRect(
+                    x: screen.minX + screen.width * rect.minX, y: screen.minY + screen.height * (1 - rect.maxY),
+                    width: screen.width * rect.width, height: screen.height * rect.height))
+            }
+            texts = lines.map(\.text)
+            if let hit = lines.first(where: { reads($0.text, labels) }) {
+                mouse(.mouseMoved, hit.point)
+                mouse(.leftMouseDown, hit.point)
+                mouse(.leftMouseUp, hit.point)
+                print("clicked \(hit.text) at \(Int(hit.point.x)),\(Int(hit.point.y))")
+                exit(0)
+            }
+        }
+        Thread.sleep(forTimeInterval: 0.3)
+    } while Date() < deadline
+    fail("Nothing on screen reads \(args.dropFirst(5).joined(separator: " / ")). The screen reads: " + texts.joined(separator: " | "))
 
 default:
     fail("unknown command \(command)")

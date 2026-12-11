@@ -69,7 +69,7 @@ jobs:
         with:
           path: waft-qa-app
           key: ${{ steps.app.outputs.cache-primary-key }}
-      - name: Menu bar mode, a home NAS and the local network prompt in the real app
+      - name: Menu bar mode, sign-in codes, provider domains, a home NAS and the local network prompt in the real app
         shell: bash
         timeout-minutes: 20
         env:
