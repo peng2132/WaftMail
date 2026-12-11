@@ -960,7 +960,7 @@ export function AddAccountModal() {
                             type="button"
                             aria-expanded={showAdvanced}
                             onClick={() => setShowAdvanced((v) => !v)}
-                            className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--waftmail-ink-3)] hover:text-[var(--waftmail-ink)] cursor-default"
+                            className="inline-flex items-center gap-1 text-left text-[11.5px] font-medium text-[var(--waftmail-ink-3)] hover:text-[var(--waftmail-ink)] cursor-default"
                           >
                             <ChevronDown
                               className={cn(
