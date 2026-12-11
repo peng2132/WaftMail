@@ -84,6 +84,9 @@ for (const engine of availableEngines()) {
         await clickText("[data-triage-tag-menu] [role=menuitem]", "通知");
         await until("qa.results().filed.length === 2");
         assert.deepEqual((await results()).filed[1], { threadIds: ["thread-0"], category: "notification" });
+        // The menu fades out, then hands focus back to the tag; on a slow machine that would land
+        // after the next step opens its popover, and focus leaving a popover closes it.
+        await until("!document.querySelector('[data-triage-tag-menu]') && !!document.activeElement?.matches('[data-triage-tag]')");
       });
 
       await t.test("an AI reply can answer everyone in the conversation", async () => {
