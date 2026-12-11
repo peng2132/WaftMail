@@ -89,7 +89,8 @@ export async function checkInstalledAi({ evaluate, waitFor, capture, composeWind
     await press("[data-address-domain-menu] [role=menuitem]", "@foxmail.com");
     await until(one("[data-address-domain]") + "?.textContent.trim() === '@foxmail.com' && " + field + ".value === 'waft.qa'",
       "Switch to @foxmail.com and keep the name");
-    await type(field, "lin@vip.qq.com", "a whole address");
+    // The field splits it as it is typed, so it then holds only the name.
+    await setValue(field, "lin@vip.qq.com");
     await until(one("[data-address-domain]") + "?.textContent.trim() === '@vip.qq.com' && " + field + ".value === 'lin'",
       "Split a pasted QQ address into name and suffix");
     await evaluate(one("[data-address-domain]") + ".focus(), true");
