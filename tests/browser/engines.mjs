@@ -229,6 +229,9 @@ export async function launchChromium(executable) {
       /** The time zone of a page can be changed while its scripts run. */
       liveTimeZone: true,
       async openPage({ timeZone } = {}) {
+        // Full Chrome runs headless pages as background pages, which never get focus events;
+        // the headless shell and the app's own window always have focus.
+        await send("Emulation.setFocusEmulationEnabled", { enabled: true });
         if (timeZone) await session.setTimeZone(timeZone);
         return session;
       },
