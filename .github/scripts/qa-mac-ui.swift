@@ -103,12 +103,18 @@ func click(_ point: CGPoint) {
 }
 
 func key(_ code: CGKeyCode, flags: CGEventFlags = []) {
-    for down in [true, false] {
-        let event = CGEvent(keyboardEventSource: input, virtualKey: code, keyDown: down)
-        event?.flags = flags
+    // Command is pressed and released around the key, so no modifier is left held afterwards.
+    let command = flags.contains(.maskCommand)
+    func post(_ virtualKey: CGKeyCode, _ down: Bool, _ eventFlags: CGEventFlags) {
+        let event = CGEvent(keyboardEventSource: input, virtualKey: virtualKey, keyDown: down)
+        event?.flags = eventFlags
         event?.post(tap: .cghidEventTap)
         Thread.sleep(forTimeInterval: 0.06)
     }
+    if command { post(55, true, .maskCommand) }
+    post(code, true, flags)
+    post(code, false, flags)
+    if command { post(55, false, []) }
     Thread.sleep(forTimeInterval: 0.3)
 }
 
@@ -118,6 +124,7 @@ func type(_ text: String) {
         for down in [true, false] {
             guard let event = CGEvent(keyboardEventSource: input, virtualKey: 0, keyDown: down) else { continue }
             units.withUnsafeBufferPointer { event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: $0.baseAddress) }
+            event.flags = []
             event.post(tap: .cghidEventTap)
         }
         Thread.sleep(forTimeInterval: 0.03)
@@ -190,8 +197,12 @@ case "field":
     let left = hit.box.minX + hit.box.width * CGFloat(start) / CGFloat(max(hit.plain.count, 1))
     // The field sits just below its label, starting at the same left edge.
     click(CGPoint(x: left + 60, y: hit.box.maxY + 18))
+    let before = window()
     key(0, flags: .maskCommand)
     type(value)
+    Thread.sleep(forTimeInterval: 0.3)
+    if let frame = window() { screenshot(args[2] + "/field-" + label + ".png", area: frame) }
+    if window() != before { fail("Typing into \(args[3]) opened or moved a window.") }
     print("typed into \(hit.text)")
 
 case "scroll":
@@ -239,6 +250,22 @@ case "key":
 
 case "desktop":
     screenshot(args[2] + "/" + args[3] + ".png", area: nil)
+
+case "desktop-text":
+    // The whole screen, for what Waft shows outside its window: print the first line that
+    // contains one of TEXT, or fail with everything that was read.
+    let path = args[2] + "/" + args[3] + ".png"
+    let needles = args.dropFirst(4).map(plain)
+    screenshot(path, area: nil)
+    let request = VNRecognizeTextRequest()
+    request.recognitionLevel = .accurate
+    request.recognitionLanguages = ["en-US", "zh-Hans"]
+    guard (try? VNImageRequestHandler(url: URL(fileURLWithPath: path)).perform([request])) != nil else { fail("Could not read the screen.") }
+    let texts = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+    guard let hit = texts.first(where: { text in needles.contains { plain(text).contains($0) } }) else {
+        fail("Not on screen: \(args.dropFirst(4).joined(separator: " / ")). The screen reads: " + texts.joined(separator: " | "))
+    }
+    print(hit)
 
 default:
     fail("unknown command \(command)")

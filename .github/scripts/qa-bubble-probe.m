@@ -48,6 +48,18 @@ int main(void) {
                 waft_menu_bar_bubble_content(@"Without the mask", @"Material and edge, no mask image."), 40);
             unmasked.maskImage = nil;
             show(@"unmasked", unmasked, 260);
+            // A mask that captures nothing: a rounded body drawn from the rectangle it is given.
+            NSView *rounded = waft_menu_bar_bubble_content(@"Rounded mask", @"Material, mask drawn without a path.");
+            NSVisualEffectView *roundedMaterial = [[NSVisualEffectView alloc] initWithFrame:rounded.frame];
+            roundedMaterial.material = NSVisualEffectMaterialPopover;
+            roundedMaterial.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+            roundedMaterial.state = NSVisualEffectStateActive;
+            roundedMaterial.maskImage = [NSImage imageWithSize:rounded.frame.size flipped:NO drawingHandler:^BOOL(NSRect rect) {
+                [[NSBezierPath bezierPathWithRoundedRect:rect xRadius:12 yRadius:12] fill];
+                return YES;
+            }];
+            [roundedMaterial addSubview:rounded];
+            show(@"rounded", roundedMaterial, 500);
             NSView *content = waft_menu_bar_bubble_content(@"Content alone", @"Icon and words on a plain fill.");
             NSView *plain = [[NSView alloc] initWithFrame:content.frame];
             plain.wantsLayer = YES;
