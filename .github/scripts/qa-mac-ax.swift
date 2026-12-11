@@ -343,12 +343,24 @@ case "alert-press":
 case "dock":
     let name = args[1]
     guard let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first else { exit(1) }
+    // Only tiles of the running app count: the Dock also keeps recently used apps, not running.
     var count = 0
     walk(application(dock.processIdentifier), limit: 2000) { node in
-        if string(node, "AXSubrole") == "AXApplicationDockItem", string(node, "AXTitle") == name { count += 1 }
+        if string(node, "AXSubrole") == "AXApplicationDockItem", string(node, "AXTitle") == name,
+           (attribute(node, "AXIsApplicationRunning") as? Bool) == true {
+            count += 1
+        }
         return false
     }
     print(count)
+
+case "allwindows":
+    let target = pid(1)
+    let info = (CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]]) ?? []
+    for entry in info where (entry[kCGWindowOwnerPID as String] as? pid_t) == target {
+        let box = entry[kCGWindowBounds as String] as? [String: CGFloat] ?? [:]
+        print("window layer=\(entry[kCGWindowLayer as String] ?? "?") alpha=\(entry[kCGWindowAlpha as String] ?? "?") bounds=\(Int(box["X"] ?? 0)),\(Int(box["Y"] ?? 0)) \(Int(box["Width"] ?? 0))x\(Int(box["Height"] ?? 0))")
+    }
 
 default:
     fputs("unknown command \(command)\n", stderr)

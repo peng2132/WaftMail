@@ -30,7 +30,9 @@ pid=
 running() { pgrep -x Waft | head -1 || true; }
 start() {
     # Through Launch Services, so macOS treats Waft as the app asking for local network access.
-    open -n "$app"
+    # Debug lines from Waft go to the artifact; a plain launch if this macOS cannot redirect them.
+    open -n --env RUST_LOG=waftmail=debug --stdout "$shots/waft.log" --stderr "$shots/waft.log" "$app" \
+        || open -n "$app"
     pid=
     for ((n=0; n<120; n++)); do pid=$(running); [[ -n $pid ]] && break; sleep 0.5; done
     [[ -n $pid ]] || { echo '::error::Waft did not start.'; exit 1; }
@@ -75,8 +77,12 @@ step "#83 Menu bar mode"
 "$ui" desktop "$pid" "$shots" 83-1-window-open
 "$ax" close "$pid"
 for ((n=0; n<20; n++)); do [[ $("$ax" policy "$pid") == accessory ]] && break; sleep 0.5; done
-sleep 1
+sleep 0.6
+"$ax" allwindows "$pid" | tee "$shots/83-windows-after-close.txt"
 "$ui" desktop "$pid" "$shots" 83-2-window-closed
+# The first time Waft leaves the Dock, a bubble (a pop-up level window) points at the icon.
+if grep -q 'layer=101' "$shots/83-windows-after-close.txt"; then echo 'MAC_MENU_BAR_BUBBLE: shown'
+else echo '::warning::MAC_MENU_BAR_BUBBLE: not shown'; fi
 [[ $("$ax" windows "$pid") == main=0* ]] || fail 'The window is still on screen after Close.'
 [[ $("$ax" policy "$pid") == accessory ]] || fail 'Waft stayed in the Dock after its window closed in menu bar mode.'
 [[ $("$ax" dock Waft) == 0 ]] || fail 'The Dock still shows Waft after its window closed in menu bar mode.'
