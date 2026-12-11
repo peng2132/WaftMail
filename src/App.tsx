@@ -45,7 +45,7 @@ import {
 import { useHotkeys } from "@/hooks/useHotkeys";
 import { useDesktopUpdater } from "@/hooks/useDesktopUpdater";
 import { api } from "@/lib/tauri";
-import { closeComposeWindows, onComposeFinished, onSettingsRequested } from "@/lib/composeWindow";
+import { closeComposeWindows, onComposeFinished, onComposeRequested, onSettingsRequested } from "@/lib/composeWindow";
 import { installDesktopContextMenu } from "@/lib/desktopContextMenu";
 import { whatHoldsPage, restoredShowCompletedTodos } from "@/lib/releasedView";
 import { readPagePlaces, pageHasOverlay, pageHasTypedText, pageIsWorking } from "@/lib/pageAtRest";
@@ -86,9 +86,9 @@ export function App() {
     const id = toast.loading(uiText("正在提取…"));
     try {
       const result = await api.extractMailTodos(accountId, messageId);
-      toast.success(result.scanned === 0
-        ? uiText("没有可提取的新邮件")
-        : uiText("已检查 {0} 封邮件，新增 {1} 项待办", result.scanned, result.added), { id });
+      if (result.scanned === 0) toast.info(uiText("这封邮件没有可提取的内容"), { id });
+      else if (result.added === 0) toast.success(uiText("没有发现新的待办"), { id });
+      else toast.success(uiText("新增 {0} 项待办", result.added), { id });
     } catch (reason) {
       toast.error(uiDiagnostic(reason), { id });
     }
@@ -130,24 +130,37 @@ export function App() {
     const { bootstrap, refreshAll, setSyncStatus, setViewportWidth, finishCompose, setSettingsOpen } =
       useWaftmailStore.getState();
 
-    void bootstrap().catch((e) => toast.error(uiDiagnostic(e)));
+    const booted = bootstrap().then(() => true, (e) => {
+      toast.error(uiDiagnostic(e));
+      return false;
+    });
+    // A new message asked for from the menu bar opens once the mailboxes are known, so it
+    // starts from the right sender.
+    const composeAsked = () => {
+      void booted.then((ready) => {
+        if (ready && !stopped) useWaftmailStore.getState().openCompose();
+      });
+    };
     const showDelivery = (result: Pick<SendResponse, "outcome" | "detail">) => {
       if (result.outcome === "sent") toast.success(uiDiagnostic(result.detail));
       else if (result.outcome === "uncertain") toast.warning(uiDiagnostic(result.detail));
       else toast.error(uiDiagnostic(result.detail));
     };
     const delivery = api.onDelivery(showDelivery);
+    const aiConfigChanged = api.onAiConfigChanged((cfg) => useWaftmailStore.getState().setAiConfig(cfg));
     const syncListening = api.onSyncStatus((payload) => setSyncStatus(payload));
     // What happened while no page was there (its predecessor was released in the background,
     // or Waft started in the background): how sends ended, and where each account's sync
     // stands. Asked for only once this page is listening; from then on it hears them itself.
-    void Promise.all([delivery, syncListening])
+    const composeRequested = onComposeRequested(composeAsked);
+    void Promise.all([delivery, syncListening, composeRequested])
       .then(() => api.takeMissedEvents())
       .then((missed) => {
         const deliveries = Array.isArray(missed?.deliveries) ? missed.deliveries : [];
         for (const result of deliveries) {
           if (typeof result?.outcome === "string" && typeof result.detail === "string") showDelivery(result);
         }
+        if (missed?.composeRequested === true) composeAsked();
         const statuses = Array.isArray(missed?.syncStatuses) ? missed.syncStatuses : [];
         for (const status of statuses) {
           // Anything this page has heard itself by now is newer.
@@ -274,8 +287,10 @@ export function App() {
       stopped = true;
       void releaseRequested.then((off) => off()).catch(() => {});
       void delivery.then((off) => off());
+      void aiConfigChanged.then((off) => off()).catch(() => {});
       void composeFinished.then((off) => off());
       void settingsRequested.then((off) => off());
+      void composeRequested.then((off) => off());
       void accountSyncChanged.then((off) => off()).catch(() => {});
       document.removeEventListener("visibilitychange", onVisibilityChange);
       window.clearTimeout(trimTimer);

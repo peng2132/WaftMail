@@ -109,7 +109,8 @@ struct Service {
 impl Service {
     async fn open(db: &Database) -> Result<Self, String> {
         let connection = db.account_sync_state()?.ok_or(NO_CONNECTION)?.connection;
-        let dav = Dav::credentials(dav::endpoint(&connection.url)?)?;
+        let dav = Dav::credentials(dav::endpoint(&connection.url)?)?
+            .pinned(connection.certificate.as_deref())?;
         let cfg = connection.clone();
         let password = native(move || Ok(Secret::load(&cfg)?.password)).await?;
         Ok(Self {

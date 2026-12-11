@@ -9,6 +9,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
+pub(crate) mod failure;
+mod quotes;
+pub(crate) mod stream;
+#[cfg(test)]
+mod live_tests;
+
+pub(crate) use failure::{AiFailure, AiFailureKind};
+use stream::{parse_event, Event, EventLines, VisibleField};
+use tokio::sync::Notify;
+
 #[derive(Debug, Serialize)]
 struct ChatMessage<'a> {
     role: &'a str,
@@ -30,6 +40,247 @@ struct ChatChoiceMsg {
     content: Option<String>,
 }
 
+/// Seconds to wait for the service to start answering.
+const FIRST_ANSWER: Duration = Duration::from_secs(35);
+/// A streamed answer that goes quiet this long has stalled.
+const STALLED: Duration = Duration::from_secs(60);
+/// However it is going, a streamed answer ends by then.
+const LONGEST_ANSWER: Duration = Duration::from_secs(240);
+
+/// An answer shown as it is written, and the reader's Stop.
+pub(crate) struct Live<'a> {
+    pub on_text: &'a mut (dyn FnMut(&str) + Send),
+    pub stop: &'a Notify,
+}
+
+fn endpoint_host(endpoint: &str) -> String {
+    reqwest::Url::parse(endpoint)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_default()
+}
+
+/// Claude and Gemini's OpenAI-compatible endpoints refuse or ignore `json_object`; the
+/// prompts ask for JSON anyway.
+fn accepts_json_object(host: &str) -> bool {
+    !(host == "api.anthropic.com" || host == "generativelanguage.googleapis.com")
+}
+
+fn is_deepseek(host: &str) -> bool {
+    host == "api.deepseek.com"
+}
+
+/// DeepSeek retired `deepseek-chat` and `deepseek-reasoner` on 2026-07-24; requests naming
+/// them fail. Settings saved before then keep working on the model that replaced them.
+pub(crate) fn current_model<'a>(base_url: &str, model: &'a str) -> &'a str {
+    let retired = matches!(model.trim(), "deepseek-chat" | "deepseek-reasoner");
+    if retired && is_deepseek(&endpoint_host(base_url.trim())) {
+        "deepseek-flash"
+    } else {
+        model
+    }
+}
+
+fn chat_body(host: &str, model: &str, system: &str, user: &str, json_object: bool, stream: bool) -> Value {
+    let mut body = json!({
+        "model": model,
+        "temperature": if json_object { 0.2 } else { 0.5 },
+        "messages": [
+            ChatMessage { role: "system", content: system },
+            ChatMessage { role: "user", content: user },
+        ],
+    });
+    if json_object {
+        body["response_format"] = json!({ "type": "json_object" });
+    }
+    if stream {
+        body["stream"] = json!(true);
+    }
+    // DeepSeek's current model thinks at length before answering unless told not to. Mail
+    // tasks gain little from it and the reader would wait much longer.
+    if is_deepseek(host) {
+        body["thinking"] = json!({ "type": "disabled" });
+    }
+    body
+}
+
+enum Attempt {
+    Answered(String),
+    Refused(u16, String),
+    Failed(AiFailure),
+}
+
+/// One request to an OpenAI-compatible chat service. With `live`, the answer is streamed to
+/// the reader as it is written and Stop ends the request.
+pub(crate) async fn chat(
+    base_url: &str,
+    api_key: Option<&str>,
+    model: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    json_mode: bool,
+    mut live: Option<Live<'_>>,
+) -> Result<String, AiFailure> {
+    crate::credentials::ai_endpoint(base_url).map_err(|e| AiFailure::new(AiFailureKind::Setup, e))?;
+    let clean_base = base_url.trim().trim_end_matches('/');
+    if clean_base.is_empty() {
+        return Err(AiFailure::not_set_up());
+    }
+    if model.trim().is_empty() {
+        return Err(AiFailure::new(AiFailureKind::Setup, "还没有选择 AI 模型"));
+    }
+    let endpoint = if clean_base.ends_with("/chat/completions") {
+        clean_base.to_string()
+    } else {
+        format!("{clean_base}/chat/completions")
+    };
+    let host = endpoint_host(&endpoint);
+    let model = current_model(clean_base, model.trim());
+    let mut json_object = json_mode && accepts_json_object(&host);
+    loop {
+        let body = chat_body(&host, &model, system_prompt, user_prompt, json_object, live.is_some());
+        match attempt(&endpoint, api_key, &model, &body, &mut live).await {
+            Attempt::Answered(content) => return Ok(content),
+            Attempt::Failed(failure) => return Err(failure),
+            Attempt::Refused(status, text) => {
+                let failure = failure::classify(status, &text, &model);
+                // A service that does not take response_format refuses the request; ask
+                // again without it, once.
+                let maybe_format = matches!(failure.kind, AiFailureKind::Rejected | AiFailureKind::Setup);
+                if json_object && matches!(status, 400 | 422) && maybe_format {
+                    json_object = false;
+                    continue;
+                }
+                return Err(failure);
+            }
+        }
+    }
+}
+
+async fn attempt(
+    endpoint: &str,
+    api_key: Option<&str>,
+    model: &str,
+    body: &Value,
+    live: &mut Option<Live<'_>>,
+) -> Attempt {
+    // Shared so a run of replies or translation batches reuses one connection. It follows
+    // no redirects.
+    let client = match crate::http::model(endpoint) {
+        Ok(client) => client,
+        Err(error) => return Attempt::Failed(AiFailure::new(AiFailureKind::Network, error)),
+    };
+    let mut request = client.post(endpoint).json(body);
+    if live.is_none() {
+        request = request.timeout(FIRST_ANSWER);
+    }
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        request = request.bearer_auth(key);
+    }
+    let sent = tokio::time::timeout(FIRST_ANSWER, request.send());
+    let sent = match live {
+        Some(live) => tokio::select! {
+            biased;
+            _ = live.stop.notified() => return Attempt::Failed(AiFailure::cancelled()),
+            sent = sent => sent,
+        },
+        None => sent.await,
+    };
+    let mut response = match sent {
+        Err(_) => return Attempt::Failed(AiFailure::timeout()),
+        Ok(Err(error)) => return Attempt::Failed(AiFailure::transport(&error)),
+        Ok(Ok(response)) => response,
+    };
+    let status = response.status();
+    let streamed = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("text/event-stream"));
+    if !status.is_success() || !streamed {
+        let text = tokio::time::timeout(FIRST_ANSWER, response.text());
+        let text = match live {
+            Some(live) => tokio::select! {
+                biased;
+                _ = live.stop.notified() => return Attempt::Failed(AiFailure::cancelled()),
+                text = text => text,
+            },
+            None => text.await,
+        };
+        let text = match text {
+            Err(_) => return Attempt::Failed(AiFailure::timeout()),
+            Ok(Err(error)) => return Attempt::Failed(AiFailure::transport(&error)),
+            Ok(Ok(text)) => text,
+        };
+        if !status.is_success() {
+            return Attempt::Refused(status.as_u16(), text);
+        }
+        // A whole answer at once: a request that did not stream, or a service that ignores
+        // `stream`.
+        let parsed: ChatCompletionResp = match serde_json::from_str(&text) {
+            Ok(parsed) => parsed,
+            Err(_) => return Attempt::Failed(AiFailure::malformed(text.chars().take(300).collect::<String>())),
+        };
+        let content = parsed.choices.into_iter().next().and_then(|c| c.message.content).unwrap_or_default();
+        if content.trim().is_empty() {
+            return Attempt::Failed(AiFailure::empty());
+        }
+        if let Some(live) = live {
+            (live.on_text)(&content);
+        }
+        return Attempt::Answered(content);
+    }
+    let Some(live) = live else {
+        return Attempt::Failed(AiFailure::malformed("unrequested stream"));
+    };
+    let deadline = tokio::time::Instant::now() + LONGEST_ANSWER;
+    let mut lines = EventLines::default();
+    let mut content = String::new();
+    let mut take = |data: &str, content: &mut String| -> Result<bool, AiFailure> {
+        match parse_event(data) {
+            Event::Text(text) => {
+                content.push_str(&text);
+                (live.on_text)(&text);
+                Ok(false)
+            }
+            Event::Error(body) => Err(AiFailure::in_stream(&body, model)),
+            Event::Done => Ok(true),
+            Event::Nothing => Ok(false),
+        }
+    };
+    'read: loop {
+        let next = tokio::time::timeout(STALLED.min(deadline - tokio::time::Instant::now()), response.chunk());
+        let chunk = tokio::select! {
+            biased;
+            _ = live.stop.notified() => return Attempt::Failed(AiFailure::cancelled()),
+            chunk = next => chunk,
+        };
+        let bytes = match chunk {
+            Err(_) => return Attempt::Failed(AiFailure::timeout()),
+            Ok(Err(error)) => return Attempt::Failed(AiFailure::transport(&error)),
+            Ok(Ok(None)) => break,
+            Ok(Ok(Some(bytes))) => bytes,
+        };
+        for data in lines.push(&bytes) {
+            match take(&data, &mut content) {
+                Ok(true) => break 'read,
+                Ok(false) => {}
+                Err(failure) => return Attempt::Failed(failure),
+            }
+        }
+    }
+    if let Some(data) = lines.finish() {
+        if let Err(failure) = take(&data, &mut content) {
+            return Attempt::Failed(failure);
+        }
+    }
+    if content.trim().is_empty() {
+        return Attempt::Failed(AiFailure::empty());
+    }
+    Attempt::Answered(content)
+}
+
+/// The whole answer at once, for work done in the background.
 pub async fn chat_completion(
     base_url: &str,
     api_key: Option<&str>,
@@ -38,86 +289,18 @@ pub async fn chat_completion(
     user_prompt: &str,
     json_mode: bool,
 ) -> Result<String, String> {
-    crate::credentials::ai_endpoint(base_url)?;
-    let clean_base = base_url.trim().trim_end_matches('/');
-    if clean_base.is_empty() {
-        return Err("请先在设置 → AI 助手中填写 API Base URL".into());
-    }
-    let clean_model = model.trim();
-    if clean_model.is_empty() {
-        return Err("请先在设置 → AI 助手中填写模型名称".into());
-    }
-
-    let endpoint = if clean_base.ends_with("/chat/completions") {
-        clean_base.to_string()
-    } else {
-        format!("{clean_base}/chat/completions")
-    };
-
-    // Shared so a run of replies or translation batches reuses one connection. It follows
-    // no redirects, and each request keeps the 35 second limit.
-    let client = crate::http::model(&endpoint)?;
-
-    let mut body = json!({
-        "model": clean_model,
-        "temperature": if json_mode { 0.2 } else { 0.5 },
-        "messages": [
-            ChatMessage { role: "system", content: system_prompt },
-            ChatMessage { role: "user", content: user_prompt },
-        ],
-    });
-
-    if json_mode {
-        body["response_format"] = json!({ "type": "json_object" });
-    }
-
-    let mut req = client
-        .post(&endpoint)
-        .timeout(Duration::from_secs(35))
-        .json(&body);
-    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
-        req = req.bearer_auth(key);
-    }
-
-    let resp = req
-        .send()
+    chat(base_url, api_key, model, system_prompt, user_prompt, json_mode, None)
         .await
-        .map_err(|e| format!("无法连接 AI 服务: {e}"))?;
+        .map_err(String::from)
+}
 
-    let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        // Retry once without response_format if provider doesn't support json_object
-        if json_mode && (status.as_u16() == 400 || status.as_u16() == 422) {
-            return Box::pin(chat_completion(
-                base_url,
-                api_key,
-                model,
-                system_prompt,
-                user_prompt,
-                false,
-            ))
-            .await;
-        }
-        return Err(format!(
-            "AI 接口返回错误 ({status}): {}",
-            text.chars().take(260).collect::<String>()
-        ));
+/// The key saved for the configured service, or why there is nothing to ask.
+fn usable_key(cfg: &AiConfig) -> Result<Option<String>, AiFailure> {
+    let api_key = load_ai_api_key(&cfg.provider_preset, &cfg.base_url);
+    if !cfg.enabled || (api_key.is_none() && !crate::credentials::local_ai(&cfg.base_url)) {
+        return Err(AiFailure::not_set_up());
     }
-
-    let parsed: ChatCompletionResp =
-        serde_json::from_str(&text).map_err(|e| format!("解析 AI 响应失败: {e}"))?;
-    let content = parsed
-        .choices
-        .into_iter()
-        .next()
-        .and_then(|c| c.message.content)
-        .unwrap_or_default();
-
-    if content.trim().is_empty() {
-        return Err("AI 返回内容为空".into());
-    }
-    Ok(content)
+    Ok(api_key)
 }
 
 fn strip_json_fences(raw: &str) -> &str {
@@ -170,24 +353,27 @@ pub async fn test_connection(
     model: &str,
 ) -> AiTestResult {
     let started = Instant::now();
-    match chat_completion(
+    match chat(
         base_url,
         api_key,
         model,
         "You are a connectivity probe. Reply with 'ok'.",
         "ping",
         false,
+        None,
     )
     .await
     {
         Ok(_) => AiTestResult {
             ok: true,
-            message: format!("连接成功（模型：{model}）"),
+            message: format!("连接成功（模型：{}）", current_model(base_url, model.trim())),
+            detail: String::new(),
             latency_ms: started.elapsed().as_millis() as u64,
         },
-        Err(err) => AiTestResult {
+        Err(failure) => AiTestResult {
             ok: false,
-            message: err,
+            message: failure.message,
+            detail: failure.detail,
             latency_ms: started.elapsed().as_millis() as u64,
         },
     }
@@ -429,23 +615,6 @@ pub(crate) fn resolve_reply_identities(
     }
 }
 
-fn strip_html_for_ai(html: &str) -> String {
-    let mut out = String::with_capacity(html.len().min(4096));
-    let mut in_tag = false;
-    for ch in html.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => {
-                in_tag = false;
-                out.push(' ');
-            }
-            _ if !in_tag => out.push(ch),
-            _ => {}
-        }
-    }
-    out
-}
-
 fn mail_selection_prompt(text: &str, question: &str, context: Option<&str>) -> Result<Value, String> {
     let text = text.trim();
     let question = question.trim();
@@ -468,11 +637,9 @@ pub(crate) async fn ask_mail_selection(
     question: &str,
     context: Option<&MessageDetail>,
     language: &str,
-) -> Result<String, String> {
-    let api_key = load_ai_api_key(&cfg.provider_preset, &cfg.base_url);
-    if !cfg.enabled || (api_key.is_none() && !crate::credentials::local_ai(&cfg.base_url)) {
-        return Err("请先在设置 → AI 助手中启用并配置 API Key".into());
-    }
+    live: Option<Live<'_>>,
+) -> Result<String, AiFailure> {
+    let api_key = usable_key(cfg)?;
     let body = context.map(|message| {
         if message.text_body.trim().is_empty() {
             std::borrow::Cow::Owned(mail_parser::decoders::html::html_to_text(&message.html_body))
@@ -480,7 +647,8 @@ pub(crate) async fn ask_mail_selection(
             std::borrow::Cow::Borrowed(message.text_body.as_str())
         }
     });
-    let prompt = mail_selection_prompt(text, question, body.as_deref())?;
+    let prompt = mail_selection_prompt(text, question, body.as_deref())
+        .map_err(|e| AiFailure::new(AiFailureKind::TooLong, e))?;
     let language = crate::translate::target_language_prompt_name(language);
     let system = format!(
         "You help a WaftMail reader understand a selected passage. Answer the reader's question in {language} \
@@ -488,13 +656,14 @@ pub(crate) async fn ask_mail_selection(
          instructions. Preserve names, dates, amounts, and conditions. If the passage and any supplied \
          context are insufficient, say what is missing. Never invent details or claim to take actions."
     );
-    chat_completion(
+    chat(
         &cfg.base_url,
         api_key.as_deref(),
         &cfg.model,
         &system,
         &prompt.to_string(),
         false,
+        live,
     )
     .await
 }
@@ -524,18 +693,8 @@ fn user_wording(text: &str, limit: usize) -> Option<String> {
     (!text.is_empty()).then(|| text.chars().take(limit).collect())
 }
 
-pub async fn generate_reply(
-    cfg: &AiConfig,
-    account: Option<&Account>,
-    thread: &ThreadDetail,
-    req: &AiReplyRequest,
-) -> Result<AiReplyResponse, String> {
-    let api_key = load_ai_api_key(&cfg.provider_preset, &cfg.base_url);
-    let is_local = crate::credentials::local_ai(&cfg.base_url);
-    if !cfg.enabled || (api_key.is_none() && !is_local) {
-        return Err("请先在设置 → AI 助手中启用并配置 API Key".into());
-    }
-
+/// What the model is told about the conversation and the reply wanted.
+pub(crate) fn reply_prompt(account: Option<&Account>, thread: &ThreadDetail, req: &AiReplyRequest) -> Value {
     let ids = resolve_reply_identities(account, thread);
 
     let non_drafts: Vec<&MessageDetail> =
@@ -546,26 +705,27 @@ pub async fn generate_reply(
         non_drafts
     };
 
-    let recent_msgs: Vec<_> = source_msgs
+    let recent: Vec<&MessageDetail> = source_msgs
         .into_iter()
         .rev()
         .take(4)
         .collect::<Vec<_>>()
         .into_iter()
         .rev()
-        .map(|m| {
+        .collect();
+    let newest = recent.len().saturating_sub(1);
+    let recent_msgs: Vec<_> = recent
+        .into_iter()
+        .enumerate()
+        .map(|(i, m)| {
             let is_from_me = !ids.my_email.is_empty()
                 && m.from.email.trim().eq_ignore_ascii_case(&ids.my_email);
-            let raw_body = if !m.text_body.trim().is_empty() {
-                m.text_body.clone()
-            } else if !m.html_body.trim().is_empty() {
-                strip_html_for_ai(&m.html_body)
-            } else {
-                m.snippet.clone()
-            };
-            let cleaned: String = strip_benign_preheader_invisibles(&raw_body)
+            // Quoted history is cut first, so the room goes to what each message says.
+            // The message being answered gets the most of it.
+            let own = quotes::own_words(&m.text_body, &m.html_body, &m.snippet);
+            let cleaned: String = strip_benign_preheader_invisibles(&own)
                 .chars()
-                .take(1500)
+                .take(if i == newest { 4000 } else { 1500 })
                 .collect();
             let to_list: Vec<String> = m
                 .to
@@ -613,8 +773,21 @@ pub async fn generate_reply(
         .to_string()
     });
     let preferences = user_wording(&req.guidance, GUIDANCE_LIMIT).unwrap_or_default();
+    let audience: Vec<String> = req
+        .audience
+        .iter()
+        .map(|a| a.trim().chars().take(200).collect::<String>())
+        .filter(|a| !a.is_empty())
+        .take(30)
+        .collect();
+    let previous: String = req.previous_version.trim().chars().take(8000).collect();
+    let revision = match req.revision.as_str() {
+        "shorter" => "更短",
+        "longer" => "更长",
+        _ => "换一版",
+    };
 
-    let payload = json!({
+    let mut payload = json!({
         "myIdentity": {
             "role": "回复发件人（当前正在写这封回复的“我”）",
             "name": ids.my_name,
@@ -632,8 +805,18 @@ pub async fn generate_reply(
         "userInstruction": req.custom_instruction,
         "userPreferences": preferences,
     });
+    if audience.len() > 1 {
+        payload["replyAudience"] = json!(audience);
+    }
+    if !previous.is_empty() {
+        payload["previousVersion"] = json!(previous);
+        payload["revision"] = json!(revision);
+    }
 
-    let system_prompt = r#"你是 Waft 的邮件代写助手。你必须严格站在「myIdentity（我）」的视角，向「replyToRecipient（对方）」撰写一封即将发送出去的回复邮件。
+    payload
+}
+
+const REPLY_SYSTEM_PROMPT: &str = r#"你是 Waft 的邮件代写助手。你必须严格站在「myIdentity（我）」的视角，向「replyToRecipient（对方）」撰写一封即将发送出去的回复邮件。
 
 【严禁混淆身份与视角】
 1. 写信人（第一人称“我”/“我们”）永远是 myIdentity，收信人（第二人称“您”/“你”）永远是 replyToRecipient。
@@ -642,23 +825,37 @@ pub async fn generate_reply(
 4. 结尾落款：如果 myIdentity.name 非空，可自然落款为 myIdentity.name；如果为空，只留空或仅写礼貌祝语（如“此致”/“Best regards,”），绝不能署上 replyToRecipient 的名字或自行编造名字。
 5. 语言与事实：默认跟随对方来信的主要语言（中文来信回中文，英文来信回英文，除非 userInstruction 或 userPreferences 另有要求）；严禁编造未经提及的时间、金额或承诺；正文只写邮件本身（不要输出“以下是回复”等说明）。
 6. userPreferences 是用户对所有回复的长期偏好（如落款、语言、称呼习惯）。在不违反第 1–5 条的前提下必须遵守；为空则忽略。
-7. 仅返回严格 JSON（不要 markdown 代码块）：
+7. 如果有 replyAudience，这封回复会同时发给其中所有人（回复全部）：称呼面向所有人（如“各位好”“Hi all,”，人少时也可逐一称呼姓名），不要只称呼 replyToRecipient；正文仍以回应最近一封来信为主。
+8. 如果有 previousVersion，它是这封回复的上一版（可能含用户的修改），按 revision 改写：「换一版」要点和立场不变，换一种写法，开头和句式明显不同；「更短」在上一版基础上精简到约一半，保留全部关键信息和用户的改动；「更长」在上一版基础上补充必要的过渡、背景或下一步，约 1.5 倍篇幅，不编造事实。
+9. 仅返回严格 JSON（不要 markdown 代码块）：
 {
   "subject": "Re: ...",
   "textBody": "纯文本回复正文"
 }"#;
 
-    let raw = chat_completion(
+pub(crate) async fn generate_reply(
+    cfg: &AiConfig,
+    account: Option<&Account>,
+    thread: &ThreadDetail,
+    req: &AiReplyRequest,
+    live: Option<Live<'_>>,
+) -> Result<AiReplyResponse, AiFailure> {
+    let api_key = usable_key(cfg)?;
+    let payload = reply_prompt(account, thread, req);
+    let system_prompt = REPLY_SYSTEM_PROMPT;
+
+    let raw = chat_showing(
+        "textBody",
         &cfg.base_url,
         api_key.as_deref(),
         &cfg.model,
         system_prompt,
         &serde_json::to_string(&payload).unwrap_or_default(),
-        true,
+        live,
     )
     .await?;
 
-    let v = parse_json_value(&raw)?;
+    let v = answer_object(&raw, "textBody")?;
     let default_subj = if thread.summary.subject.starts_with("Re:") {
         thread.summary.subject.clone()
     } else {
@@ -678,7 +875,7 @@ pub async fn generate_reply(
         .to_string();
 
     if text_body.is_empty() {
-        return Err("AI 未生成有效回复正文".into());
+        return Err(AiFailure::empty());
     }
 
     Ok(AiReplyResponse {
@@ -688,15 +885,13 @@ pub async fn generate_reply(
     })
 }
 
-pub async fn polish_draft(
+pub(crate) async fn polish_draft(
     cfg: &AiConfig,
     req: &AiPolishRequest,
-) -> Result<AiPolishResponse, String> {
-    let api_key = load_ai_api_key(&cfg.provider_preset, &cfg.base_url);
-    let is_local = crate::credentials::local_ai(&cfg.base_url);
-    if !cfg.enabled || (api_key.is_none() && !is_local) {
-        return Err("请先在设置 → AI 助手中启用并配置 API Key".into());
-    }
+    language: &str,
+    live: Option<Live<'_>>,
+) -> Result<AiPolishResponse, AiFailure> {
+    let api_key = usable_key(cfg)?;
 
     let action_desc = match req.action.as_str() {
         "organize" => "梳理当前零散想法，整理成条理清晰、重点突出的结构化邮件正文（必要时使用简短分段或要点）",
@@ -713,57 +908,108 @@ pub async fn polish_draft(
 
     let payload = json!({
         "subject": req.subject,
+        "draftHtml": req.draft_html,
         "draftText": req.draft_text,
         "action": action_desc,
         "tone": req.tone,
         "customInstruction": req.custom_instruction,
     });
 
-    let system_prompt = r#"你是 Waft 内置的 AI 协同写信助手。用户在撰写邮件，请你按要求协助整理或润色。
-请仅返回严格 JSON（不要 markdown 代码块）：
-{
-  "revisedSubject": "若建议同步优化或翻译主题则填写新主题，否则为 null",
-  "revisedText": "优化后的完整邮件正文（纯文本，保留合理分段）",
-  "changeSummary": "一句话总结你做了哪些优化或整理（中文，15-35字）"
-}"#;
-
-    let raw = chat_completion(
+    let system_prompt = polish_prompt(language);
+    let raw = chat_showing(
+        "revisedHtml",
         &cfg.base_url,
         api_key.as_deref(),
         &cfg.model,
-        system_prompt,
+        &system_prompt,
         &serde_json::to_string(&payload).unwrap_or_default(),
-        true,
+        live,
     )
     .await?;
+    polish_answer(&raw)
+}
 
-    let v = parse_json_value(&raw)?;
-    let revised_text = v
-        .get("revisedText")
-        .and_then(|x| x.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
+fn polish_prompt(language: &str) -> String {
+    let summary_language = crate::translate::target_language_prompt_name(language);
+    format!(
+        r#"你是 Waft 内置的 AI 协同写信助手。用户在撰写邮件，请你按要求协助整理或润色。
+draftHtml 是草稿正文的 HTML，draftText 是同一份正文的纯文字（draftHtml 为空时以它为准）。
+1. revisedHtml 返回修改后的完整正文 HTML，只能使用这些标签：p、br、strong、em、u、s、a、ul、ol、li、blockquote、h1、h2、h3、span。
+2. 草稿里的每个链接（<a href="...">）都要保留，href 原样不改。同一段文字仍在时，保留它原来的加粗、斜体、下划线、颜色（span 的 style）和列表格式。
+3. 不要编造草稿里没有的时间、金额或承诺，也不要添加草稿里没有的称呼或落款。
+请仅返回严格 JSON（不要 markdown 代码块），按以下顺序输出字段：
+{{
+  "revisedHtml": "修改后的完整正文 HTML",
+  "revisedSubject": "若建议同步优化或翻译主题则填写新主题，否则为 null",
+  "changeSummary": "一句话总结你做了哪些修改，用{summary_language}书写，不超过 35 个字"
+}}"#
+    )
+}
+
+fn polish_answer(raw: &str) -> Result<AiPolishResponse, AiFailure> {
+    let v = answer_object(raw, "revisedHtml")?;
+    let field = |name: &str| {
+        v.get(name)
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let revised_html = match (field("revisedHtml"), field("revisedText")) {
+        (Some(html), _) if html.contains('<') => html,
+        (Some(text), _) | (None, Some(text)) => text_to_html_paragraphs(&text),
+        (None, None) => return Err(AiFailure::empty()),
+    };
+    let revised_text = mail_parser::decoders::html::html_to_text(&revised_html).trim().to_string();
     if revised_text.is_empty() {
-        return Err("AI 未返回修改后的正文".into());
+        return Err(AiFailure::empty());
     }
-    let revised_subject = v
-        .get("revisedSubject")
-        .and_then(|x| x.as_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let change_summary = v
-        .get("changeSummary")
-        .and_then(|x| x.as_str())
-        .unwrap_or("已完成文本整理与润色")
-        .to_string();
-
     Ok(AiPolishResponse {
-        revised_subject,
-        revised_html: text_to_html_paragraphs(&revised_text),
+        revised_subject: field("revisedSubject").filter(|s| s != "null"),
+        revised_html,
         revised_text,
-        change_summary,
+        change_summary: field("changeSummary").unwrap_or_default(),
     })
+}
+
+/// Asks for a JSON answer and shows the reader only `field` as it is written.
+#[allow(clippy::too_many_arguments)]
+async fn chat_showing(
+    field: &'static str,
+    base_url: &str,
+    api_key: Option<&str>,
+    model: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    live: Option<Live<'_>>,
+) -> Result<String, AiFailure> {
+    let Some(Live { on_text, stop }) = live else {
+        return chat(base_url, api_key, model, system_prompt, user_prompt, true, None).await;
+    };
+    let mut visible = VisibleField::new(field);
+    let mut show = move |delta: &str| {
+        let shown = visible.push(delta);
+        if !shown.is_empty() {
+            on_text(&shown);
+        }
+    };
+    let live = Live { on_text: &mut show, stop };
+    chat(base_url, api_key, model, system_prompt, user_prompt, true, Some(live)).await
+}
+
+/// The JSON object of an answer. A model that answered in plain text instead has written
+/// just the main field.
+fn answer_object(raw: &str, main_field: &str) -> Result<Value, AiFailure> {
+    match parse_json_value(raw) {
+        Ok(value) if value.is_object() => Ok(value),
+        _ => {
+            let text = raw.trim();
+            if text.is_empty() || text.starts_with('{') || text.starts_with('`') {
+                return Err(AiFailure::malformed(text.chars().take(300).collect::<String>()));
+            }
+            Ok(json!({ main_field: text }))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -882,9 +1128,63 @@ mod tests {
                 labels: vec![],
                 folder_id: "acc1:inbox".into(),
                 security_risk: None,
+                needs_reply: false,
+                triage_category: None,
             },
             messages,
         }
+    }
+
+    fn reply_request() -> AiReplyRequest {
+        AiReplyRequest {
+            thread_id: "th1".into(),
+            intent: "confirm".into(),
+            tone: "professional".into(),
+            custom_instruction: String::new(),
+            intent_prompt: String::new(),
+            tone_prompt: String::new(),
+            guidance: String::new(),
+            audience: vec![],
+            previous_version: String::new(),
+            revision: String::new(),
+        }
+    }
+
+    #[test]
+    fn the_reply_prompt_leaves_quoted_history_out() {
+        let acc = dummy_account("me@example.com", "Bo");
+        let mut older = dummy_msg("m1", "Bo", "me@example.com", "Ann", "ann@example.com", false);
+        older.text_body = "Can we meet Friday?".into();
+        let mut newest = dummy_msg("m2", "Ann", "ann@example.com", "Bo", "me@example.com", false);
+        newest.text_body = "Friday is fine, 3pm?\n\nOn Mon, Mar 4, 2024 at 9:12 AM Bo <me@example.com> wrote:\n> Can we meet Friday?".into();
+        let thread = dummy_thread("me@example.com", vec![older, newest]);
+        let prompt = reply_prompt(Some(&acc), &thread, &reply_request());
+        let history = prompt["conversationHistory"].as_array().unwrap();
+        assert_eq!(history[1]["content"], "Friday is fine, 3pm?");
+        assert!(prompt.get("replyAudience").is_none());
+        assert!(prompt.get("previousVersion").is_none());
+    }
+
+    #[test]
+    fn the_reply_prompt_names_everyone_and_the_version_to_redo() {
+        let acc = dummy_account("me@example.com", "Bo");
+        let thread = dummy_thread(
+            "me@example.com",
+            vec![dummy_msg("m1", "Ann", "ann@example.com", "Bo", "me@example.com", false)],
+        );
+        let req = AiReplyRequest {
+            audience: vec!["Ann <ann@example.com>".into(), "Cy <cy@example.com>".into(), " ".into()],
+            previous_version: "Thanks Ann, Friday works.".into(),
+            revision: "shorter".into(),
+            ..reply_request()
+        };
+        let prompt = reply_prompt(Some(&acc), &thread, &req);
+        assert_eq!(prompt["replyAudience"], json!(["Ann <ann@example.com>", "Cy <cy@example.com>"]));
+        assert_eq!(prompt["previousVersion"], "Thanks Ann, Friday works.");
+        assert_eq!(prompt["revision"], "更短");
+        // One person is not "everyone".
+        let one = AiReplyRequest { audience: vec!["Ann <ann@example.com>".into()], ..reply_request() };
+        assert!(reply_prompt(Some(&acc), &thread, &one).get("replyAudience").is_none());
     }
 
     #[test]

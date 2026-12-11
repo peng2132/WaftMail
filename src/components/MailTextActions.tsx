@@ -1,5 +1,5 @@
 import * as Popover from "@radix-ui/react-popover";
-import { Check, Copy, Languages, LoaderCircle, Send, Sparkles, X } from "lucide-react";
+import { Check, Copy, Languages, LoaderCircle, Send, Sparkles, Square, X } from "lucide-react";
 import { useEffect, useRef, useState, type RefObject } from "react";
 import { toast } from "sonner";
 import { uiDiagnostic, uiText, useUiLanguage } from "@/i18n";
@@ -8,6 +8,10 @@ import { languageLabel, TRANSLATION_LANGUAGES } from "@/lib/emailTranslator";
 import { MAIL_TEXT_ACTION, readMailTextSelection, type MailTextAction, type MailTextSelection } from "@/lib/mailTextSelection";
 import { api } from "@/lib/tauri";
 import { useWaftmailSelect } from "@/store/useWaftmailStore";
+import { aiReady } from "@/lib/aiPresets";
+import { asAiFailure, type AiFailure, type AiRun } from "@/lib/aiStream";
+import { AiFailureNotice } from "@/components/AiFailureNotice";
+import { AiQuickSetup } from "@/components/AiQuickSetup";
 
 type View = {
   kind: "menu" | "translate" | "ai";
@@ -232,7 +236,7 @@ function SelectionPanel({
   defaultTarget: string;
   onClose: () => void;
 }) {
-  const { aiConfig, setSettingsOpen } = useWaftmailSelect("aiConfig", "setSettingsOpen");
+  const { aiConfig } = useWaftmailSelect("aiConfig");
   const [target, setTarget] = useState(defaultTarget);
   const [retry, setRetry] = useState(0);
   const [question, setQuestion] = useState("");
@@ -245,9 +249,15 @@ function SelectionPanel({
   const aiRequest = useRef<{ question: string; contextMessageId?: string } | undefined>(undefined);
   const generation = useRef(0);
   const translating = kind === "translate";
+  const [aiFailure, setAiFailure] = useState<AiFailure | null>(null);
+  // Setup shown because the last question needs it (a refused key, a missing model).
+  const [fixing, setFixing] = useState(false);
+  const running = useRef<AiRun<string> | null>(null);
+  const aiUsable = aiReady(aiConfig);
 
   useEffect(() => () => {
     generation.current++;
+    running.current?.stop();
     window.clearTimeout(copiedTimer.current);
   }, []);
 
@@ -281,6 +291,7 @@ function SelectionPanel({
     generation.current++;
     setResult("");
     setError("");
+    setAiFailure(null);
     setBusy(true);
     window.clearTimeout(copiedTimer.current);
     setCopied(false);
@@ -290,14 +301,29 @@ function SelectionPanel({
     aiRequest.current = request;
     resetResult();
     const attempt = generation.current;
+    const run = api.aiAskMailSelection(selection.text, request.question, request.contextMessageId, (piece) => {
+      if (attempt === generation.current) setResult((answer) => answer + piece);
+    });
+    running.current = run;
     try {
-      const response = await api.aiAskMailSelection(selection.text, request.question, request.contextMessageId);
+      const response = await run.result;
       if (attempt === generation.current) setResult(response);
     } catch (cause) {
-      if (attempt === generation.current) setError(uiDiagnostic(cause));
+      const failed = asAiFailure(cause);
+      if (attempt === generation.current && failed.kind !== "cancelled") setAiFailure(failed);
     } finally {
-      if (attempt === generation.current) setBusy(false);
+      if (attempt === generation.current) {
+        running.current = null;
+        setBusy(false);
+      }
     }
+  };
+  // What was written so far stays; the request ends.
+  const stop = () => {
+    generation.current++;
+    running.current?.stop();
+    running.current = null;
+    setBusy(false);
   };
   const submit = (prompt: string) => ask({
     question: prompt.trim(),
@@ -344,7 +370,7 @@ function SelectionPanel({
         </button>
       </div>
       <div className="min-h-0 space-y-2.5 overflow-auto overscroll-contain px-3.5 py-3 waftmail-scroll">
-        {!translating && (aiConfig?.enabled ? (
+        {!translating && (aiUsable && !fixing ? (
           <>
             <div className="flex flex-wrap gap-1.5">
               <button type="button" disabled={busy} className={cn(actionStyle, "min-h-7 bg-[var(--waftmail-wash)]")}
@@ -373,16 +399,32 @@ function SelectionPanel({
             </label>
           </>
         ) : (
-          <button type="button" className={cn(actionStyle, "bg-[var(--waftmail-wash)]")} onClick={() => {
-            onClose();
-            setSettingsOpen(true, "ai");
-          }}>{uiText("配置 AI")}</button>
+          <AiQuickSetup
+            intro={fixing && aiFailure ? uiDiagnostic(aiFailure.message) : undefined}
+            onReady={() => {
+              setFixing(false);
+              if (aiFailure && aiRequest.current) void ask(aiRequest.current);
+            }}
+          />
         ))}
         {busy && (
-          <p role="status" className="flex items-center gap-1.5 text-xs text-[var(--waftmail-ink-2)]">
+          <div role="status" className="flex items-center gap-1.5 text-xs text-[var(--waftmail-ink-2)]">
             <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden />
-            {translating ? uiText("正在翻译…") : uiText("生成中…")}
-          </p>
+            <span className="me-auto">{translating ? uiText("正在翻译…") : uiText("生成中…")}</span>
+            {!translating && (
+              <button type="button" className={cn(actionStyle, "min-h-6 bg-[var(--waftmail-wash)]")} onClick={stop}>
+                <Square className="size-3 fill-current" aria-hidden />
+                {uiText("停止")}
+              </button>
+            )}
+          </div>
+        )}
+        {aiFailure && !busy && !fixing && (
+          <AiFailureNotice
+            failure={aiFailure}
+            onRetry={() => aiRequest.current && void ask(aiRequest.current)}
+            onSetup={() => setFixing(true)}
+          />
         )}
         {error && (
           <div role="alert" className="space-y-1 text-xs text-[var(--waftmail-ink-2)]">

@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { AlertCircle, Check, CheckCircle2 } from "lucide-react";
+import { AlertCircle, Check, CheckCircle2, RotateCw } from "lucide-react";
+import { AnimatePresence, motion } from "motion/react";
+import { EASE_APPLE } from "@/lib/motion";
 import { toast } from "sonner";
-import { uiDiagnostic, uiText, useUiLanguage } from "@/i18n";
+import { getUiLanguage, uiDiagnostic, uiText, useUiLanguage } from "@/i18n";
 import { KeyPageLink } from "@/components/KeyPageLink";
 import { PressButton } from "@/components/motion/PressButton";
 import { SettingsCard, SettingsSelectRow, SettingsToggleRow } from "@/components/SettingsRows";
@@ -17,12 +19,15 @@ import {
   type DecisionServiceId,
 } from "@/lib/triage";
 import { useWaftmailSelect } from "@/store/useWaftmailStore";
-import type { AiTestResult, DecisionConfig, SaveDecisionConfigRequest } from "@/types/mail";
+import type { AiTestResult, DecisionConfig, DecisionStatus, SaveDecisionConfigRequest } from "@/types/mail";
 
 const FIELD =
   "w-full h-8 rounded-[8px] border border-[var(--waftmail-border)] bg-[var(--waftmail-settings-bg)] px-2.5 text-[12.5px] text-[var(--waftmail-ink)] outline-none focus:border-[var(--waftmail-accent)]";
 const LABEL = "block text-[11.5px] leading-4 text-[var(--waftmail-ink-3)]";
 const HINT = "text-[11px] leading-snug text-[var(--waftmail-ink-3)]";
+
+const clock = (at: number) =>
+  new Date(at).toLocaleTimeString(getUiLanguage(), { hour: "2-digit", minute: "2-digit" });
 
 const requestOf = (draft: DecisionDraft, apiKey: string | null): SaveDecisionConfigRequest => ({
   enabled: draft.enabled,
@@ -53,6 +58,10 @@ export function DecisionSettings() {
   const [testResult, setTestResult] = useState<AiTestResult | null>(null);
   const [backfilling, setBackfilling] = useState(false);
   const [stopping, setStopping] = useState(false);
+  // How sorting in the background went last time.
+  const [runtime, setRuntime] = useState<DecisionStatus | null>(null);
+  const [showWorking, setShowWorking] = useState(false);
+  const [retrying, setRetrying] = useState(false);
 
   const latest = useRef(draft);
   latest.current = draft;
@@ -98,6 +107,42 @@ export function DecisionSettings() {
       void subscription.then((unlisten) => unlisten()).catch(() => {});
     };
   }, []);
+
+  useEffect(() => {
+    let mounted = true;
+    const subscription = api.onDecisionStatus((status) => {
+      if (!mounted) return;
+      setRuntime(status);
+      if (!status.working) setRetrying(false);
+    });
+    void api.getDecisionStatus().then((status) => {
+      if (mounted) setRuntime((current) => current ?? status);
+    }).catch(() => {});
+    return () => {
+      mounted = false;
+      void subscription.then((unlisten) => unlisten()).catch(() => {});
+    };
+  }, []);
+
+  // A pass that ends at once (nothing waiting) is not worth a flicker of "working".
+  useEffect(() => {
+    if (!runtime?.working) {
+      setShowWorking(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setShowWorking(true), 400);
+    return () => window.clearTimeout(timer);
+  }, [runtime?.working]);
+
+  const retrySorting = async () => {
+    setRetrying(true);
+    try {
+      await api.decisionRetry();
+    } catch (e) {
+      setRetrying(false);
+      toast.error(uiDiagnostic(e));
+    }
+  };
 
   const toggleBackfill = async () => {
     const version = ++backfillVersion.current;
@@ -236,7 +281,14 @@ export function DecisionSettings() {
           ? { tone: "todo", text: uiText("还差模型名称，填好后开始工作") }
           : gap === "key"
             ? { tone: "todo", text: uiText("还差 API 密钥，填好后开始工作") }
-            : { tone: "ready", text: uiText("已就绪，新邮件会自动分拣") };
+            : showWorking || retrying
+              ? { tone: "working", text: uiText("正在分拣新邮件…") }
+              : runtime?.error
+                ? { tone: "error", text: uiText("分拣已暂停") }
+                : runtime?.checkedAt && runtime.decided > 0
+                  ? { tone: "ready", text: uiText("已就绪，{0} 分拣了 {1} 封新邮件", clock(runtime.checkedAt), String(runtime.decided)) }
+                  : { tone: "ready", text: uiText("已就绪，新邮件会自动分拣") };
+  const failure = draft.enabled && !gap && !saving ? runtime?.error : null;
 
   return (
     <>
@@ -476,6 +528,45 @@ export function DecisionSettings() {
             </div>
           )}
 
+          <AnimatePresence initial={false}>
+            {failure && (
+              <motion.div
+                key="sorting-failure"
+                initial={{ gridTemplateRows: "0fr", opacity: 0 }}
+                animate={{ gridTemplateRows: "1fr", opacity: 1 }}
+                exit={{ gridTemplateRows: "0fr", opacity: 0 }}
+                transition={{ duration: 0.2, ease: EASE_APPLE }}
+                className="grid"
+              >
+                <div className="min-h-0 overflow-hidden">
+                  <div
+                    role="alert"
+                    data-decision-failure
+                    title={runtime?.detail || undefined}
+                    className="flex items-start gap-2 rounded-[8px] bg-[rgba(220,38,38,0.1)] px-3 py-2 text-[11.5px] leading-snug text-[var(--waftmail-red)]"
+                  >
+                    <AlertCircle className="mt-px h-3.5 w-3.5 shrink-0" />
+                    <span className="min-w-0 flex-1">
+                      {uiDiagnostic(failure)}
+                      {runtime?.failedAt ? (
+                        <span className="ml-1.5 tabular-nums opacity-70">{clock(runtime.failedAt)}</span>
+                      ) : null}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={retrying}
+                      onClick={() => void retrySorting()}
+                      className="inline-flex shrink-0 items-center gap-1 font-medium underline-offset-2 hover:underline disabled:opacity-60 cursor-default"
+                    >
+                      <RotateCw className={cn("h-3 w-3", retrying && "animate-spin")} />
+                      {retrying ? uiText("重试中…") : uiText("重试")}
+                    </button>
+                  </div>
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+
           <div className="flex items-center justify-between gap-2 pt-0.5">
             <span
               data-decision-status={status.tone}
@@ -485,13 +576,34 @@ export function DecisionSettings() {
                   ? "text-[var(--waftmail-green)]"
                   : status.tone === "todo"
                     ? "text-[var(--waftmail-amber)]"
-                    : "text-[var(--waftmail-ink-3)]"
+                    : status.tone === "error"
+                      ? "text-[var(--waftmail-red)]"
+                      : status.tone === "working"
+                        ? "text-[var(--waftmail-accent-text)]"
+                        : "text-[var(--waftmail-ink-3)]"
               )}
             >
               {status.tone !== "quiet" && (
-                <span aria-hidden className="size-[6px] shrink-0 rounded-full bg-current" />
+                <span
+                  aria-hidden
+                  className={cn(
+                    "size-[6px] shrink-0 rounded-full bg-current",
+                    status.tone === "working" && "waftmail-ai-breathe"
+                  )}
+                />
               )}
-              <span className="min-w-0">{status.text}</span>
+              <AnimatePresence mode="wait" initial={false}>
+                <motion.span
+                  key={status.text}
+                  initial={{ opacity: 0, y: 2 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -2 }}
+                  transition={{ duration: 0.12, ease: EASE_APPLE }}
+                  className="min-w-0"
+                >
+                  {status.text}
+                </motion.span>
+              </AnimatePresence>
             </span>
             <PressButton variant="subtle" size="sm" disabled={testing} onClick={() => void test()}>
               {testing ? uiText("测试中…") : uiText("测试连接")}

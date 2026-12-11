@@ -78,6 +78,9 @@ pub async fn open_compose_window(
         (label, cascade)
     };
 
+    // In lightweight mode the Dock icon comes back for the window about to appear.
+    #[cfg(target_os = "macos")]
+    crate::menu_bar::window_shown(&app);
     // Shown by the page once it has drawn, so the window never flashes blank.
     let mut builder = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("index.html".into()))
         .title(title)
@@ -127,6 +130,8 @@ pub async fn open_compose_window(
                     drafts.remove(&closed);
                 }
             }
+            #[cfg(target_os = "macos")]
+            crate::menu_bar::window_hidden(&forget);
         }
     });
 

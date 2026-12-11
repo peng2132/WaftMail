@@ -302,6 +302,43 @@ for (const engine of availableEngines()) {
       await run("click", "确认断开", card);
       await until(button("连接 WebDAV") + "?.disabled === false");
       assert.ok(await read("document.body.innerText.includes('studio@example.test')"));
+
+      // A NAS on the home network: macOS asks for local network access, and a certificate the
+      // NAS made itself is shown once for the person to trust.
+      await run("lightMode");
+      await run("click", "连接 WebDAV", card);
+      await until("!!document.querySelector('" + card + " form')");
+      await run("edit", "WebDAV 文件夹地址", "https://192.168.1.20:5006/WaftMail/");
+      await run("edit", "WebDAV 用户名", "fixture");
+      await run("edit", "WebDAV 应用密码", "fixture-app-password");
+      await run("edit", "同步密码", "fixture correct sync phrase");
+      await run("click", "连接并预览", card);
+      await until("document.querySelector('" + card + " [role=status]')?.innerText.includes('等待 macOS 允许访问本地网络')");
+      await screenshot("webdav-local-network-waiting", card);
+      await until("document.querySelector('" + card + " [role=alert]')?.innerText.includes('macOS 未允许 Waft 访问本地网络')");
+      assert.ok(!await read("!!document.querySelector('" + card + " [role=status]')"));
+      await screenshot("webdav-local-network-denied", card);
+      await run("click", "打开隐私与安全性", card);
+      await until("community.state().webdavCalls.includes('local-network-settings')");
+
+      await run("edit", "WebDAV 文件夹地址", "https://192.168.1.10:5006/WaftMail/");
+      await run("click", "连接并预览", card);
+      const review = "document.querySelector('" + card + " [role=group][aria-label=\"确认这台设备的证书\"]')";
+      await until(review + "?.innerText.includes('DiskStation')");
+      assert.equal(await read(review + ".querySelector('[data-fingerprint]').textContent.slice(0, 11)"), "7A 5B 58 60");
+      assert.ok(await read(review + ".innerText.includes('192.168.1.10')"));
+      assert.ok(!await read("!!document.querySelector('" + card + " form button[type=submit]')"), "one primary action at a time");
+      assert.ok(!await read("!!document.querySelector('" + card + " [role=alert]')"), "a certificate to review is not an error");
+      await screenshot("webdav-certificate-review-light", card + " [role=group]");
+      await run("darkMode");
+      await until("document.documentElement.classList.contains('dark')");
+      await screenshot("webdav-certificate-review-dark", card + " [role=group]");
+      await run("lightMode");
+      await run("click", "信任并连接", card);
+      await until("document.body.innerText.includes('同步预览')");
+      assert.ok(await read("community.state().webdavCalls.includes('trusted:7a5b5860')"));
+      await run("click", "取消", card);
+      await until("!document.body.innerText.includes('同步预览')");
       assert.deepEqual(page.getApplicationErrors?.() ?? [], []);
     } finally {
       await browser.close();

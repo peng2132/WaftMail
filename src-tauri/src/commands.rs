@@ -653,7 +653,7 @@ pub async fn test_decision_connection(
 ) -> AiTestResult {
     let cfg = match decision_config_from(&req) {
         Ok(cfg) => cfg,
-        Err(message) => return AiTestResult { ok: false, message, latency_ms: 0 },
+        Err(message) => return AiTestResult { ok: false, message, detail: String::new(), latency_ms: 0 },
     };
     let key = match req.api_key {
         Some(key) if !key.trim().is_empty() => Some(key),
@@ -678,6 +678,42 @@ pub async fn decision_check_draft(
     Ok(crate::decision::draft_mentions_attachment(&cfg, key.as_deref(), &subject, &text)
         .await
         .ok())
+}
+
+/// How background sorting went last time.
+#[tauri::command]
+pub fn get_decision_status() -> crate::decision::DecisionStatus {
+    crate::decision::status()
+}
+
+/// Tries a stopped sorting pass again now, instead of at the next sync.
+#[tauri::command]
+pub fn decision_retry(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    crate::decision::retry(&app, &state.db)
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadTriageChange {
+    pub thread_ids: Vec<String>,
+    /// One of the categories; `None` leaves the category as it is.
+    #[serde(default)]
+    pub category: Option<String>,
+    /// `None` leaves "needs a reply" as it is.
+    #[serde(default)]
+    pub needs_reply: Option<bool>,
+}
+
+/// Files conversations the way the user says, over what the decision model concluded.
+#[tauri::command(async)]
+pub fn set_thread_triage(state: State<'_, AppState>, change: ThreadTriageChange) -> Result<usize, String> {
+    let mut stored = 0;
+    for id in &change.thread_ids {
+        if state.db.set_thread_triage(id, change.category.as_deref(), change.needs_reply)? {
+            stored += 1;
+        }
+    }
+    Ok(stored)
 }
 
 #[tauri::command(async)]
@@ -1011,6 +1047,8 @@ pub fn save_settings(
     }
     crate::apply_window_theme(&app, &settings.theme);
     crate::tray::relabel(&app, &settings.language);
+    #[cfg(target_os = "macos")]
+    crate::menu_bar::apply(&app, &settings);
     Ok(settings)
 }
 
@@ -1131,6 +1169,7 @@ pub fn get_ai_config(state: State<'_, AppState>) -> Result<AiConfig, String> {
 
 #[tauri::command(async)]
 pub fn save_ai_config(
+    app: AppHandle,
     state: State<'_, AppState>,
     req: SaveAiConfigRequest,
 ) -> Result<AiConfig, String> {
@@ -1154,6 +1193,8 @@ pub fn save_ai_config(
     };
     state.db.save_ai_config(&cfg)?;
     crate::todos::wake_auto_scan();
+    // A compose window set up from its own AI button tells the main window, and the reverse.
+    let _ = app.emit("waftmail://ai-config-changed", &cfg);
     Ok(cfg)
 }
 
@@ -1166,27 +1207,47 @@ pub async fn test_ai_connection(req: SaveAiConfigRequest) -> AiTestResult {
     ai::test_connection(&req.base_url, key.as_deref(), &req.model).await
 }
 
+/// Sends what the model writes to the window as it arrives. A window that has gone away
+/// stops caring; the request still finishes.
+fn stream_to(channel: &tauri::ipc::Channel<ai::stream::AiStreamEvent>) -> impl FnMut(&str) + Send + '_ {
+    move |delta: &str| {
+        let _ = channel.send(ai::stream::AiStreamEvent { delta: delta.to_owned() });
+    }
+}
+
 #[tauri::command]
 pub async fn ai_generate_reply(
     state: State<'_, AppState>,
     req: AiReplyRequest,
-) -> Result<AiReplyResponse, String> {
-    let cfg = state.db.get_ai_config()?;
+    request_id: String,
+    on_event: tauri::ipc::Channel<ai::stream::AiStreamEvent>,
+) -> Result<AiReplyResponse, ai::AiFailure> {
+    let stoppable = ai::stream::Stoppable::new(&request_id);
+    let cfg = state.db.get_ai_config().map_err(ai::AiFailure::internal)?;
     let thread = state
         .db
-        .get_thread_detail(&req.thread_id)?
-        .ok_or_else(|| "未找到该邮件会话".to_string())?;
-    let account = state.db.get_account(&thread.summary.account_id)?;
-    ai::generate_reply(&cfg, account.as_ref(), &thread, &req).await
+        .get_thread_detail(&req.thread_id)
+        .map_err(ai::AiFailure::internal)?
+        .ok_or_else(|| ai::AiFailure::internal("未找到该邮件会话"))?;
+    let account = state.db.get_account(&thread.summary.account_id).map_err(ai::AiFailure::internal)?;
+    let mut on_text = stream_to(&on_event);
+    let live = ai::Live { on_text: &mut on_text, stop: &stoppable.stop };
+    ai::generate_reply(&cfg, account.as_ref(), &thread, &req, Some(live)).await
 }
 
 #[tauri::command]
 pub async fn ai_polish_draft(
     state: State<'_, AppState>,
     req: AiPolishRequest,
-) -> Result<AiPolishResponse, String> {
-    let cfg = state.db.get_ai_config()?;
-    ai::polish_draft(&cfg, &req).await
+    request_id: String,
+    on_event: tauri::ipc::Channel<ai::stream::AiStreamEvent>,
+) -> Result<AiPolishResponse, ai::AiFailure> {
+    let stoppable = ai::stream::Stoppable::new(&request_id);
+    let cfg = state.db.get_ai_config().map_err(ai::AiFailure::internal)?;
+    let language = state.db.get_settings().map_err(ai::AiFailure::internal)?.language;
+    let mut on_text = stream_to(&on_event);
+    let live = ai::Live { on_text: &mut on_text, stop: &stoppable.stop };
+    ai::polish_draft(&cfg, &req, &language, Some(live)).await
 }
 
 #[tauri::command]
@@ -1195,19 +1256,31 @@ pub async fn ai_ask_mail_selection(
     text: String,
     question: String,
     context_message_id: Option<String>,
-) -> Result<String, String> {
-    let cfg = state.db.get_ai_config()?;
-    let language = state.db.get_settings()?.language;
+    request_id: String,
+    on_event: tauri::ipc::Channel<ai::stream::AiStreamEvent>,
+) -> Result<String, ai::AiFailure> {
+    let stoppable = ai::stream::Stoppable::new(&request_id);
+    let cfg = state.db.get_ai_config().map_err(ai::AiFailure::internal)?;
+    let language = state.db.get_settings().map_err(ai::AiFailure::internal)?.language;
     let context = match context_message_id {
         Some(id) => Some(
             state
                 .db
-                .get_message_for_security(&id)?
-                .ok_or("找不到原邮件")?,
+                .get_message_for_security(&id)
+                .map_err(ai::AiFailure::internal)?
+                .ok_or_else(|| ai::AiFailure::internal("找不到原邮件"))?,
         ),
         None => None,
     };
-    ai::ask_mail_selection(&cfg, &text, &question, context.as_ref(), &language).await
+    let mut on_text = stream_to(&on_event);
+    let live = ai::Live { on_text: &mut on_text, stop: &stoppable.stop };
+    ai::ask_mail_selection(&cfg, &text, &question, context.as_ref(), &language, Some(live)).await
+}
+
+/// Stops an AI answer that is still being written.
+#[tauri::command]
+pub fn ai_cancel(request_id: String) -> bool {
+    ai::stream::stop(&request_id)
 }
 
 #[tauri::command(async)]

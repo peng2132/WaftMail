@@ -1,10 +1,18 @@
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { availableEngines, buildTestBundle } from "./engines.mjs";
 
 let bundle;
+const screenshot = async (page, engine, name) => {
+  const directory = process.env.WAFT_QA_SCREENSHOT_DIR;
+  if (engine.name !== "Chromium" || !directory) return;
+  mkdirSync(directory, { recursive: true });
+  await delay(260);
+  writeFileSync(path.join(directory, name + ".png"), await page.screenshot());
+};
 for (const engine of availableEngines()) {
   test(engine.name + ": address entry, send confirmation, account validation and custom snooze", async (t) => {
     if (!engine.path) {
@@ -142,6 +150,57 @@ for (const engine of availableEngines()) {
       assert.equal(replaced.smtpHost, "smtp.imap-only.example.test");
       await until("!document.querySelector('#waft-account-email')");
 
+      // A provider with its own domains: only the name is typed; the domain stays and can be changed.
+      {
+      await run("open", "account");
+      await run("click", "QQ 邮箱");
+      await until("!!document.querySelector('[data-address-domain]')");
+      const field = "document.querySelector('#waft-account-email')";
+      const domainShown = "document.querySelector('[data-address-domain]')?.textContent.trim()";
+      const submitted = (index) => read("fixture.accountsSubmitted()[" + index + "].args.email");
+      assert.equal(await read(domainShown), "@qq.com");
+      assert.equal(await read(field + ".placeholder"), "用户名");
+      await run("type", "#waft-account-email", "10001");
+      await run("type", "#waft-account-password", "fixture");
+      await screenshot(page, engine, "add-account-fixed-domain");
+      await run("click", "测试收发连接");
+      await until("fixture.accountsSubmitted().length === 1");
+      assert.equal(await submitted(0), "10001@qq.com");
+      await run("openMenu", "[data-address-domain]");
+      await until("!!document.querySelector('[data-address-domain-menu]')");
+      assert.deepEqual(await read("[...document.querySelectorAll('[data-address-domain-menu] [role=menuitem]')].map(x=>x.textContent.trim())"),
+        ["@qq.com", "@foxmail.com", "@vip.qq.com", "其他域名…"]);
+      await run("pickMenuItem", "@foxmail.com");
+      await until(domainShown + " === '@foxmail.com' && !document.querySelector('[data-address-domain-menu]')");
+      assert.equal(await read(field + ".value"), "10001");
+      await until("document.activeElement === " + field);
+      await run("click", "测试收发连接");
+      await until("fixture.accountsSubmitted().length === 2");
+      assert.equal(await submitted(1), "10001@foxmail.com");
+      // A whole address pasted on one of its domains keeps the split.
+      await run("type", "#waft-account-email", "lin@vip.qq.com");
+      await until(domainShown + " === '@vip.qq.com' && " + field + ".value === 'lin'");
+      // Any other domain is written out in full and kept as typed.
+      await run("openMenu", "[data-address-domain]");
+      await until("!!document.querySelector('[data-address-domain-menu]')");
+      await run("pickMenuItem", "其他域名");
+      await until("!document.querySelector('[data-address-domain]') && " + field + ".value === 'lin@'");
+      await until("document.activeElement === " + field + " && !document.querySelector('[data-address-domain-menu]')");
+      await run("type", "#waft-account-email", "lin@example.test");
+      await read(field + ".blur(); void 0");
+      assert.equal(await read(field + ".value"), "lin@example.test");
+      await run("click", "测试收发连接");
+      await until("fixture.accountsSubmitted().length === 3");
+      assert.equal(await submitted(2), "lin@example.test");
+      // Written back onto a QQ domain, the address splits again once the field is left.
+      await run("type", "#waft-account-email", "lin@qq.com");
+      await read(field + ".blur(); void 0");
+      await until(domainShown + " === '@qq.com' && " + field + ".value === 'lin'");
+      await run("click", "测试收发连接");
+      await until("fixture.accountsSubmitted().length === 4");
+      assert.equal(await submitted(3), "lin@qq.com");
+      }
+
       await run("open", "snooze");
       await run("click", "稍后提醒");
       await until("document.body.innerText.includes('自定义提醒时间')");
@@ -174,6 +233,182 @@ for (const engine of availableEngines()) {
         await until("document.body.innerText.includes('开始补分拣')");
         assert.deepEqual(await read("fixture.backfillActions()"), [true, false]);
       });
+    } finally {
+      await browser.close();
+    }
+  });
+
+  test(engine.name + ": AI polish is set up in the drawer, shows its writing, stops, and keeps links and bold", async (t) => {
+    if (!engine.path) {
+      if (process.env.WAFT_REQUIRE_BROWSER === "1") assert.fail(engine.missing);
+      return t.skip(engine.missing);
+    }
+    const browser = await engine.launch();
+    try {
+      const page = await browser.openPage();
+      const read = (expression) => page.evaluate(expression);
+      const run = (method, ...args) => read("fixture." + method + "(" + args.map(arg => JSON.stringify(arg)).join(",") + "); void 0");
+      const until = async (expression) => {
+        for (let attempt = 0; attempt < 140; attempt++) {
+          if (await read(expression)) return;
+          await delay(35);
+        }
+        assert.fail("Expected " + expression + "\n" + (await read("document.body.innerText")));
+      };
+      await read((await (bundle ??= buildTestBundle("mail-interactions.tsx", "fixture"))) + "\n;void 0");
+      await run("openPolishFixture");
+      await until("!!document.querySelector('.tiptap')?.textContent.includes('周五')");
+      await run("click", "AI 润色整理");
+      // No AI yet: setup is right where it was asked for.
+      await until("!!document.querySelector('[data-ai-quick-setup]')");
+      await run("type", "[data-ai-quick-setup] input[type=password]", "sk-fixture");
+      await run("click", "连接");
+      await until("[...document.querySelectorAll('button')].some(b => b.textContent.trim() === '润色优化')");
+      assert.equal(await read("fixture.polishFixture().aiFixture.enabled"), true);
+
+      await run("click", "润色优化");
+      await until("document.querySelector('[data-ai-writing]')?.innerText.includes('请查看方案，')");
+      await run("click", "停止");
+      await until("fixture.polishFixture().aiCancelled.length === 1");
+      await until("!document.querySelector('[data-ai-writing]')");
+      assert.equal(await read("!!document.querySelector('[data-ai-preview], [data-ai-failure]')"), false);
+
+      await run("click", "润色优化");
+      await until("fixture.polishFixture().polishRequests.length === 2");
+      await until("!!document.querySelector('[data-ai-writing]')");
+      await run("finishPolish");
+      await until("!!document.querySelector('[data-ai-preview]')");
+      const preview = await read("document.querySelector('[data-ai-preview]').innerHTML");
+      assert.ok(preview.includes('<a href="https://example.test/plan">方案</a>'), preview);
+      assert.ok(preview.includes("<strong>周五</strong>"), preview);
+      assert.ok(!preview.includes("<img") && !preview.includes("javascript:") && !preview.includes("onerror"), preview);
+      const [sent] = await read("fixture.polishFixture().polishRequests");
+      assert.ok(sent.draftHtml.includes('href="https://example.test/plan"') && sent.draftHtml.includes("<strong>周五</strong>"), sent.draftHtml);
+      assert.equal(sent.draftText.includes("周五前回我"), true);
+
+      await run("click", "采用替换");
+      await until("document.querySelector('.tiptap').innerHTML.includes('https://example.test/plan')");
+      const applied = await read("document.querySelector('.tiptap').innerHTML");
+      assert.ok(applied.includes("<strong>周五</strong>") && applied.includes("方案</a>"), applied);
+      assert.equal(await read("window.__polishRan"), undefined);
+    } finally {
+      await browser.close();
+    }
+  });
+
+  test(engine.name + ": an AI reply is written again in the compose window and earlier versions stay at hand", async (t) => {
+    if (!engine.path) {
+      if (process.env.WAFT_REQUIRE_BROWSER === "1") assert.fail(engine.missing);
+      return t.skip(engine.missing);
+    }
+    const browser = await engine.launch();
+    try {
+      const page = await browser.openPage();
+      await page.setViewport?.(720, 640);
+      const read = (expression) => page.evaluate(expression);
+      const run = (method, ...args) => read("fixture." + method + "(" + args.map(arg => JSON.stringify(arg)).join(",") + "); void 0");
+      const until = async (expression) => {
+        for (let attempt = 0; attempt < 140; attempt++) {
+          if (await read(expression)) return;
+          await delay(35);
+        }
+        assert.fail("Expected " + expression + "\n" + (await read("document.body.innerText")));
+      };
+      const bar = "document.querySelector('[data-ai-draft-bar]')";
+      const editorText = "(document.querySelector('.tiptap')?.textContent ?? '')";
+      const press = (label) => read("[...document.querySelectorAll('[data-ai-draft-bar] button')].find(b => " +
+        "b.textContent.trim() === " + JSON.stringify(label) + " || b.getAttribute('aria-label') === " + JSON.stringify(label) + ").click(); void 0");
+      const cssDir = new URL("../../dist/assets/", import.meta.url);
+      const css = readdirSync(cssDir).filter((file) => file.endsWith(".css"))
+        .map((file) => readFileSync(new URL(file, cssDir), "utf8")).join("\n");
+      await read("document.head.appendChild(document.createElement('style')).textContent = " + JSON.stringify(css) + "; void 0");
+      await read((await (bundle ??= buildTestBundle("mail-interactions.tsx", "fixture"))) + "\n;void 0");
+      await run("openAiDraftFixture");
+      await until(editorText + ".includes('逐项核对')");
+      await until(bar + "?.dataset.state === 'idle'");
+      assert.equal(await read("!!document.querySelector('[data-ai-draft-version]')"), false);
+      await screenshot(page, engine, "b2-06-draft-bar");
+
+      // Shorter: the editor rests while the new version is written over it.
+      await press("更短");
+      await until(bar + ".dataset.state === 'busy'");
+      await until("document.querySelector('[data-ai-draft-writing]')?.innerText.includes('报价已核对')");
+      assert.equal(await read("document.querySelector('.tiptap').getAttribute('contenteditable')"), "false");
+      await screenshot(page, engine, "b2-07-draft-writing");
+      const [first] = await read("fixture.redoFixture().redoRequests");
+      assert.equal(first.revision, "shorter");
+      assert.equal(first.threadId, "thread-orig-1");
+      assert.ok(first.previousVersion.includes("报价单我已经逐项核对过了"), first.previousVersion);
+
+      // Stopping keeps the draft as it was.
+      await press("停止");
+      await until("fixture.redoFixture().aiCancelled.length === 1");
+      await until(bar + ".dataset.state === 'idle'");
+      await until("!document.querySelector('[data-ai-draft-writing]')");
+      assert.equal(await read(editorText + ".includes('逐项核对')"), true);
+      assert.equal(await read("document.querySelector('.tiptap').getAttribute('contenteditable')"), "true");
+
+      await press("更短");
+      await until("fixture.redoFixture().redoRequests.length === 2");
+      await run("finishRedo");
+      await until(editorText + ".includes('报价已核对无误')");
+      await until("document.querySelector('[data-ai-draft-version]')?.textContent === '2/2'");
+      assert.equal(await read(editorText + ".includes('逐项核对')"), false);
+      await screenshot(page, engine, "b2-08-draft-versions");
+
+      // Back to the first version and forward again, each as it was.
+      await press("上一版");
+      await until(editorText + ".includes('逐项核对')");
+      assert.equal(await read("document.querySelector('[data-ai-draft-version]').textContent"), "1/2");
+      await press("下一版");
+      await until(editorText + ".includes('报价已核对无误')");
+
+      // Put away, the bar leaves the draft alone.
+      await press("收起");
+      await until("!" + bar);
+      assert.equal(await read(editorText + ".includes('报价已核对无误')"), true);
+    } finally {
+      await browser.close();
+    }
+  });
+
+  test(engine.name + ": a stopped sorting pass is explained in settings and can be retried", async (t) => {
+    if (!engine.path) {
+      if (process.env.WAFT_REQUIRE_BROWSER === "1") assert.fail(engine.missing);
+      return t.skip(engine.missing);
+    }
+    const browser = await engine.launch();
+    try {
+      const page = await browser.openPage();
+      await page.setViewport?.(720, 900);
+      const read = (expression) => page.evaluate(expression);
+      const run = (method, ...args) => read("fixture." + method + "(" + args.map(arg => JSON.stringify(arg)).join(",") + "); void 0");
+      const until = async (expression) => {
+        for (let attempt = 0; attempt < 140; attempt++) {
+          if (await read(expression)) return;
+          await delay(35);
+        }
+        assert.fail("Expected " + expression + "\n" + (await read("document.body.innerText")));
+      };
+      const cssDir = new URL("../../dist/assets/", import.meta.url);
+      const css = readdirSync(cssDir).filter((file) => file.endsWith(".css"))
+        .map((file) => readFileSync(new URL(file, cssDir), "utf8")).join("\n");
+      await read("document.head.appendChild(document.createElement('style')).textContent = " + JSON.stringify(css) + "; void 0");
+      await read((await (bundle ??= buildTestBundle("mail-interactions.tsx", "fixture"))) + "\n;void 0");
+      await run("openDecisionFailure");
+      const failure = "document.querySelector('[data-decision-failure]')";
+      await until(failure + "?.innerText.includes('决策模型拒绝了 API 密钥，请更新密钥')");
+      await until("document.querySelector('[data-decision-status]')?.textContent.includes('分拣已暂停')");
+      assert.equal(await read("document.querySelector('[data-decision-status]').dataset.decisionStatus"), "error");
+      await screenshot(page, engine, "b2-09-sorting-paused");
+
+      await read("[..." + failure + ".querySelectorAll('button')].find(b => b.textContent.includes('重试')).click(); void 0");
+      await until("fixture.decisionRetries() === 1");
+      await until(failure + "?.innerText.includes('重试中…')");
+      await run("decisionRecovered", 3);
+      await until("!" + failure);
+      await until("/已就绪，.+ 分拣了 3 封新邮件/.test(document.querySelector('[data-decision-status]')?.textContent ?? '')");
+      assert.equal(await read("document.querySelector('[data-decision-status]').dataset.decisionStatus"), "ready");
     } finally {
       await browser.close();
     }

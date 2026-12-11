@@ -1,10 +1,11 @@
+import type { Channel } from "@tauri-apps/api/core";
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { createRoot } from "react-dom/client";
 import { toast } from "sonner";
 import { App } from "@/App";
 import { applyUiLanguage } from "@/i18n";
 import { useWaftmailStore } from "@/store/useWaftmailStore";
-import type { AiConfig, ThreadDetail, TranslateSegmentsRequest } from "@/types/mail";
+import type { AiConfig, SaveAiConfigRequest, ThreadDetail, TranslateSegmentsRequest } from "@/types/mail";
 
 export const passage = "Please confirm the delivery date by Friday.";
 const aiConfig: AiConfig = {
@@ -53,15 +54,25 @@ const details = ["交付时间确认", "下周的项目评审", "新版设计稿
 const translated = { "zh-CN": "请在周五前确认交付日期。", fr: "Veuillez confirmer la date de livraison d’ici vendredi." };
 const translationRequests: TranslateSegmentsRequest[] = [];
 const aiRequests: unknown[] = [];
+const aiCancels: string[] = [];
+const aiSetups: SaveAiConfigRequest[] = [];
+let stopPending: (() => void) | undefined;
+const replyRequests: unknown[] = [];
+let holdReply = false;
 const clipboard: string[] = [];
 const cancellations: string[] = [];
 const reopenedDrafts: unknown[] = [];
 let pending: (() => void) | undefined;
 let failNext = false;
-let failNextAi = false;
+let failNextAi: string | false = false;
 let deferNext = false;
 
 export function mount() {
+  // The blank browser-test page lacks secure-context APIs available in the desktop WebView.
+  let draftSequence = 0;
+  if (!crypto.randomUUID) {
+    Object.defineProperty(crypto, "randomUUID", { value: () => `fixture-draft-${++draftSequence}` });
+  }
   const storage = new Map([["waftmail.firstRun.intro", "1"], ["waftmail.firstRun.tour", "1"]]);
   Object.defineProperty(window, "localStorage", { configurable: true, value: {
     getItem: (key: string) => storage.get(key) ?? null,
@@ -108,14 +119,64 @@ export function mount() {
         return response;
       }
       case "ai_ask_mail_selection": {
-        aiRequests.push(raw);
-        if (failNextAi) { failNextAi = false; return Promise.reject("Temporary AI failure"); }
+        const { text, question, contextMessageId, requestId, onEvent } = raw as {
+          text: string; question: string; contextMessageId?: string; requestId: string;
+          onEvent: Channel<{ delta: string }>;
+        };
+        aiRequests.push({ text, question, contextMessageId });
+        if (failNextAi) {
+          const kind = failNextAi;
+          failNextAi = false;
+          return Promise.reject(kind === "key"
+            ? { kind, message: "AI 服务不认这个密钥，可能填错了或已失效", detail: "Incorrect API key provided" }
+            : { kind, message: "Temporary AI failure", detail: "" });
+        }
         const response = "对方希望你在周五前确认交付日期。你需要回复具体的交付日期。";
+        // The answer arrives in pieces before the command returns it whole.
+        const say = (delta: string) => onEvent.onmessage({ delta });
         if (deferNext) {
           deferNext = false;
-          return new Promise((resolve) => { pending = () => resolve("Unrelated late response"); });
+          say("Unrelated early words");
+          return new Promise((resolve, reject) => {
+            pending = () => resolve("Unrelated late response");
+            stopPending = () => reject({ kind: "cancelled", message: "已停止", detail: "" });
+            void requestId;
+          });
         }
+        say("对方希望你在周五前");
+        say("确认交付日期。");
         return response;
+      }
+      case "ai_generate_reply": {
+        const { req, onEvent } = raw as { req: unknown; onEvent: Channel<{ delta: string }> };
+        replyRequests.push(req);
+        onEvent.onmessage({ delta: "Maya，你好！\n\n交付日期" });
+        if (holdReply) {
+          holdReply = false;
+          return new Promise((_, reject) => {
+            stopPending = () => reject({ kind: "cancelled", message: "已停止", detail: "" });
+          });
+        }
+        onEvent.onmessage({ delta: "定在周四。" });
+        return {
+          subject: "Re: 交付时间确认",
+          htmlBody: "<p>Maya，你好！</p><p>交付日期定在周四。</p>",
+          textBody: "Maya，你好！\n\n交付日期定在周四。",
+        };
+      }
+      case "ai_cancel":
+        aiCancels.push((raw as { requestId: string }).requestId);
+        stopPending?.();
+        stopPending = undefined;
+        return true;
+      case "test_ai_connection":
+        return { ok: true, message: "连接成功（模型：sample）", detail: "", latencyMs: 4 };
+      case "save_ai_config": {
+        const { req } = raw as { req: SaveAiConfigRequest };
+        aiSetups.push(req);
+        const saved = { ...aiConfig, ...req, hasApiKey: true };
+        delete (saved as Partial<SaveAiConfigRequest>).apiKey;
+        return saved;
       }
       default: return null;
     }
@@ -129,11 +190,13 @@ export const dark = () => useWaftmailStore.getState().updateSettings({ theme: "d
 export const disableAi = () => useWaftmailStore.getState().setAiConfig({ ...aiConfig, enabled: false });
 export const clearToasts = () => toast.dismiss();
 export const fail = () => { failNext = true; };
-export const failAi = () => { failNextAi = true; };
+export const failAi = (kind = "server") => { failNextAi = kind; };
 export const defer = () => { deferNext = true; };
 export const resolve = () => { pending?.(); pending = undefined; };
-export const requests = () => ({ translationRequests, aiRequests, clipboard });
+export const requests = () => ({ translationRequests, aiRequests, aiCancels, aiSetups, clipboard });
 export const queued = (deliveryId: string, remaining: number) => useWaftmailStore.getState().finishCompose({
   kind: "queued", deliveryId, sendAt: Date.now() + remaining, isReply: false, threadId: null,
 });
 export const undoResults = () => ({ cancellations, reopenedDrafts });
+export const holdNextReply = () => { holdReply = true; };
+export const replies = () => ({ replyRequests, aiCancels, reopenedDrafts });

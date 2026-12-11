@@ -1,6 +1,6 @@
-import { Children, Fragment, useId, type ReactNode } from "react";
+import { Children, Fragment, useId, type MouseEvent, type ReactNode } from "react";
 import * as Switch from "@radix-ui/react-switch";
-import { ChevronsUpDown } from "lucide-react";
+import { ChevronRight, ChevronsUpDown } from "lucide-react";
 import { cn } from "@/lib/cn";
 
 // The card and rows every settings page is built from.
@@ -67,6 +67,36 @@ export function SettingsToggleRow({
         <Switch.Thumb className="waftmail-switch-thumb block w-[18px] h-[18px] rounded-full bg-white shadow-[0_1px_3px_rgba(0,0,0,0.28)] translate-x-[2px] data-[state=checked]:translate-x-[18px]" />
       </Switch.Root>
     </div>
+  );
+}
+
+/** A row that opens a page of its own, saying in one line how that page is set. */
+export function SettingsNavRow({
+  title,
+  summary,
+  onClick,
+  ...data
+}: {
+  title: string;
+  summary?: string;
+  onClick: (event: MouseEvent<HTMLButtonElement>) => void;
+  [data: `data-${string}`]: string;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      {...data}
+      className="group flex w-full min-h-[52px] items-center gap-3 px-4 py-2.5 text-left transition-colors duration-150 hover:bg-[var(--waftmail-wash)] active:bg-[var(--waftmail-settings-control)] cursor-default focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--waftmail-accent)]"
+    >
+      <span className="min-w-0 flex-1">
+        <span className="block text-[13px] leading-snug text-[var(--waftmail-ink)]">{title}</span>
+        {summary && (
+          <span className="mt-0.5 block truncate text-[11px] leading-snug text-[var(--waftmail-ink-3)]">{summary}</span>
+        )}
+      </span>
+      <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--waftmail-ink-3)] transition-transform duration-150 group-hover:translate-x-0.5" />
+    </button>
   );
 }
 

@@ -27,6 +27,7 @@ import {
   ChevronDown,
   Save,
   MoreHorizontal,
+  Square,
   Trash2,
 } from "lucide-react";
 import { Toaster, toast } from "sonner";
@@ -45,6 +46,12 @@ import { appendQuotedHtml, appendQuotedText } from "@/lib/replyQuote";
 import { concernsRecipients, sendWarnings } from "@/lib/sendChecks";
 import { modelFlagsMissingAttachment } from "@/lib/triage";
 import { api } from "@/lib/tauri";
+import { aiReady } from "@/lib/aiPresets";
+import { asAiFailure, type AiFailure } from "@/lib/aiStream";
+import { cleanRevisedHtml, partialHtmlText } from "@/lib/aiDraft";
+import { AiFailureNotice } from "@/components/AiFailureNotice";
+import { AiQuickSetup } from "@/components/AiQuickSetup";
+import { AiDraftBar, AiDraftWriting, useAiDraftRedo } from "@/components/AiDraftBar";
 import type {
   AiPolishResponse,
   ComposeAttachment,
@@ -99,6 +106,12 @@ const IS_MAC = typeof navigator !== "undefined" && /Mac/.test(navigator.platform
 export function ComposeWindowRoot() {
   useUiLanguage();
   const [draft, setDraft] = useState<ComposeDraft | null>();
+
+  // AI set up in the main window, or from another compose window, applies here at once.
+  useEffect(() => {
+    const changed = api.onAiConfigChanged((cfg) => useWaftmailStore.getState().setAiConfig(cfg));
+    return () => void changed.then((off) => off()).catch(() => {});
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -158,6 +171,15 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
   const [aiPrompt, setAiPrompt] = useState("");
   const [aiBusy, setAiBusy] = useState(false);
   const [aiPreview, setAiPreview] = useState<AiPolishResponse | null>(null);
+  // The revised draft as the model writes it, before the preview.
+  const [aiWritten, setAiWritten] = useState("");
+  const [aiFailure, setAiFailure] = useState<AiFailure | null>(null);
+  const [aiFixing, setAiFixing] = useState(false);
+  const aiLast = useRef<{ action: string; instruction: string } | null>(null);
+  // The request on screen; pieces and results of any other are ignored.
+  const aiRunning = useRef<{ stop?: () => void } | null>(null);
+  const aiWrittenBox = useRef<HTMLDivElement>(null);
+  const aiUsable = aiReady(aiConfig);
   const [savingDraft, setSavingDraft] = useState(false);
   const [revision, setRevision] = useState(0);
   const [readingFiles, setReadingFiles] = useState(0);
@@ -353,32 +375,68 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
   }, [subject, compose.mode]);
 
   const runAiPolish = async (action: string, customInstruction = aiPrompt) => {
-    if (!aiConfig?.enabled) {
-      toast.info(uiText("请先在「设置 → AI 助手」启用并配置模型"));
-      void requestSettings("ai");
-      return;
-    }
     const draftText = editor?.getText().trim() || "";
     if (!draftText && !customInstruction.trim()) {
       toast.info(uiText("请先输入几句想法，或直接在下方输入 AI 协作指令"));
       return;
     }
+    aiLast.current = { action, instruction: customInstruction };
+    setAiFailure(null);
+    setAiPreview(null);
+    setAiWritten("");
     setAiBusy(true);
-    try {
-      const res = await api.aiPolishDraft({
+    const job: { stop?: () => void } = {};
+    aiRunning.current = job;
+    const run = api.aiPolishDraft(
+      {
         subject,
+        draftHtml: draftText ? editor?.getHTML() ?? "" : "",
         draftText,
         action,
         customInstruction: customInstruction.trim(),
         tone: "professional",
-      });
-      setAiPreview(res);
+      },
+      (piece) => {
+        if (aiRunning.current === job) setAiWritten((html) => html + piece);
+      }
+    );
+    job.stop = run.stop;
+    try {
+      const res = await run.result;
+      if (aiRunning.current !== job) return;
+      setAiPreview({ ...res, revisedHtml: cleanRevisedHtml(res.revisedHtml) });
     } catch (e) {
-      toast.error(uiDiagnostic(e));
+      if (aiRunning.current !== job) return;
+      const failed = asAiFailure(e);
+      if (failed.kind !== "cancelled") setAiFailure(failed);
     } finally {
-      setAiBusy(false);
+      if (aiRunning.current === job) {
+        aiRunning.current = null;
+        setAiBusy(false);
+        setAiWritten("");
+      }
     }
   };
+
+  const stopAiPolish = () => {
+    aiRunning.current?.stop?.();
+    aiRunning.current = null;
+    setAiBusy(false);
+    setAiWritten("");
+  };
+
+  const retryAiPolish = (differently = false) => {
+    const last = aiLast.current;
+    if (!last) return;
+    const instruction = differently && !last.instruction.trim() ? uiText("再换个说法润色") : last.instruction;
+    void runAiPolish(last.action, instruction);
+  };
+
+  // The newest words stay in view while the draft is rewritten.
+  useEffect(() => {
+    const box = aiWrittenBox.current;
+    if (box) box.scrollTop = box.scrollHeight;
+  }, [aiWritten]);
 
   const applyAiPreview = (mode: "replace" | "append") => {
     if (!aiPreview || !editor) return;
@@ -596,6 +654,14 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
   };
 
   const activeAccount = accounts.find((a) => a.id === accountId) ?? accounts[0];
+  // A reply written by AI can be written again from here: another version, shorter, longer.
+  const [aiDraftShown, setAiDraftShown] = useState(Boolean(compose.aiReply));
+  const draftRedo = useAiDraftRedo(
+    editor,
+    compose.aiReply,
+    accounts.find((a) => a.id === compose.accountId)?.signature ?? ""
+  );
+  const showDraftBar = aiDraftShown && Boolean(compose.aiReply);
 
   return (
     <div
@@ -719,11 +785,26 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
       </div>
 
       {/* Body */}
+      <div className="relative flex-1 min-h-0 flex flex-col">
       <div
         data-has-reply-quote={quote ? "true" : undefined}
-        className="flex-1 overflow-y-auto waftmail-scroll px-4 py-3 bg-[var(--waftmail-paper)]"
+        className={cn(
+          "flex-1 overflow-y-auto waftmail-scroll px-4 py-3 bg-[var(--waftmail-paper)]",
+          showDraftBar && "pb-14"
+        )}
       >
-        <EditorContent editor={editor} />
+        <div className="relative">
+          <motion.div
+            animate={{ opacity: draftRedo.busy ? 0 : 1 }}
+            transition={{ duration: 0.16, ease: EASE_APPLE }}
+            aria-hidden={draftRedo.busy ? true : undefined}
+          >
+            <EditorContent editor={editor} />
+          </motion.div>
+          <AnimatePresence>
+            {draftRedo.busy && <AiDraftWriting key="writing" text={draftRedo.written} />}
+          </AnimatePresence>
+        </div>
 
         {quote && (
           <div data-reply-quote className="mt-3 pt-2.5 border-t border-[var(--waftmail-border-subtle)]">
@@ -782,6 +863,23 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
           </div>
         )}
       </div>
+      <div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center">
+        <AnimatePresence>
+          {showDraftBar && (
+            <AiDraftBar
+              key="ai-draft-bar"
+              redo={draftRedo}
+              onSetup={() => {
+                draftRedo.clearFailure();
+                setAiOpen(true);
+                setAiFixing(true);
+              }}
+              onDismiss={() => setAiDraftShown(false)}
+            />
+          )}
+        </AnimatePresence>
+      </div>
+      </div>
 
       {/* Attachments Strip */}
       <AnimatePresence initial={false}>
@@ -835,17 +933,29 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
                   <Sparkles className="w-3.5 h-3.5 text-[var(--waftmail-accent)]" />
                   <span>{uiText("AI 协同整理与润色")}</span>
                 </div>
-                {!aiConfig?.enabled && (
-                  <button
-                    type="button"
-                    onClick={() => void requestSettings("ai")}
-                    className="text-[11px] font-medium text-[var(--waftmail-accent-text)] hover:underline cursor-default"
-                  >
-                    {uiText("配置 AI 模型 →")}
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={() => void requestSettings("ai")}
+                  className="text-[11px] font-medium text-[var(--waftmail-ink-3)] hover:text-[var(--waftmail-ink)] cursor-default"
+                >
+                  {aiUsable ? aiConfig?.model : uiText("未配置")}
+                </button>
               </div>
 
+              {(!aiUsable || aiFixing) ? (
+                <AiQuickSetup
+                  intro={
+                    aiFixing && aiFailure
+                      ? uiDiagnostic(aiFailure.message)
+                      : uiText("选一个 AI 服务，粘贴它的密钥，就能一起整理和润色这封信。")
+                  }
+                  onReady={() => {
+                    setAiFixing(false);
+                    if (aiFailure) retryAiPolish();
+                  }}
+                />
+              ) : (
+              <>
               {/* Quick Polish Chips */}
               <div className="flex flex-wrap gap-1">
                 {AI_POLISH_ACTIONS.map((act) => (
@@ -888,6 +998,37 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
                 </PressButton>
               </form>
 
+              {aiFailure && !aiBusy && (
+                <AiFailureNotice
+                  failure={aiFailure}
+                  onRetry={() => retryAiPolish()}
+                  onSetup={() => setAiFixing(true)}
+                />
+              )}
+
+              {aiBusy && (
+                <div className="space-y-1.5">
+                  <div
+                    ref={aiWrittenBox}
+                    data-ai-writing
+                    aria-live="polite"
+                    className="max-h-36 overflow-y-auto waftmail-scroll rounded-xl border border-[var(--waftmail-border-subtle)] bg-[var(--waftmail-paper)] px-3 py-2 text-[12.5px] leading-relaxed text-[var(--waftmail-ink)] whitespace-pre-wrap break-words"
+                  >
+                    {partialHtmlText(aiWritten) || (
+                      <span className="text-[11px] text-[var(--waftmail-accent-text)] animate-pulse">
+                        {uiText("AI 正在改写…")}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex justify-end">
+                    <PressButton size="sm" variant="subtle" onClick={stopAiPolish} className="rounded-lg">
+                      <Square className="w-3 h-3 fill-current" />
+                      {uiText("停止")}
+                    </PressButton>
+                  </div>
+                </div>
+              )}
+
               {/* AI Preview Diff/Suggestion Sheet */}
               <AnimatePresence initial={false}>
                 {aiPreview && (
@@ -918,14 +1059,18 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
                       </div>
                     )}
 
-                    <div className="max-h-36 overflow-y-auto waftmail-scroll text-[12.5px] leading-relaxed text-[var(--waftmail-ink)] whitespace-pre-wrap waftmail-selectable">
-                      {aiPreview.revisedText}
-                    </div>
+                    {/* The draft as it will read, links and formatting included; nothing in it opens. */}
+                    <div
+                      data-ai-preview
+                      onClickCapture={(e) => e.preventDefault()}
+                      className="waftmail-ai-preview max-h-36 overflow-y-auto waftmail-scroll text-[12.5px] leading-relaxed text-[var(--waftmail-ink)] waftmail-selectable"
+                      dangerouslySetInnerHTML={{ __html: aiPreview.revisedHtml }}
+                    />
 
                     <div className="flex items-center justify-end gap-1.5 pt-1">
                       <PressButton
                         size="sm"
-                        onClick={() => void runAiPolish("custom", aiPrompt || uiText("再换个说法润色"))}
+                        onClick={() => retryAiPolish(true)}
                         disabled={aiBusy}
                       >
                         <RotateCcw className="w-3 h-3" />
@@ -950,6 +1095,8 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
                   </motion.div>
                 )}
               </AnimatePresence>
+              </>
+              )}
             </div>
           </motion.div>
         )}

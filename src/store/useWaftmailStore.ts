@@ -1,4 +1,4 @@
-import { escapeText, latestReplyMessage, replyFields, type ReplyMode } from "@/lib/reply";
+import { latestReplyMessage, replyFields, signatureHtml, type ReplyMode } from "@/lib/reply";
 import { readMessageBody, trimMessageBodyCache, warmMessageBody } from "@/lib/messageBody";
 import { clearSanitizeCache } from "@/lib/emailSanitizer";
 import { clearDarkHtmlCache } from "@/lib/darkFormatter";
@@ -34,6 +34,7 @@ import type {
   ThreadCursor,
   ThreadDetail,
   ThreadSummary,
+  ThreadTriageChange,
   TranslationConfig,
 } from "@/types/mail";
 
@@ -44,6 +45,8 @@ export type SettingsTab =
   | "compose"
   | "contacts"
   | "ai"
+  | "aiReply"
+  | "aiTodos"
   | "translation"
   | "shortcuts"
   | "about"
@@ -51,7 +54,7 @@ export type SettingsTab =
 
 type SettingsChange = Partial<AppSettings> | ((saved: AppSettings) => Partial<AppSettings>);
 type ViewMode = "inbox" | "flow" | "todos";
-type TodoSelection = Pick<MailTodo, "id" | "messageId">;
+type TodoSelection = { id: MailTodo["id"]; messageId: string };
 
 interface WaftmailState {
   presets: ProviderPreset[];
@@ -121,6 +124,8 @@ interface WaftmailState {
   toggleFilterUnread: () => Promise<void>;
   toggleFilterAttachment: () => Promise<void>;
   setTriageFilter: (filter: string | null) => Promise<void>;
+  /** Files conversations the way the user says: a category, or (not) needing a reply. */
+  fileThreads: (threadIds: string[], change: Omit<ThreadTriageChange, "threadIds">) => Promise<void>;
   setDecisionConfig: (cfg: DecisionConfig) => void;
   toggleSidebar: () => void;
   setListWidth: (w: number) => void;
@@ -212,11 +217,14 @@ const DEFAULT_SETTINGS: AppSettings = {
   syncWindowDays: null,
   autoExtractTodos: false,
   todoScanHours: 48,
+  todoRules: "",
   newMailNotifications: true,
+  signInNotch: true,
   // As on the Rust side: off on Linux, where not every desktop shows tray icons.
   closeToTray: typeof navigator === "undefined" || !/^Linux/i.test(navigator.platform),
   launchAtLogin: false,
   startMinimized: false,
+  menuBarMode: false,
 };
 
 function resolveThemeMode(theme: AppSettings["theme"]): "light" | "dark" {
@@ -1093,6 +1101,36 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
     await get().refreshThreads();
   },
 
+  fileThreads: async (threadIds, change) => {
+    const ids = new Set(threadIds);
+    const patch = (thread: ThreadSummary): ThreadSummary =>
+      ids.has(thread.id)
+        ? {
+            ...thread,
+            ...(change.category !== undefined ? { triageCategory: change.category } : {}),
+            ...(change.needsReply !== undefined ? { needsReply: change.needsReply } : {}),
+          }
+        : thread;
+    // Shown at once; the list is read again after, since under a filter the conversation
+    // may now belong somewhere else.
+    set((s) => ({
+      threads: s.threads.map(patch),
+      activeDetail:
+        s.activeDetail && ids.has(s.activeDetail.summary.id)
+          ? { ...s.activeDetail, summary: patch(s.activeDetail.summary) }
+          : s.activeDetail,
+    }));
+    for (const [key, { summary }] of detailCache) {
+      if (ids.has(summary.id)) detailCache.delete(key);
+    }
+    try {
+      await api.setThreadTriage({ threadIds, ...change });
+    } catch (e) {
+      toast.error(uiDiagnostic(e));
+    }
+    await get().refreshThreads();
+  },
+
   setDecisionConfig: (cfg) => {
     const before = threadListQuery(get()).triage;
     set({ decisionConfig: cfg });
@@ -1612,9 +1650,7 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
       get().accounts[0]?.id ||
       "";
     const acc = get().accounts.find((a) => a.id === defaultAcc);
-    const sigHtml = acc?.signature
-      ? `<br/><br/><div style="color:#6e6e73;font-size:13px;">${escapeText(acc.signature).replace(/\n/g, "<br/>")}</div>`
-      : "";
+    const sigHtml = signatureHtml(acc?.signature);
     const mode = partial?.mode ?? (partial?.inReplyTo != null ? "reply" : "new");
     const newReply = (mode === "reply" || mode === "replyAll") && !partial?.draftId;
     const draft: ComposeDraft = {
@@ -1632,6 +1668,7 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
       references: partial?.references ?? null,
       threadId: partial?.threadId ?? null,
       draftId: partial?.draftId ?? "draft:" + crypto.randomUUID(),
+      aiReply: partial?.aiReply ?? null,
     };
     void api
       .openComposeWindow(draft, draft.subject.trim() || composeWindowTitle(mode))

@@ -10,6 +10,7 @@ import {
   Shield,
   ChevronRight,
   ChevronDown,
+  Check,
   ExternalLink,
   Eye,
   EyeOff,
@@ -29,6 +30,8 @@ import { PROVIDER_HELP_URLS } from "@/lib/passwordHelp";
 import type { AutoconfigResult, Pop3Config, ProviderKind, ProviderPreset } from "@/types/mail";
 import { cn } from "@/lib/cn";
 import { syncRangeDays, syncRangeOptions, syncRangeValue } from "@/lib/syncRange";
+import { addressParts, joinAddress, PROVIDER_DOMAINS } from "@/lib/providerDomains";
+import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 
 const SHORT_LABELS: Partial<Record<ProviderKind, { title: string; sub?: string }>> = {
   gmail: { title: "Gmail", sub: "应用专用密码" },
@@ -134,6 +137,9 @@ function SyncRangeField() {
   );
 }
 
+const DOMAIN_ITEM =
+  "group flex items-center gap-2 rounded-[9px] px-2.5 py-1.5 outline-none cursor-default data-[highlighted]:bg-[var(--waftmail-accent)] data-[highlighted]:text-white";
+
 export function AddAccountModal() {
   useUiLanguage();
   const { addAccountOpen, setAddAccountOpen, presets, refreshAll } = useWaftmailSelect(
@@ -148,6 +154,11 @@ export function AddAccountModal() {
   );
   const [stepDir, setStepDir] = useState<1 | -1>(1);
   const [email, setEmail] = useState("");
+  // For a provider with its own domains, the user types the name and the domain stays put.
+  // `fixedDomain` is null while the whole address is typed out instead.
+  const [fixedDomain, setFixedDomain] = useState<string | null>(null);
+  const [localPart, setLocalPart] = useState("");
+  const emailInput = useRef<HTMLInputElement>(null);
   const [emailTouched, setEmailTouched] = useState(false);
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -182,6 +193,8 @@ export function AddAccountModal() {
       setSelectedPreset(null);
       setStepDir(1);
       setEmail("");
+      setFixedDomain(null);
+      setLocalPart("");
       setPassword("");
       setShowPassword(false);
       setShowAdvanced(false);
@@ -248,6 +261,17 @@ export function AddAccountModal() {
     setStepDir(1);
     setSelectedPreset(p);
     setEmailTouched(false);
+    const offered = PROVIDER_DOMAINS[p.id];
+    const parts = addressParts(email, offered);
+    if (offered && parts) {
+      setFixedDomain(parts.domain);
+      setLocalPart(parts.local);
+    } else if (offered && !email.trim()) {
+      setFixedDomain(offered[0]);
+      setLocalPart("");
+    } else {
+      setFixedDomain(null);
+    }
     setPassword("");
     setShowPassword(false);
     setZohoServer("standard");
@@ -309,6 +333,51 @@ export function AddAccountModal() {
       setSmtpHost("");
       setSmtpPort("465");
       setSmtpTls("tls");
+    }
+  };
+
+  const ownDomains = selectedPreset ? PROVIDER_DOMAINS[selectedPreset.id] : undefined;
+  const domainFixed = !!ownDomains && fixedDomain !== null;
+  const typeAddress = (value: string) => {
+    if (!ownDomains || fixedDomain === null) {
+      handleEmailChange(value);
+      return;
+    }
+    if (value.includes("@")) {
+      // A pasted address on one of the provider's domains keeps the split; any other "@" means
+      // the user is writing a whole address.
+      const parts = addressParts(value, ownDomains);
+      if (parts) {
+        setFixedDomain(parts.domain);
+        setLocalPart(parts.local);
+        handleEmailChange(joinAddress(parts.local, parts.domain));
+      } else {
+        setFixedDomain(null);
+        handleEmailChange(value);
+      }
+      return;
+    }
+    setLocalPart(value);
+    handleEmailChange(joinAddress(value, fixedDomain));
+  };
+  const chooseDomain = (domain: string) => {
+    setFixedDomain(domain);
+    handleEmailChange(joinAddress(localPart, domain));
+  };
+  const writeOwnDomain = () => {
+    setFixedDomain(null);
+    handleEmailChange(localPart.trim() ? `${localPart.trim()}@` : "");
+  };
+  // Back from a whole address to the split one, when the address is on the provider's domains.
+  const settleAddress = () => {
+    if (!ownDomains || fixedDomain !== null) return;
+    const parts = addressParts(email, ownDomains);
+    if (parts) {
+      setFixedDomain(parts.domain);
+      setLocalPart(parts.local);
+    } else if (!email.trim()) {
+      setFixedDomain(ownDomains[0]);
+      setLocalPart("");
     }
   };
 
@@ -715,13 +784,19 @@ export function AddAccountModal() {
                             {uiText("邮箱地址")}
                           </label>
                           <div className="flex gap-1.5">
+                            <div className="flex-1 min-w-0 flex h-9 items-center rounded-lg border border-[var(--waftmail-border)] bg-[var(--waftmail-surface)] transition-colors duration-150 focus-within:border-[var(--waftmail-accent)]">
                             <input
+                              ref={emailInput}
                               id="waft-account-email"
                               type="email" aria-invalid={emailError} aria-describedby={emailError ? "waft-email-error" : undefined}
-                              value={email}
-                              onChange={(e) => handleEmailChange(e.target.value)}
+                              autoCapitalize="off"
+                              autoCorrect="off"
+                              spellCheck={false}
+                              value={domainFixed ? localPart : email}
+                              onChange={(e) => typeAddress(e.target.value)}
                               onBlur={() => {
                                 setEmailTouched(true);
+                                settleAddress();
                                 if (
                                   isCustom &&
                                   email.includes("@") &&
@@ -730,9 +805,49 @@ export function AddAccountModal() {
                                   void handleAutoconfig();
                                 }
                               }}
-                              placeholder="name@example.com"
-                              className="flex-1 h-9 rounded-lg border border-[var(--waftmail-border)] bg-[var(--waftmail-surface)] px-3 outline-none focus:border-[var(--waftmail-accent)]"
+                              placeholder={domainFixed ? uiText("用户名") : "name@example.com"}
+                              className="min-w-0 flex-1 h-full rounded-lg bg-transparent px-3 outline-none"
                             />
+                            {domainFixed && ownDomains && (
+                              <DropdownMenu.Root>
+                                <DropdownMenu.Trigger asChild>
+                                  <button
+                                    type="button"
+                                    data-address-domain
+                                    aria-label={uiText("邮箱后缀：{0}", "@" + fixedDomain)}
+                                    className="group/domain mr-1 inline-flex h-7 max-w-[55%] shrink-0 items-center gap-0.5 rounded-md pl-1.5 pr-1 text-[var(--waftmail-ink-2)] transition-colors duration-150 hover:bg-[var(--waftmail-wash)] hover:text-[var(--waftmail-ink)] data-[state=open]:bg-[var(--waftmail-wash)] data-[state=open]:text-[var(--waftmail-ink)] cursor-default"
+                                  >
+                                    <span className="truncate">@{fixedDomain}</span>
+                                    <ChevronDown className="h-3 w-3 shrink-0 text-[var(--waftmail-ink-3)] transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] group-data-[state=open]/domain:rotate-180" />
+                                  </button>
+                                </DropdownMenu.Trigger>
+                                <DropdownMenu.Portal>
+                                  <DropdownMenu.Content
+                                    align="end"
+                                    sideOffset={6}
+                                    data-address-domain-menu
+                                    onCloseAutoFocus={(event) => {
+                                      event.preventDefault();
+                                      emailInput.current?.focus();
+                                    }}
+                                    className="waftmail-dropdown-menu z-[240] min-w-[188px] rounded-[14px] p-1.5 text-[13px] text-[var(--waftmail-ink)] outline-none select-none"
+                                  >
+                                    {ownDomains.map((domain) => (
+                                      <DropdownMenu.Item key={domain} onSelect={() => chooseDomain(domain)} className={DOMAIN_ITEM}>
+                                        <Check aria-hidden className={cn("h-3.5 w-3.5 shrink-0", domain === fixedDomain ? "opacity-100" : "opacity-0")} />
+                                        <span className="flex-1">@{domain}</span>
+                                      </DropdownMenu.Item>
+                                    ))}
+                                    <DropdownMenu.Separator className="mx-1 my-1 h-px bg-[var(--waftmail-border-subtle)]" />
+                                    <DropdownMenu.Item onSelect={writeOwnDomain} className={DOMAIN_ITEM}>
+                                      <span aria-hidden className="h-3.5 w-3.5 shrink-0" />
+                                      <span className="flex-1">{uiText("其他域名…")}</span>
+                                    </DropdownMenu.Item>
+                                  </DropdownMenu.Content>
+                                </DropdownMenu.Portal>
+                              </DropdownMenu.Root>
+                            )}
+                            </div>
                             {selectedPreset.id === "customImap" && (
                               <PressButton
                                 variant="subtle"

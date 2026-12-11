@@ -22,12 +22,25 @@ pub(crate) struct ProposedTodo {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MailTodo {
     id: String,
-    message_id: String,
-    thread_id: String,
+    /// The message it came from; `None` for a to-do the user wrote on its own.
+    message_id: Option<String>,
+    thread_id: Option<String>,
     source_subject: String,
     title: String,
     due_on: Option<String>,
     completed: bool,
+}
+
+/// A title as it is kept: one line, single spaces, not empty and not too long.
+pub(crate) fn todo_title(title: &str) -> Result<String, String> {
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.is_empty() {
+        return Err("待办内容不能为空".into());
+    }
+    if title.chars().count() > 160 {
+        return Err("待办内容太长，请控制在 160 个字以内".into());
+    }
+    Ok(title)
 }
 
 impl Database {
@@ -45,13 +58,20 @@ impl Database {
         } else {
             &batch_filter
         };
+        // A message the user picks is read again even if it was looked at before; the
+        // automatic pass only takes mail it has not seen.
+        let unseen = if message.is_some() {
+            ""
+        } else {
+            "AND NOT EXISTS (SELECT 1 FROM mail_todo_scans s WHERE s.message_id=m.id)"
+        };
         let sql = format!(
             "SELECT m.id, substr(m.subject,1,240), substr(b.search_text,1,3000)
              FROM messages m JOIN message_bodies b ON b.message_id=m.id
              WHERE m.is_spam=0 AND m.is_trash=0 AND m.is_draft=0 AND m.is_sent=0
                AND (?1 IS NULL OR m.account_id=?1) AND ({filter})
                AND m.otp_code IS NULL AND b.evicted=0 AND trim(b.search_text)!=''
-               AND NOT EXISTS (SELECT 1 FROM mail_todo_scans s WHERE s.message_id=m.id)
+               {unseen}
              ORDER BY m.date DESC, m.id LIMIT ?4"
         );
         let mut statement = conn.prepare_cached(&sql).map_err(|e| e.to_string())?;
@@ -75,20 +95,21 @@ impl Database {
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         let mut added = 0;
         for (message_id, items) in scans {
-            let inserted = tx
-                .execute(
-                    "INSERT OR IGNORE INTO mail_todo_scans(message_id)
-                     SELECT id FROM messages WHERE id=?1",
-                    [&message_id],
-                )
-                .map_err(|e| e.to_string())?;
-            if inserted == 0 {
-                continue;
-            }
+            tx.execute(
+                "INSERT OR IGNORE INTO mail_todo_scans(message_id)
+                 SELECT id FROM messages WHERE id=?1",
+                [&message_id],
+            )
+            .map_err(|e| e.to_string())?;
+            // A message read again adds only what it does not already have.
             for item in items {
                 added += tx
                     .execute(
-                        "INSERT INTO mail_todos(id,message_id,title,due_on) VALUES (?1,?2,?3,?4)",
+                        "INSERT INTO mail_todos(id,message_id,title,due_on)
+                         SELECT ?1,?2,?3,?4
+                         WHERE EXISTS (SELECT 1 FROM mail_todo_scans WHERE message_id=?2)
+                           AND NOT EXISTS (SELECT 1 FROM mail_todos
+                                           WHERE message_id=?2 AND lower(title)=lower(?3))",
                         params![
                             Uuid::new_v4().to_string(),
                             message_id,
@@ -111,10 +132,13 @@ impl Database {
         let conn = self.read.lock().map_err(|e| e.to_string())?;
         let mut statement = conn
             .prepare_cached(
-                "SELECT t.id,m.id,m.thread_id,m.subject,t.title,t.due_on,t.completed
-                 FROM mail_todos t JOIN messages m ON m.id=t.message_id
-                 WHERE (?1 IS NULL OR m.account_id=?1) AND (?2 IS NULL OR m.id=?2)
-                 ORDER BY t.completed,t.due_on IS NULL,t.due_on,m.date DESC,t.rowid",
+                "SELECT t.id,t.message_id,m.thread_id,COALESCE(m.subject,''),t.title,t.due_on,t.completed
+                 FROM mail_todos t LEFT JOIN messages m ON m.id=t.message_id
+                 WHERE (t.message_id IS NULL OR m.id IS NOT NULL)
+                   AND (?1 IS NULL OR m.account_id=?1
+                        OR (t.message_id IS NULL AND (t.account_id IS NULL OR t.account_id=?1)))
+                   AND (?2 IS NULL OR t.message_id=?2)
+                 ORDER BY t.completed,t.due_on IS NULL,t.due_on,COALESCE(t.created_at,m.date) DESC,t.rowid",
             )
             .map_err(|e| e.to_string())?;
         let rows = statement
@@ -131,6 +155,34 @@ impl Database {
             })
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+    }
+
+    /// A to-do the user writes themselves. Without an account it shows in every mailbox.
+    pub(crate) fn add_mail_todo(
+        &self,
+        title: &str,
+        account: Option<&str>,
+        due_on: Option<&str>,
+    ) -> Result<String, String> {
+        let title = todo_title(title)?;
+        let due_on = due_on.filter(|date| chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok());
+        let id = Uuid::new_v4().to_string();
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO mail_todos(id,message_id,account_id,title,due_on,created_at)
+             VALUES (?1,NULL,(SELECT id FROM accounts WHERE id=?2),?3,?4,?5)",
+            params![id, account, title, due_on, chrono::Utc::now().timestamp_millis()],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(id)
+    }
+
+    pub(crate) fn rename_mail_todo(&self, id: &str, title: &str) -> Result<(), String> {
+        let title = todo_title(title)?;
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("UPDATE mail_todos SET title=?2 WHERE id=?1", params![id, title])
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub(crate) fn update_mail_todo(&self, id: &str, completed: Option<bool>) -> Result<(), String> {

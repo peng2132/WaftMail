@@ -90,6 +90,7 @@ import {
 import { api } from "@/lib/tauri";
 import { moveOptions, recentMoveTargets, recentRank } from "@/lib/moveTargets";
 import { cn } from "@/lib/cn";
+import { TriageTag } from "@/components/TriageTag";
 import { withYearWhenOlder } from "@/lib/listTime";
 import { takeRestoredReader } from "@/lib/releasedView";
 import type { AttachmentInfo, MessageDetail } from "@/types/mail";
@@ -200,6 +201,9 @@ function AttachmentList({
 const MessageBodyBlock = memo(function MessageBodyBlock({
   msg,
   isFlat,
+  flatThreadId,
+  flatCategory,
+  flatNeedsReply,
   isDark,
   defaultExpanded,
   blockRemoteImages,
@@ -230,6 +234,10 @@ const MessageBodyBlock = memo(function MessageBodyBlock({
   textZoom: number;
   flatSubject?: string;
   flatLabels?: string[];
+  /** The conversation, and how it was sorted, for the tag next to the subject. */
+  flatThreadId?: string;
+  flatCategory?: string | null;
+  flatNeedsReply?: boolean;
   translationTarget?: string | null;
   translationNonce?: number;
   translationForceRefresh?: boolean;
@@ -462,6 +470,9 @@ const MessageBodyBlock = memo(function MessageBodyBlock({
                   {label}
                 </span>
               ))}
+              {flatThreadId && (
+                <TriageTag threadId={flatThreadId} category={flatCategory} needsReply={flatNeedsReply} />
+              )}
             </div>
           )}
 
@@ -1664,18 +1675,17 @@ export const ThreadReader = memo(function ThreadReader({
                 <h2 className="text-[19px] font-semibold tracking-[-0.022em] leading-[1.35] text-[var(--waftmail-ink)] waftmail-selectable">
                   {displaySubject || uiText("(无主题)")}
                 </h2>
-                {summary.labels.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {summary.labels.map((label) => (
-                      <span
-                        key={label}
-                        className="rounded-full bg-[var(--waftmail-wash)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--waftmail-ink-2)]"
-                      >
-                        {label}
-                      </span>
-                    ))}
-                  </div>
-                )}
+                <div className="flex flex-wrap items-center gap-1.5 empty:hidden">
+                  {summary.labels.map((label) => (
+                    <span
+                      key={label}
+                      className="rounded-full bg-[var(--waftmail-wash)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--waftmail-ink-2)]"
+                    >
+                      {label}
+                    </span>
+                  ))}
+                  <TriageTag threadId={summary.id} category={summary.triageCategory} needsReply={summary.needsReply} />
+                </div>
               </div>
             )}
 
@@ -1694,6 +1704,9 @@ export const ThreadReader = memo(function ThreadReader({
                   textZoom={settings.textZoom}
                   flatSubject={displaySubject}
                   flatLabels={flatLabels}
+                  flatThreadId={summary.id}
+                  flatCategory={summary.triageCategory}
+                  flatNeedsReply={summary.needsReply}
                   translationTarget={translationTarget}
                   translationNonce={translationNonce}
                   translationForceRefresh={translationForceRefresh}

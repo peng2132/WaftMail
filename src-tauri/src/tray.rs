@@ -42,8 +42,8 @@ struct TrayMenu<R: Runtime> {
     quit: tauri::menu::MenuItem<R>,
 }
 
-/// The tray menu entries ("open", "quit") in the interface language.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+/// The tray menu entries ("open", "quit") in the interface language, shared by the macOS
+/// menu bar item.
 pub fn labels(language: &str) -> (&'static str, &'static str) {
     match language {
         "en" => ("Open Waft", "Quit Waft"),
@@ -80,6 +80,8 @@ fn unread_tooltip(language: &str) -> &'static str {
 /// Shows, restores and focuses the main window. If its page was released while Waft sat in
 /// the background, the window is built again first.
 pub fn show_main<R: Runtime>(app: &AppHandle<R>) {
+    #[cfg(target_os = "macos")]
+    crate::menu_bar::window_shown(app);
     if crate::main_window::open(app, crate::main_window::Then::Show) {
         return;
     }
@@ -91,12 +93,12 @@ pub fn show_main<R: Runtime>(app: &AppHandle<R>) {
 }
 
 /// Whether closing the main window should hide it rather than quit: the user wants that,
-/// and there is a way back (the Dock on macOS, the tray icon elsewhere).
+/// and there is a way back (the Dock or the menu bar on macOS, the tray icon elsewhere).
 fn keeps_running<R: Runtime>(app: &AppHandle<R>) -> bool {
     let wanted = app
         .try_state::<crate::commands::AppState>()
         .and_then(|state| state.db.get_settings().ok())
-        .is_some_and(|settings| settings.close_to_tray);
+        .is_some_and(|settings| settings.close_to_tray || (cfg!(target_os = "macos") && settings.menu_bar_mode));
     wanted && (cfg!(target_os = "macos") || TRAY_READY.load(Ordering::SeqCst))
 }
 
@@ -116,12 +118,15 @@ pub fn hide_instead_of_closing<R: Runtime>(window: &Window<R>) -> bool {
             crate::main_window::remember_frame(window.app_handle());
             let _ = window.hide();
             crate::main_window::hidden(window.app_handle());
+            crate::menu_bar::window_hidden(window.app_handle());
         });
         return true;
     }
     crate::main_window::remember_frame(window.app_handle());
     let _ = window.hide();
     crate::main_window::hidden(window.app_handle());
+    #[cfg(target_os = "macos")]
+    crate::menu_bar::window_hidden(window.app_handle());
     true
 }
 

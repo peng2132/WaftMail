@@ -3,14 +3,13 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { KEY_PAGE_SERVICES, keyPage } from "../../src/lib/keyPages.ts";
 import { DECISION_SERVICES } from "../../src/lib/triage.ts";
+import { AI_PRESETS } from "../../src/lib/aiPresets.ts";
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
 
 test("every hosted service offered in settings has a page for creating a key", () => {
-  const presets = /const AI_PRESETS = \[([\s\S]*?)\] as const;/.exec(read("../../src/components/SettingsModal.tsx"));
-  assert.ok(presets, "AI_PRESETS in SettingsModal.tsx");
-  const ai = [...presets[1].matchAll(/id: "([a-z]+)"/g)].map((m) => m[1]);
-  assert.ok(ai.includes("deepseek") && ai.includes("custom"));
+  const ai = AI_PRESETS.map((preset) => preset.id);
+  assert.ok(ai.includes("deepseek") && ai.includes("anthropic") && ai.includes("gemini") && ai.includes("custom"));
   // A service on this computer and a custom one have no page to go to.
   for (const id of ai) assert.equal(!!keyPage(id), id !== "ollama" && id !== "custom", id);
   for (const { id } of DECISION_SERVICES) assert.equal(!!keyPage(id), id !== "custom", id);
@@ -23,6 +22,8 @@ test("a key page is a plain https address on the service's own site", () => {
   const hosts = {
     deepseek: "platform.deepseek.com",
     openai: "platform.openai.com",
+    anthropic: "platform.claude.com",
+    gemini: "aistudio.google.com",
     openrouter: "openrouter.ai",
     siliconflow: "cloud.siliconflow.cn",
     jev: "console.typesafe.ai",

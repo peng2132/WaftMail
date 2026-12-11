@@ -502,6 +502,78 @@ async fn a_failing_service_stores_nothing_and_the_mail_is_decided_once_it_is_bac
     assert!(0.7 >= REPLY_THRESHOLD);
 }
 
+fn row<'a>(threads: &'a [crate::models::ThreadSummary], subject: &str) -> &'a crate::models::ThreadSummary {
+    threads.iter().find(|t| t.subject == subject).unwrap()
+}
+
+#[tokio::test]
+async fn the_list_shows_what_was_decided_and_the_user_can_correct_it() {
+    let db = Database::open_in_memory().unwrap();
+    let (account, folder) = inbox(&db);
+    let service = serve(Duration::ZERO, |_, body| {
+        let about_contract = body["state"]["subject"].as_str().is_some_and(|s| s.contains("contract"));
+        (200, fixed_answers(body, if about_contract { 0.9 } else { 0.2 }, "people", [0.05, 0.05, 0.05]))
+    })
+    .await;
+    let cfg = DecisionConfig { phishing: false, ..config(&service.base, "systemone") };
+    assert_eq!(decide_pending(&db, &cfg, None, None, || true, || {}).await.unwrap(), 5);
+    let all = || db.list_threads_triaged(Some(&account), "inbox", None, false, false, 100, None, None).unwrap();
+
+    // Each row carries its verdict for the list to show.
+    let threads = all();
+    assert!(row(&threads, "Can you review the contract").needs_reply);
+    assert!(!row(&threads, "Lunch on Friday").needs_reply);
+    assert_eq!(row(&threads, "Weekly digest").triage_category.as_deref(), Some("newsletter"));
+
+    // The digest is really from a colleague, and lunch does need an answer.
+    let digest = row(&threads, "Weekly digest").id.clone();
+    let lunch = row(&threads, "Lunch on Friday").id.clone();
+    assert!(db.set_thread_triage(&digest, Some("people"), None).unwrap());
+    assert!(db.set_thread_triage(&lunch, None, Some(true)).unwrap());
+    let threads = all();
+    assert_eq!(row(&threads, "Weekly digest").triage_category.as_deref(), Some("people"));
+    assert!(row(&threads, "Lunch on Friday").needs_reply);
+    assert_eq!(row(&threads, "Lunch on Friday").triage_category.as_deref(), Some("people"), "category kept");
+    assert_eq!(listed(&db, &account, Some(TriageFilter::NeedsReply)).len(), 2);
+    assert!(listed(&db, &account, Some(TriageFilter::Category("newsletter".into()))).is_empty());
+    let stored = db.message_triage(&format!("{folder}:imap:10:3")).unwrap().unwrap();
+    assert_eq!((stored.source.as_str(), stored.category.as_deref()), ("user", Some("people")));
+
+    // The model is not asked about corrected mail again, even when its text changes, and a
+    // decision that arrives anyway does not overwrite the user's.
+    let mut edited = mail(&account, &folder, 2, String::new());
+    edited.from = crate::models::Participant { name: "sam.ortiz@example.invalid".into(), email: "sam.ortiz@example.invalid".into() };
+    edited.subject = "Lunch on Friday".into();
+    edited.text_body = "Changed text".into();
+    edited.list_unsubscribe = None;
+    db.upsert_message(edited).unwrap();
+    assert!(db.triage_candidates(50, None).unwrap().iter().all(|s| !s.subject.contains("Lunch")));
+    let lunch_source = TriageSource {
+        message_id: format!("{folder}:imap:10:2"),
+        thread_id: lunch.clone(),
+        ..source("sam.ortiz@example.invalid")
+    };
+    let overruled = TriageResult { source: "model", category: Some("other".into()), reply_p: Some(0.0), ..Default::default() };
+    assert!(!db.store_triage(&lunch_source, &overruled).unwrap());
+    assert!(row(&all(), "Lunch on Friday").needs_reply);
+
+    // Unknown categories are refused; mail with nothing incoming has nothing to file.
+    assert!(db.set_thread_triage(&digest, Some("junk"), None).is_err());
+    assert!(!db.set_thread_triage("no-such-thread", Some("people"), None).unwrap());
+}
+
+#[test]
+fn a_stopped_pass_is_explained_in_words_the_user_can_act_on() {
+    use crate::decision::explain_failure;
+    assert!(explain_failure("决策模型返回错误 (401 Unauthorized): bad key").contains("密钥"));
+    assert!(explain_failure("决策模型返回错误 (402 Payment Required): ").contains("额度"));
+    assert!(explain_failure("决策模型返回错误 (404 Not Found): no model").contains("模型名称"));
+    assert!(explain_failure("决策模型返回错误 (503 Service Unavailable): ").contains("自动再试"));
+    assert!(explain_failure("决策模型没有及时响应").contains("没有及时响应"));
+    assert!(explain_failure("无法连接决策模型: dns").contains("网络"));
+    assert!(explain_failure("something else").contains("自动再试"));
+}
+
 #[tokio::test]
 async fn a_decision_made_for_older_content_is_not_stored() {
     let db = Database::open_in_memory().unwrap();
@@ -667,6 +739,8 @@ fn a_mailbox_from_the_previous_version_gains_the_triage_tables_and_keeps_its_mai
     let before = {
         let db = Database::open(&path).unwrap();
         let (account, _) = inbox(&db);
+        // The list as it reads now, taken before the tables it reads are taken away.
+        let shown = listed(&db, &account, None);
         // What version 6 looked like: no triage table, no triage columns.
         let raw = rusqlite::Connection::open(&path).unwrap();
         raw.execute_batch(
@@ -676,11 +750,11 @@ fn a_mailbox_from_the_previous_version_gains_the_triage_tables_and_keeps_its_mai
              PRAGMA user_version=6;",
         )
         .unwrap();
-        (account.clone(), listed(&db, &account, None))
+        (account.clone(), shown)
     };
     let db = Database::open(&path).unwrap();
     let raw = rusqlite::Connection::open(&path).unwrap();
-    assert_eq!(raw.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 13);
+    assert_eq!(raw.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 14);
     assert_eq!(raw.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok");
     assert_eq!(listed(&db, &before.0, None), before.1);
     assert_eq!(db.triage_candidates(10, None).unwrap().len(), 5);

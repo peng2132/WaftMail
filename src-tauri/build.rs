@@ -8,6 +8,30 @@ fn main() {
             .flag("-fobjc-arc")
             .flag("-fblocks")
             .compile("waft_notification_permission");
+        let notch = "src/sign_in_notch/notch.m";
+        println!("cargo:rerun-if-changed={notch}");
+        cc::Build::new()
+            .file(notch)
+            .flag("-fobjc-arc")
+            .flag("-fblocks")
+            .compile("waft_sign_in_notch");
+        let menu_bar = "src/menu_bar/item.m";
+        println!("cargo:rerun-if-changed={menu_bar}");
+        cc::Build::new()
+            .file(menu_bar)
+            .flag("-fobjc-arc")
+            .flag("-fblocks")
+            .compile("waft_menu_bar");
+        let local_network = "src/local_network/probe.m";
+        println!("cargo:rerun-if-changed={local_network}");
+        cc::Build::new()
+            .file(local_network)
+            .flag("-fobjc-arc")
+            .flag("-fblocks")
+            .compile("waft_local_network");
+        println!("cargo:rustc-link-lib=framework=QuartzCore");
+        // The Network framework arrived in 10.14; the probe only runs from macOS 15.
+        println!("cargo:rustc-link-arg=-Wl,-weak_framework,Network");
         // Rust links without Clang's default runtime. @available uses its macOS version check.
         let runtime = build
             .get_compiler()

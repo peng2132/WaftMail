@@ -122,6 +122,13 @@ jobs:
         run: |
           export WAFT_QA_SCREENSHOT_DIR="$RUNNER_TEMP/waft-community-ui/drafts-trash-update"
           node .github/scripts/run-ui-test.mjs --test-name-pattern '^Chromium:' tests/browser/drafts-trash.test.mjs tests/browser/update-notes.test.mjs
+      - name: Verify reply to everyone, hand-filed conversations and one's own to-dos
+        shell: bash
+        env:
+          WAFT_REQUIRE_BROWSER: "1"
+        run: |
+          export WAFT_QA_SCREENSHOT_DIR="$RUNNER_TEMP/waft-community-ui/ai-sorting-todos"
+          node .github/scripts/run-ui-test.mjs --test-name-pattern '^Chromium:' tests/browser/ai-sorting-todos.test.mjs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

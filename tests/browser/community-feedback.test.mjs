@@ -84,8 +84,53 @@ test("community feedback in the full desktop UI", async (t) => {
     await until("community.state().settings.todoScanHours === 168");
     await run("toggle", "自动提取待办事项");
     await until("community.state().settings.autoExtractTodos");
-    await read("[...document.querySelectorAll('label')].find(l=>l.textContent==='自动提取待办事项').scrollIntoView({block:'center'}); void 0");
     await screenshot("mail-todos-settings");
+    // The to-do shortcut lands on its own page under AI, where the user's own rules are kept.
+    const aiPage = "document.querySelector('[data-ai-page]')?.dataset.aiPage";
+    assert.equal(await read(aiPage), "todos");
+    assert.equal(await read("community.state().settings.todoRules"), "");
+    await run("writeTodoRules", "只提取需要我回复的事");
+    await until("community.state().settings.todoRules === '只提取需要我回复的事'");
+    await run("clickRuleExample", "会议邀请也算一项待办");
+    await until("community.state().settings.todoRules === '只提取需要我回复的事\\n会议邀请也算一项待办'");
+    assert.equal(await read("document.querySelector('[data-todo-rules]').value"), "只提取需要我回复的事\n会议邀请也算一项待办");
+    await run("clickRuleExample", "会议邀请也算一项待办");
+    await until("community.state().settings.todoRules === '只提取需要我回复的事'");
+    await run("clickRuleExample", "忽略营销、订阅和系统通知");
+    await until("community.state().settings.todoRules === '只提取需要我回复的事\\n忽略营销、订阅和系统通知'");
+    assert.ok(await read("[...document.querySelectorAll('[data-todo-rule-example][aria-pressed=true]')].map(x=>x.textContent.trim()).join() === '忽略营销、订阅和系统通知'"));
+    await screenshot("ai-todo-rules");
+    // Back on the AI page, each feature is one row that says how it is set.
+    const press = (selector, detail) => read("document.querySelector(" + JSON.stringify(selector)
+      + ").dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,detail:" + detail + "})); void 0");
+    await press("[data-settings-back]", 1);
+    await until(aiPage + " === 'main' && !!document.querySelector('[data-ai-feature=todos]')");
+    assert.ok(!await read("document.activeElement?.matches('[data-ai-feature]')"), "A pointer click leaves focus alone");
+    assert.equal(await read("document.querySelector('[data-ai-feature=todos]').innerText.replace(/\\s+/g,' ').trim()"),
+      "待办提取 自动提取近 7 天的来信 · 已自定义规则");
+    assert.match(await read("document.querySelector('[data-ai-feature=reply]').innerText"), /\d+ 个快捷回复 · 默认语气：/);
+    assert.ok(!await read("[...document.querySelectorAll('label')].some(label => label.textContent === '待办扫描范围')"));
+    assert.ok(!await read("document.querySelector('[role=dialog]').innerText.includes('每次回复都遵守')"));
+    await read("document.querySelector('[data-ai-feature=todos]').scrollIntoView({block:'center'}); void 0");
+    await screenshot("ai-features");
+    // From the keyboard, focus follows: onto the back button, then back onto the row.
+    await press("[data-ai-feature=reply]", 0);
+    await until(aiPage + " === 'reply' && document.querySelector('[role=dialog]').innerText.includes('每次回复都遵守')");
+    assert.ok(await read("document.activeElement?.matches('[data-settings-back]')"));
+    await press("[data-settings-back]", 0);
+    await until(aiPage + " === 'main'");
+    assert.ok(await read("document.activeElement?.matches('[data-ai-feature=reply]')"));
+    // Changing the section leaves the feature page; the reply popover's shortcut opens the reply page.
+    await read("document.querySelector('[data-ai-feature=todos]').click(); void 0");
+    await until(aiPage + " === 'todos'");
+    await run("click", "翻译");
+    await until("!document.querySelector('[data-ai-page]')");
+    await run("click", "AI 与安全");
+    await until(aiPage + " === 'main'");
+    await run("click", "关闭设置");
+    await until("!document.querySelector('[role=dialog]')");
+    await run("openAiReplySettings");
+    await until(aiPage + " === 'reply'");
     await run("click", "关闭设置");
     await until("!document.querySelector('[role=dialog]')");
 

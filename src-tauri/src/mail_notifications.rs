@@ -18,6 +18,15 @@ fn message(language: &str) -> &'static str {
     }
 }
 
+/// Whether the reader is looking at a Waft window, where new mail already shows.
+pub(crate) fn in_use(app: &AppHandle) -> bool {
+    app.webview_windows().values().any(|window| {
+        window.is_focused().unwrap_or(false)
+            && window.is_visible().unwrap_or(true)
+            && !window.is_minimized().unwrap_or(false)
+    })
+}
+
 /// Returns whether this sync round has handed off its notification to the platform.
 pub(crate) fn announce(app: &AppHandle, db: &Database) -> bool {
     if db.take_new_inbox_count() == 0 {
@@ -26,13 +35,7 @@ pub(crate) fn announce(app: &AppHandle, db: &Database) -> bool {
     let Ok(settings) = db.get_settings() else {
         return false;
     };
-    if !settings.new_mail_notifications
-        || app.webview_windows().values().any(|window| {
-            window.is_focused().unwrap_or(false)
-                && window.is_visible().unwrap_or(true)
-                && !window.is_minimized().unwrap_or(false)
-        })
-    {
+    if !settings.new_mail_notifications || in_use(app) {
         return false;
     }
     let body = message(&settings.language);

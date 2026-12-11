@@ -2,8 +2,10 @@ import { uiDiagnostic, uiText, useUiLanguage } from "@/i18n";
 import { normalizeUiLanguage, UI_LANGUAGES } from "@/i18n/languages";
 import {
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
+  type RefObject,
   type ChangeEvent,
   type ClipboardEvent,
   type FocusEvent,
@@ -14,6 +16,7 @@ import { AnimatePresence, motion } from "motion/react";
 import { ModalDialog } from "@/components/ModalDialog";
 import {
   X,
+  ChevronLeft,
   Sliders,
   Terminal,
   User,
@@ -41,14 +44,19 @@ import { AccountIcon } from "@/components/ProviderIcon";
 import { NotificationPermissionRow } from "@/components/NotificationPermissionRow";
 import { AiReplySettings } from "@/components/AiReplySettings";
 import { DecisionSettings } from "@/components/DecisionSettings";
+import { AI_PRESETS } from "@/lib/aiPresets";
 import { KeyPageLink } from "@/components/KeyPageLink";
 import { SlidingTabs } from "@/components/motion/SlidingTabs";
 import {
   SETTINGS_CARD_CLASS,
   SettingsCard,
+  SettingsNavRow,
   SettingsSelectRow,
   SettingsToggleRow,
 } from "@/components/SettingsRows";
+import { AiTodoSettings, TODO_SCAN_RANGES } from "@/components/AiTodoSettings";
+import { aiReplyOf, startingTone } from "@/lib/aiReplyPresets";
+import { isLocalService } from "@/lib/triage";
 import { AccountPasswordForm } from "@/components/AccountPasswordForm";
 import { WebDavSettings } from "@/components/WebDavSettings";
 import { ContactSettings } from "@/components/ContactSettings";
@@ -188,50 +196,56 @@ type NavId =
   | "agent"
   | "about";
 
-const AI_PRESETS = [
-  {
-    id: "deepseek",
-    label: "DeepSeek",
-    baseUrl: "https://api.deepseek.com/v1",
-    model: "deepseek-chat",
-  },
-  {
-    id: "openai",
-    label: "OpenAI",
-    baseUrl: "https://api.openai.com/v1",
-    model: "gpt-4o-mini",
-  },
-  {
-    id: "openrouter",
-    label: "OpenRouter",
-    baseUrl: "https://openrouter.ai/api/v1",
-    model: "openai/gpt-4o-mini",
-  },
-  {
-    id: "siliconflow",
-    label: "硅基流动",
-    baseUrl: "https://api.siliconflow.cn/v1",
-    model: "Qwen/Qwen2.5-72B-Instruct",
-  },
-  {
-    id: "ollama",
-    label: "本地 Ollama",
-    baseUrl: "http://localhost:11434/v1",
-    model: "qwen2.5:14b",
-  },
-  {
-    id: "custom",
-    label: "自定义",
-    baseUrl: "",
-    model: "",
-  },
-] as const;
 
 /** macOS keeps a running app in the Dock; elsewhere a closed window goes to the tray. */
 const USES_DOCK = typeof navigator !== "undefined" && /^Mac/i.test(navigator.platform);
 
+type AiDetail = "reply" | "todos";
+
+/** A feature's page slides in from the right; going back, the AI page slides in from the left. */
+const AI_PAGE = {
+  enter: (direction: number) => ({ opacity: 0, x: direction * 22 }),
+  shown: { opacity: 1, x: 0, transition: { duration: 0.24, ease: EASE_APPLE } },
+  leave: (direction: number) => ({
+    opacity: 0,
+    x: direction * -14,
+    transition: { duration: 0.12, ease: EASE_APPLE },
+  }),
+};
+
+/**
+ * Once a page is on screen, scroll to where it should start: a feature's page at its top, the AI page
+ * where it was left. Someone moving by keyboard lands on the back button, or on the row they came from.
+ */
+function PageArrival({
+  area,
+  scroll,
+  focus,
+}: {
+  area: RefObject<HTMLDivElement | null>;
+  scroll: RefObject<number | null>;
+  focus: RefObject<string | null>;
+}) {
+  useLayoutEffect(() => {
+    const top = scroll.current;
+    const target = focus.current;
+    scroll.current = null;
+    focus.current = null;
+    const box = area.current;
+    if (top === null || !box) return; // Not a move between the AI pages.
+    box.scrollTop = top;
+    const into = target ? box.querySelector<HTMLElement>(target) : null;
+    if (into) into.focus({ preventScroll: true });
+    // The focused control left with the old page: keep focus on this page, not on the whole window.
+    else if (!document.activeElement || document.activeElement === document.body)
+      box.querySelector<HTMLElement>("[data-ai-page]")?.focus({ preventScroll: true });
+  }, [area, scroll, focus]);
+  return null;
+}
+
 function normalizeTab(t: SettingsTab): NavId {
   if (t === "privacy") return "reading";
+  if (t === "aiReply" || t === "aiTodos") return "ai";
   if (
     t === "general" ||
     t === "accounts" ||
@@ -737,7 +751,7 @@ function TranslationSettings({ onOpenAi }: { onOpenAi: () => void }) {
                     onChange={(e) => setCustomModel(e.target.value)}
                     onBlur={(e) => commitField("customModel", e.currentTarget.value)}
                     onKeyDown={onEnter((value) => commitField("customModel", value))}
-                    placeholder="gpt-4o-mini / qwen2.5:14b"
+                    placeholder="deepseek-flash / qwen3.5:9b"
                     className={TRANSLATION_INPUT_CLASS}
                   />
                   {fieldStatus("customModel")}
@@ -870,8 +884,34 @@ export function SettingsModal({ updater }: { updater: DesktopUpdater }) {
     "reauthorizingId",
     "reauthorizeAccount"
   );
+  // Lightweight mode: Waft in the macOS menu bar instead of the Dock.
+  const inMenuBar = USES_DOCK && isTauri() && Boolean(settings.menuBarMode);
 
   const [tab, setTab] = useState<NavId>(() => normalizeTab(settingsTab));
+  // Whether the menu bar has room for the icon; without it Waft keeps its Dock icon.
+  const [menuBarRoom, setMenuBarRoom] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (!settingsOpen || !inMenuBar || tab !== "general") {
+      setMenuBarRoom(null);
+      return;
+    }
+    let live = true;
+    const check = () => {
+      void api.menuBarIconInView().then((room) => {
+        if (live) setMenuBarRoom(room);
+      }).catch(() => {});
+    };
+    // macOS places a new item a moment after it appears; look again when Waft comes back
+    // to the front, after the user may have rearranged the menu bar.
+    const timer = window.setTimeout(check, 900);
+    window.addEventListener("focus", check);
+    return () => {
+      live = false;
+      window.clearTimeout(timer);
+      window.removeEventListener("focus", check);
+    };
+  }, [settingsOpen, inMenuBar, tab]);
+  const iconInMenuBar = inMenuBar && menuBarRoom !== false;
   // A longer range has older mail to fetch: sync now rather than at the next round.
   const changeSyncRange = async (days: number | null) => {
     await updateSettings({ syncWindowDays: days });
@@ -920,12 +960,43 @@ export function SettingsModal({ updater }: { updater: DesktopUpdater }) {
 
   // The AI page holds two services with a switch each: the chat model and the decision model.
   const [aiPane, setAiPane] = useState<"assistant" | "decision">("assistant");
+  // Each AI feature is one row on the AI page; its settings open on a page of their own.
+  const [aiDetail, setAiDetail] = useState<AiDetail | null>(null);
+  const scrollArea = useRef<HTMLDivElement>(null);
+  const aiPageScroll = useRef(0);
+  const pendingScroll = useRef<number | null>(null);
+  const pendingFocus = useRef<string | null>(null);
+  const replySummary = () => {
+    const prefs = aiReplyOf(settings);
+    const tone = startingTone(prefs);
+    const replies = uiText("{0} 个快捷回复", prefs.quickReplies.length);
+    return tone ? replies + " · " + uiText("默认语气：{0}", tone.label || uiText("未命名")) : replies;
+  };
+  const todoSummary = () => {
+    const range = TODO_SCAN_RANGES.find((r) => r.value === String(settings.todoScanHours));
+    const when = settings.autoExtractTodos
+      ? uiText("自动提取{0}的来信", range ? uiText(range.label) : "")
+      : uiText("只在手动提取时");
+    return when + " · " + (settings.todoRules?.trim() ? uiText("已自定义规则") : uiText("默认规则"));
+  };
+  // A click from the keyboard has no pointer presses: `event.detail` is 0.
+  const openAiDetail = (detail: AiDetail, byKeyboard: boolean) => {
+    aiPageScroll.current = scrollArea.current?.scrollTop ?? 0;
+    pendingScroll.current = 0;
+    pendingFocus.current = byKeyboard ? "[data-settings-back]" : null;
+    setAiDetail(detail);
+  };
+  const closeAiDetail = (byKeyboard: boolean, top = aiPageScroll.current) => {
+    pendingScroll.current = top;
+    pendingFocus.current = byKeyboard && aiDetail ? `[data-ai-feature=${aiDetail}]` : null;
+    setAiDetail(null);
+  };
 
   // AI configuration draft state
   const [aiEnabled, setAiEnabled] = useState(false);
   const [aiPreset, setAiPreset] = useState("deepseek");
   const [aiBaseUrl, setAiBaseUrl] = useState("https://api.deepseek.com/v1");
-  const [aiModel, setAiModel] = useState("deepseek-chat");
+  const [aiModel, setAiModel] = useState("deepseek-flash");
   const [aiAutoPhishing, setAiAutoPhishing] = useState(false);
   const [aiKeyInput, setAiKeyInput] = useState("");
   const [aiSaving, setAiSaving] = useState(false);
@@ -935,7 +1006,8 @@ export function SettingsModal({ updater }: { updater: DesktopUpdater }) {
   useEffect(() => {
     if (!settingsOpen) return;
     setTab(normalizeTab(settingsTab));
-    if (settingsTab === "ai") setAiPane("assistant");
+    if (settingsTab === "ai" || settingsTab === "aiReply" || settingsTab === "aiTodos") setAiPane("assistant");
+    setAiDetail(settingsTab === "aiReply" ? "reply" : settingsTab === "aiTodos" ? "todos" : null);
     setAiTestResult(null);
     setAiKeyInput("");
     void api.listAllowedImageSenders().then(setAllowedSenders);
@@ -1119,7 +1191,10 @@ export function SettingsModal({ updater }: { updater: DesktopUpdater }) {
                       key={item.id}
                       type="button"
                       aria-current={active ? "page" : undefined}
-                      onClick={() => setTab(item.id)}
+                      onClick={() => {
+                        setTab(item.id);
+                        setAiDetail(null);
+                      }}
                       className={cn(
                         "relative z-10 w-full min-h-[34px] flex items-center gap-2.5 rounded-[9px] px-2.5 py-1.5 text-[13px] cursor-default transition-colors",
                         active
@@ -1167,7 +1242,7 @@ export function SettingsModal({ updater }: { updater: DesktopUpdater }) {
                 </PressButton>
               </div>
 
-              <div className="flex-1 overflow-y-auto waftmail-scroll px-7 pb-7 pt-1">
+              <div ref={scrollArea} className="flex-1 overflow-y-auto waftmail-scroll px-7 pb-7 pt-1">
                   <motion.div
                     key={tab}
                     initial={{ opacity: 0.92, y: 4 }}
@@ -1227,6 +1302,14 @@ export function SettingsModal({ updater }: { updater: DesktopUpdater }) {
                             onChange={(v) => void updateSettings({ newMailNotifications: v })}
                           />
                           <NotificationPermissionRow />
+                          {USES_DOCK && isTauri() && (
+                            <SettingsToggleRow
+                              title={uiText("在屏幕顶部显示登录验证码")}
+                              description={uiText("新的验证码从刘海处弹出，可一键复制；邮件服务商认可的发件人发来的登录链接可直接打开")}
+                              checked={settings.signInNotch}
+                              onChange={(v) => void updateSettings({ signInNotch: v })}
+                            />
+                          )}
                         </SettingsCard>
 
                         <SettingsCard>
@@ -1251,13 +1334,32 @@ export function SettingsModal({ updater }: { updater: DesktopUpdater }) {
                           <SettingsToggleRow
                             title={uiText("关闭窗口后继续在后台收信")}
                             description={
-                              USES_DOCK
-                                ? uiText("点击关闭按钮只隐藏窗口，点程序坞中的 Waft 图标即可重新打开")
-                                : uiText("点击关闭按钮时缩到系统托盘，在托盘图标上可重新打开或退出")
+                              iconInMenuBar
+                                ? uiText("点击关闭按钮只隐藏窗口，点菜单栏中的 Waft 图标即可重新打开")
+                                : USES_DOCK
+                                  ? uiText("点击关闭按钮只隐藏窗口，点程序坞中的 Waft 图标即可重新打开")
+                                  : uiText("点击关闭按钮时缩到系统托盘，在托盘图标上可重新打开或退出")
                             }
                             checked={settings.closeToTray}
-                            onChange={(v) => void updateSettings({ closeToTray: v })}
+                            // Lightweight mode lives on with the window closed, so it goes with this.
+                            onChange={(v) =>
+                              void updateSettings(v ? { closeToTray: true } : { closeToTray: false, menuBarMode: false })
+                            }
                           />
+                          {USES_DOCK && isTauri() && (
+                            <SettingsToggleRow
+                              title={uiText("轻量模式")}
+                              description={
+                                menuBarRoom === false
+                                  ? uiText("菜单栏太满，Waft 的图标被刘海挡住了，所以关窗后程序坞图标会保留。按住 ⌘ 把几个不常用的菜单栏图标拖出菜单栏，腾出位置就好")
+                                  : uiText("在菜单栏显示 Waft 和未读邮件数；关闭窗口后，程序坞里不再留下图标")
+                              }
+                              checked={inMenuBar}
+                              onChange={(v) =>
+                                void updateSettings(v ? { menuBarMode: true, closeToTray: true } : { menuBarMode: false })
+                              }
+                            />
+                          )}
                           <SettingsToggleRow
                             title={uiText("开机自动启动")}
                             description={uiText("登录系统时自动启动 Waft")}
@@ -1267,9 +1369,11 @@ export function SettingsModal({ updater }: { updater: DesktopUpdater }) {
                           <SettingsToggleRow
                             title={uiText("启动时最小化到后台")}
                             description={
-                              USES_DOCK
-                                ? uiText("启动时不弹出主窗口，需要时点击程序坞图标打开")
-                                : uiText("启动时不弹出主窗口，直接在系统托盘后台收信")
+                              iconInMenuBar
+                                ? uiText("启动时不弹出主窗口，需要时点击菜单栏图标打开")
+                                : USES_DOCK
+                                  ? uiText("启动时不弹出主窗口，需要时点击程序坞图标打开")
+                                  : uiText("启动时不弹出主窗口，直接在系统托盘后台收信")
                             }
                             checked={settings.startMinimized}
                             onChange={(v) => void updateSettings({ startMinimized: v })}
@@ -1460,6 +1564,53 @@ export function SettingsModal({ updater }: { updater: DesktopUpdater }) {
                     )}
 
                     {tab === "ai" && (
+                      <AnimatePresence mode="wait" initial={false} custom={aiDetail ? 1 : -1}>
+                      <motion.div
+                        key={aiDetail ?? "main"}
+                        custom={aiDetail ? 1 : -1}
+                        variants={AI_PAGE}
+                        initial="enter"
+                        animate="shown"
+                        exit="leave"
+                        data-ai-page={aiDetail ?? "main"}
+                        tabIndex={-1}
+                        className="space-y-5 outline-none"
+                      >
+                      <PageArrival area={scrollArea} scroll={pendingScroll} focus={pendingFocus} />
+                    {aiDetail ? (
+                      <>
+                        <div className="-mt-1 space-y-1.5">
+                          <button
+                            type="button"
+                            data-settings-back
+                            onClick={(event) => closeAiDetail(event.detail === 0)}
+                            className="-ml-1.5 inline-flex h-7 items-center gap-0.5 rounded-[7px] pl-1 pr-2 text-[12.5px] text-[#007AFF] transition-colors hover:bg-[var(--waftmail-settings-control)] cursor-default"
+                          >
+                            <ChevronLeft className="h-4 w-4" />
+                            {uiText("AI 模型")}
+                          </button>
+                          <div>
+                            <h4 className="text-[17px] font-semibold tracking-[-0.015em] text-[var(--waftmail-ink)]">
+                              {aiDetail === "reply" ? uiText("AI 回复") : uiText("待办提取")}
+                            </h4>
+                            <p className="mt-0.5 text-[11.5px] text-[var(--waftmail-ink-3)]">
+                              {aiDetail === "reply"
+                                ? uiText("起草回复时可选的快捷回复、语气，以及每次都要遵守的要求")
+                                : uiText("什么时候提取待办，以及按什么规则提取")}
+                            </p>
+                          </div>
+                        </div>
+                        {aiDetail === "reply" ? (
+                          <AiReplySettings cardClassName={SETTINGS_CARD_CLASS} />
+                        ) : (
+                          <AiTodoSettings
+                            aiReady={aiEnabled && (!!aiConfig?.hasApiKey || isLocalService(aiBaseUrl))}
+                            onSetUpAi={() => closeAiDetail(false, 0)}
+                          />
+                        )}
+                      </>
+                    ) : (
+                    <>
                       <div>
                         <SlidingTabs
                           layoutId="settings-ai-pane"
@@ -1471,11 +1622,10 @@ export function SettingsModal({ updater }: { updater: DesktopUpdater }) {
                           ]}
                         />
                       </div>
-                    )}
 
-                    {tab === "ai" && aiPane === "decision" && <DecisionSettings />}
+                    {aiPane === "decision" && <DecisionSettings />}
 
-                    {tab === "ai" && aiPane === "assistant" && (
+                    {aiPane === "assistant" && (
                       <>
                         <SettingsCard>
                           <SettingsToggleRow
@@ -1552,7 +1702,7 @@ export function SettingsModal({ updater }: { updater: DesktopUpdater }) {
                                   onBlur={() => {
                                     if (aiModel.trim() !== (aiConfig?.model ?? "")) void saveAi();
                                   }}
-                                  placeholder="deepseek-chat / gpt-4o-mini"
+                                  placeholder="deepseek-flash / gpt-6-luna"
                                   className="w-full h-8 rounded-[8px] border border-[var(--waftmail-border)] bg-[var(--waftmail-settings-bg)] px-2.5 text-[12.5px] text-[var(--waftmail-ink)] outline-none focus:border-[var(--waftmail-accent)]"
                                 />
                               </div>
@@ -1622,7 +1772,7 @@ export function SettingsModal({ updater }: { updater: DesktopUpdater }) {
                                 ) : (
                                   <AlertCircle className="w-3.5 h-3.5 shrink-0" />
                                 )}
-                                <span className="flex-1 truncate">
+                                <span className="flex-1 truncate" title={aiTestResult.detail || undefined}>
                                   {uiDiagnostic(aiTestResult.message)}
                                 </span>
                                 {aiTestResult.latencyMs > 0 && (
@@ -1663,25 +1813,31 @@ export function SettingsModal({ updater }: { updater: DesktopUpdater }) {
                         </SettingsCard>
 
                         <SettingsCard>
-                          <SettingsToggleRow
-                            title={uiText("自动提取待办事项")}
-                            description={uiText("开启后，所有邮箱中符合范围的未读来信主题和正文片段会发给你配置的 AI 服务。")}
-                            checked={settings.autoExtractTodos}
-                            onChange={(value) => void updateSettings({ autoExtractTodos: value })}
+                          <div className="px-4 pt-3 pb-2">
+                            <div className="text-[13px] font-medium text-[var(--waftmail-ink)]">{uiText("AI 功能")}</div>
+                            <div className="mt-0.5 text-[11px] text-[var(--waftmail-ink-3)]">
+                              {uiText("点进去设置每项功能怎么做")}
+                            </div>
+                          </div>
+                          <SettingsNavRow
+                            data-ai-feature="reply"
+                            title={uiText("AI 回复")}
+                            summary={replySummary()}
+                            onClick={(event) => openAiDetail("reply", event.detail === 0)}
                           />
-                          <SettingsSelectRow
-                            title={uiText("待办扫描范围")}
-                            value={String(settings.todoScanHours)}
-                            onChange={(value) => void updateSettings({ todoScanHours: Number(value) })}
-                            options={[
-                              { value: "24", label: uiText("近 24 小时") },
-                              { value: "48", label: uiText("近 48 小时") },
-                              { value: "168", label: uiText("近 7 天") },
-                            ]}
+                          <SettingsNavRow
+                            data-ai-feature="todos"
+                            title={uiText("待办提取")}
+                            summary={todoSummary()}
+                            onClick={(event) => openAiDetail("todos", event.detail === 0)}
                           />
                         </SettingsCard>
-                        <AiReplySettings cardClassName={SETTINGS_CARD_CLASS} />
                       </>
+                    )}
+                    </>
+                    )}
+                      </motion.div>
+                      </AnimatePresence>
                     )}
 
                     {tab === "translation" && (

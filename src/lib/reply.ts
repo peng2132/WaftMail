@@ -258,6 +258,13 @@ export function replyFields(
   };
 }
 
+/** An account's signature as it is placed under a new message. */
+export function signatureHtml(signature?: string | null): string {
+  return signature
+    ? `<br/><br/><div style="color:#6e6e73;font-size:13px;">${escapeText(signature).replace(/\n/g, "<br/>")}</div>`
+    : "";
+}
+
 export function escapeText(value: string) {
   return value
     .replace(/&/g, "&amp;")

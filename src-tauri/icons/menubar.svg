@@ -1,0 +1,12 @@
+<!-- Waft's menu bar glyph on macOS: the tilted envelope of the app icon with its swoosh, in
+     black on transparent. macOS tints it to suit a light or dark menu bar. 18 x 18 points,
+     drawn on a 36 x 36 grid; menubar@2x.png is this file rendered at 36 x 36 pixels. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36">
+  <g fill="none" stroke="#000" stroke-linecap="round" stroke-linejoin="round">
+    <g transform="rotate(-13 21 14)">
+      <rect x="9.5" y="5.75" width="23" height="16.5" rx="3.6" stroke-width="2.8"/>
+      <path d="M11.1 8.15 L21 15.35 L30.9 8.15" stroke-width="2.8"/>
+    </g>
+    <path d="M3.5 30 C 9 31.2, 15.5 30.2, 21 27.2" stroke-width="2.6"/>
+  </g>
+</svg>
