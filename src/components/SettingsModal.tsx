@@ -82,6 +82,7 @@ import type {
   TranslationConfig,
   TranslationTestResult,
 } from "@/types/mail";
+import { MACHINE_TEXT } from "@/lib/machineText";
 
 function AccountStoragePanel({ accounts, days }: { accounts: Account[]; days?: number | null }) {
   const eligible = accounts.filter((account) => account.provider !== "demo" && !account.serverConfig.pop3
@@ -678,7 +679,7 @@ function TranslationSettings({ onOpenAi }: { onOpenAi: () => void }) {
                 <label className="text-[11.5px] text-[var(--waftmail-ink-3)]">
                   {uiText("自定义接口地址（可选，留空自动识别 Free / Pro）")}
                 </label>
-                <input
+                <input {...MACHINE_TEXT}
                   value={deeplEndpoint}
                   onChange={(e) => setDeeplEndpoint(e.target.value)}
                   onBlur={(e) => commitField("deeplEndpoint", e.currentTarget.value)}
@@ -712,7 +713,7 @@ function TranslationSettings({ onOpenAi }: { onOpenAi: () => void }) {
                 <label className="text-[11.5px] text-[var(--waftmail-ink-3)]">
                   {uiText("区域 Region（全局填 global）")}
                 </label>
-                <input
+                <input {...MACHINE_TEXT}
                   value={msRegion}
                   onChange={(e) => setMsRegion(e.target.value)}
                   onBlur={(e) => commitField("microsoftRegion", e.currentTarget.value)}
@@ -731,7 +732,7 @@ function TranslationSettings({ onOpenAi }: { onOpenAi: () => void }) {
                 <label className="text-[11.5px] text-[var(--waftmail-ink-3)]">
                   {uiText("API Base URL（OpenAI 兼容接口）")}
                 </label>
-                <input
+                <input {...MACHINE_TEXT}
                   value={customUrl}
                   onChange={(e) => setCustomUrl(e.target.value)}
                   onBlur={(e) => commitField("customBaseUrl", e.currentTarget.value)}
@@ -746,7 +747,7 @@ function TranslationSettings({ onOpenAi }: { onOpenAi: () => void }) {
                   <label className="text-[11.5px] text-[var(--waftmail-ink-3)]">
                     {uiText("模型名称")}
                   </label>
-                  <input
+                  <input {...MACHINE_TEXT}
                     value={customModel}
                     onChange={(e) => setCustomModel(e.target.value)}
                     onBlur={(e) => commitField("customModel", e.currentTarget.value)}
@@ -1673,7 +1674,7 @@ export function SettingsModal({ updater }: { updater: DesktopUpdater }) {
                               <label htmlFor="assistant-api-address" className="text-[11.5px] text-[var(--waftmail-ink-3)]">
                                 {uiText("API 基础地址")}
                               </label>
-                              <input
+                              <input {...MACHINE_TEXT}
                                 id="assistant-api-address"
                                 aria-describedby={aiPreset === "custom" || aiPreset === "ollama" ? "assistant-api-address-hint" : undefined}
                                 value={aiBaseUrl}
@@ -1696,7 +1697,7 @@ export function SettingsModal({ updater }: { updater: DesktopUpdater }) {
                                 <label className="text-[11.5px] text-[var(--waftmail-ink-3)]">
                                   {uiText("模型名称 Model")}
                                 </label>
-                                <input
+                                <input {...MACHINE_TEXT}
                                   value={aiModel}
                                   onChange={(e) => setAiModel(e.target.value)}
                                   onBlur={() => {

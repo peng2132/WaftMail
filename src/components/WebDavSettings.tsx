@@ -6,6 +6,7 @@ import { WebDavCredentialSettings } from "./WebDavCredentialSettings";
 import { uiDiagnostic, uiText, useUiLanguage } from "@/i18n";
 import { api } from "@/lib/tauri";
 import type { WebDavCertificate, WebDavChoice, WebDavPreview, WebDavSetup, WebDavStatus, WebDavVersion } from "@/types/mail";
+import { MACHINE_TEXT } from "@/lib/machineText";
 
 const EMPTY_SETUP: WebDavSetup = { url: "", username: "", password: "", passphrase: "" };
 const INPUT_CLASS = "h-8 w-full min-w-0 rounded-lg border border-[var(--waftmail-border)] bg-[var(--waftmail-settings-bg)] px-2.5 text-[12px] outline-none focus:border-[var(--waftmail-accent)]";
@@ -340,7 +341,7 @@ export function WebDavSettings() {
             </details>
             <label className="block space-y-1 text-[11.5px] font-medium">
               <span>{uiText("WebDAV 文件夹地址")}</span>
-              <input required autoComplete="off" type="url" maxLength={2048} placeholder="https://" className={INPUT_CLASS}
+              <input {...MACHINE_TEXT} required autoComplete="off" type="url" maxLength={2048} placeholder="https://" className={INPUT_CLASS}
                 ref={urlInput} value={setup.url} onChange={(event) => {
                   setSetup({ ...setup, url: event.target.value });
                   setCertificate(null);
@@ -349,7 +350,7 @@ export function WebDavSettings() {
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
               <label className="space-y-1 text-[11.5px] font-medium">
                 <span>{uiText("WebDAV 用户名")}</span>
-                <input required autoComplete="off" maxLength={256} className={INPUT_CLASS}
+                <input {...MACHINE_TEXT} required autoComplete="off" maxLength={256} className={INPUT_CLASS}
                   value={setup.username} onChange={(event) => setSetup({ ...setup, username: event.target.value })} readOnly={busy} />
               </label>
               <label className="space-y-1 text-[11.5px] font-medium">

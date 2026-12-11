@@ -32,6 +32,7 @@ import { cn } from "@/lib/cn";
 import { syncRangeDays, syncRangeOptions, syncRangeValue } from "@/lib/syncRange";
 import { addressParts, joinAddress, PROVIDER_DOMAINS } from "@/lib/providerDomains";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
+import { MACHINE_TEXT } from "@/lib/machineText";
 
 const SHORT_LABELS: Partial<Record<ProviderKind, { title: string; sub?: string }>> = {
   gmail: { title: "Gmail", sub: "应用专用密码" },
@@ -920,7 +921,7 @@ export function AddAccountModal() {
                             {isGmail ? uiText("应用专用密码") : uiText("密码 / 授权码 / App 专用密码")}
                           </label>
                           <div className="relative">
-                            <input
+                            <input {...MACHINE_TEXT}
                               id="waft-account-password"
                               type={showPassword ? "text" : "password"}
                               value={password}
@@ -1007,7 +1008,7 @@ export function AddAccountModal() {
                                     <label htmlFor="waft-incoming-host" className="block text-[10.5px] text-[var(--waftmail-ink-3)] mb-1">
                                       {uiText(isPop3 ? "POP3 主机" : "IMAP 主机")}
                                     </label>
-                                    <input
+                                    <input {...MACHINE_TEXT}
                                       id="waft-incoming-host"
                                       value={incomingHost}
                                       onChange={(e) => isPop3 ? setPop3Host(e.target.value) : setImapHost(e.target.value)}
@@ -1041,7 +1042,7 @@ export function AddAccountModal() {
                                     <label className="block text-[10.5px] text-[var(--waftmail-ink-3)] mb-1">
                                       {uiText("SMTP 主机")}
                                     </label>
-                                    <input
+                                    <input {...MACHINE_TEXT}
                                       value={smtpHost}
                                       onChange={(e) => setSmtpHost(e.target.value)}
                                       className="w-full h-8 rounded-lg border border-[var(--waftmail-border)] bg-[var(--waftmail-surface)] px-2.5 text-[12px] outline-none"
