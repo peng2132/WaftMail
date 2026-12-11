@@ -70,6 +70,7 @@ const inspect = String.raw`(() => {
   return {
     width: innerWidth, dark: document.documentElement.classList.contains("dark"),
     language: document.documentElement.lang, list: !!document.querySelector('[data-tour=list]'),
+    reader: !!reader,
     platform: document.documentElement.dataset.windowPlatform,
     sidebar: document.querySelector('[data-tour=sidebar]')?.getBoundingClientRect().width > 0
       ? getComputedStyle(document.querySelector('[data-tour=sidebar]')).backgroundColor : null,
@@ -198,7 +199,7 @@ try {
   })()`);
   await command("POST", "/refresh", {});
   await waitFor(() => evaluate(inspect), (view) => view.language === "zh-CN" && !view.dark
-    && Math.abs(view.width - 1280) <= 24 && view.list, "Lay out the installed inbox for the AI checks");
+    && Math.abs(view.width - 1280) <= 24 && view.list && view.reader, "Lay out the installed inbox for the AI checks");
   await waitFor(() => evaluate("!!document.querySelector(" + JSON.stringify(inboxRow) + ")"), Boolean, "Load the synthetic inbox");
   const mainHandle = await command("GET", "/window");
   await checkInstalledAi({

@@ -236,6 +236,9 @@ export function App() {
       );
     };
     window.addEventListener("resize", onResize);
+    // A window resized while the page started (a window manager placing it, say) sent its
+    // event before anyone listened; read the width once now so the layout matches it.
+    onResize();
 
     let trimTimer: number | undefined;
     const onVisibilityChange = () => {
