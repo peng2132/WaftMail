@@ -40,8 +40,8 @@ async function request(method, route, data) {
   return value;
 }
 
-async function waitFor(read, accepts, description) {
-  const deadline = Date.now() + 15_000;
+async function waitFor(read, accepts, description, seconds = 15) {
+  const deadline = Date.now() + seconds * 1000;
   let result;
   while (Date.now() < deadline) {
     try {

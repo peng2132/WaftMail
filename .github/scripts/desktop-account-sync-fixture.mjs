@@ -1,4 +1,99 @@
 import assert from "node:assert/strict";
+import { setTimeout as delay } from "node:timers/promises";
+import { NAS_PASSWORD, NAS_USER, nasIdentity, startNas } from "./desktop-webdav-nas.mjs";
+
+// Connects the installed app to a NAS on this machine that uses a certificate it made itself:
+// the first connection shows the certificate, trusting it leads to the sync preview, and where
+// this runner can keep the WebDAV password, sync runs and then stops once the NAS presents a
+// different certificate. Leaves WebDAV disconnected, as it was.
+async function checkHomeNas({ evaluate, waitFor, capture, zh, section }) {
+  const quote = JSON.stringify;
+  const text = (zhText, enText) => (zh ? zhText : enText);
+  const until = (js, name, seconds = 60) => waitFor(() => evaluate(js), Boolean, name, seconds);
+  const button = (scope, label) =>
+    `[...document.querySelectorAll(${quote(scope + " button")})].find((b) => b.textContent.trim() === ${quote(label)} && !b.disabled)`;
+  const press = async (scope, label, name) => {
+    await until("!!(" + button(scope, label) + ")", "Find " + name);
+    await evaluate(button(scope, label) + ".click(); true");
+  };
+  const sectionText = () => evaluate("document.querySelector(" + quote(section) + ")?.innerText ?? ''");
+  const status = () => evaluate("window.__TAURI_INTERNALS__.invoke('webdav_status')");
+  // Long enough for the backend's own connection attempts, which give up after 20 seconds.
+  const answer = (accept, name) => waitFor(sectionText, accept, name, 90);
+  const fill = (label, value) => evaluate(`(() => {
+    const field = [...document.querySelectorAll(${quote(section + " form label")})]
+      .find((entry) => entry.querySelector("span")?.textContent.trim() === ${quote(label)})?.querySelector("input");
+    if (!field) return false;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(field, ${quote(value)});
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    return field.value === ${quote(value)};
+  })()`);
+
+  const nas = await startNas("nas");
+  try {
+    const fields = [
+      [text("WebDAV 文件夹地址", "WebDAV folder URL"), nas.url],
+      [text("WebDAV 用户名", "WebDAV username"), NAS_USER],
+      [text("WebDAV 应用密码", "WebDAV app password"), NAS_PASSWORD],
+      [text("同步密码", "Sync passphrase"), "waft-ci-sync-passphrase"],
+    ];
+    for (const [label, value] of fields) {
+      assert.ok(await fill(label, value), "Could not fill the WebDAV field " + label);
+    }
+    await evaluate("document.querySelector(" + quote(section + " form button[type=submit]") + ").click(); true");
+
+    // 1. The NAS certificate is shown for confirmation; nothing was sent to the NAS yet.
+    const review = section + " [role=group]";
+    const shown = await waitFor(
+      () => evaluate("document.querySelector(" + quote(review + " [data-fingerprint]") + ")?.dataset.fingerprint ?? null"),
+      Boolean, "Show the self-made NAS certificate for confirmation", 90);
+    assert.equal(shown, nasIdentity("nas").fingerprint, "The panel shows a different certificate than the NAS presents");
+    assert.deepEqual(nas.requests, [], "Waft sent a request before the certificate was trusted");
+    const reviewText = await evaluate("document.querySelector(" + quote(review) + ").innerText");
+    assert.match(reviewText, /DiskStation/, "The certificate name is missing from the panel");
+    await evaluate("document.querySelector(" + quote(review) + ").scrollIntoView({block:'center'}); true");
+    await capture("webdav-certificate");
+
+    // 2. Trusting it connects to the preview.
+    await press(review, text("信任并连接", "Trust and connect"), "Trust and connect");
+    await answer((shownText) => shownText.includes(text("同步预览", "Sync preview")), "Reach the sync preview after trusting the NAS");
+    assert.ok(nas.requests.some((entry) => entry.startsWith("PROPFIND ")), "The NAS folder was not checked");
+    await capture("webdav-trusted-preview");
+
+    if (process.platform !== "win32") {
+      // This runner has no desktop secret store for the WebDAV password: stop at the preview.
+      await press(section, text("取消", "Cancel"), "Cancel in the preview");
+      await answer((shownText) => !shownText.includes(text("同步预览", "Sync preview")), "Leave the preview");
+      assert.equal((await status()).url, null);
+      console.log("REAL_APP_HOME_NAS: the self-made certificate was shown, trusted and led to the sync preview.");
+      return;
+    }
+
+    // 3. Sync writes the encrypted accounts file to the NAS.
+    await press(section, text("开始同步", "Start syncing"), "Start syncing");
+    await waitFor(status, (value) => value?.url === nas.url && value.lastSyncedAt, "Finish the first sync with the NAS", 90);
+    assert.ok(nas.files.has("/WaftMail/waftmail-accounts.v1.enc"), "The accounts file is missing on the NAS");
+    await capture("webdav-connected");
+
+    // 4. A different certificate on the same address stops sync with a clear message.
+    const seen = nas.requests.length;
+    await nas.replaceCertificate("other");
+    await press(section, text("立即同步", "Sync now"), "Sync now");
+    await answer((shownText) => shownText.includes(text("证书已更换", "certificate has changed")),
+      "Pause sync when the NAS certificate changes");
+    assert.equal(nas.requests.length, seen, "Waft sent a request to a NAS with a different certificate");
+    await capture("webdav-certificate-changed");
+
+    // 5. Disconnect again.
+    await press(section, text("断开连接", "Disconnect"), "Disconnect");
+    await press(section, text("确认断开", "Confirm disconnect"), "Confirm disconnect");
+    await waitFor(status, (value) => value?.url === null, "Disconnect WebDAV", 60);
+    console.log("REAL_APP_HOME_NAS: trusted the self-made NAS certificate, synced, and paused when the certificate changed.");
+  } finally {
+    await nas.stop();
+    await delay(200);
+  }
+}
 
 export async function checkInstalledAccountSync({ evaluate, waitFor, capture, language }) {
   const zh = language === "zh-CN";
@@ -64,6 +159,7 @@ export async function checkInstalledAccountSync({ evaluate, waitFor, capture, la
   })()`);
   assert.ok(bounds.left >= 0 && bounds.right <= bounds.width + 1 && bounds.fits, "WebDAV form overflows");
   await capture("webdav-settings");
+  await checkHomeNas({ evaluate, waitFor, capture, zh, section });
 
   await click(byName(close));
   await until("!document.querySelector('[role=dialog]')", "Close the installed settings");
