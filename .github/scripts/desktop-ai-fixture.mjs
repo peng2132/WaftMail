@@ -312,7 +312,10 @@ export async function checkInstalledAi({ evaluate, waitFor, capture, composeWind
     await extract(2, "没有发现新的待办");
     await clickNode(one("button[aria-label=待办事项]"), "To-dos");
     await until(all("[data-mail-todos] [data-todo]") + ".length >= 2", "List the extracted to-dos");
-    const titles = await evaluate(all("[data-mail-todos] [data-todo]") + ".map((n) => n.innerText.split('\\n')[0].trim())");
+    // Each to-do's title, as its tick button names it ("完成 …"); WebKit's innerText starts with a line break.
+    const todoTitles = all("[data-mail-todos] [data-todo]")
+      + ".map((n) => (n.querySelector('button[aria-label^=\"完成 \"]')?.getAttribute('aria-label') ?? '').slice(3))";
+    const titles = await evaluate(todoTitles);
     assert.equal(new Set(titles).size, titles.length, "A message read again added a to-do twice: " + JSON.stringify(titles));
     const ruled = titles.find((title) => title.startsWith("回复「"));
     assert.ok(ruled && [...ruled].length <= 15, "The rule did not shape the title: " + JSON.stringify(titles));
@@ -322,11 +325,11 @@ export async function checkInstalledAi({ evaluate, waitFor, capture, composeWind
     await until("!!" + one("[data-todo-title-field]"), "Edit the to-do title in place");
     await type(one("[data-todo-title-field]"), "整理走查意见并发给设计组", "the to-do title");
     await key(one("[data-todo-title-field]"), "Enter");
-    await until(all("[data-mail-todos] [data-todo]") + ".some((n) => n.innerText.includes('整理走查意见并发给设计组'))"
-      + " && !document.querySelector('[data-todo-title-field]')", "Rename the to-do");
+    await until(todoTitles + ".includes('整理走查意见并发给设计组') && !document.querySelector('[data-todo-title-field]')",
+      "Rename the to-do");
     await type(one("[data-add-todo] input"), "预订三楼会议室", "a new to-do");
     await evaluate(one("[data-add-todo]") + ".requestSubmit(), true");
-    await until(all("[data-mail-todos] [data-todo]") + ".some((n) => n.innerText.trim() === '预订三楼会议室')", "Add a to-do by hand");
+    await until(todoTitles + ".includes('预订三楼会议室')", "Add a to-do by hand");
     const stored = await evaluate("window.__TAURI_INTERNALS__.invoke('list_mail_todos', { accountId: null })")
       .catch(() => null);
     if (Array.isArray(stored)) {
