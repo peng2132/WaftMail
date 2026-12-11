@@ -1,6 +1,5 @@
-// Shows Waft's menu bar bubble (src-tauri/src/menu_bar/item.m) on a hosted Mac next to variants
-// of it, so a screenshot tells which part draws: the bubble as shipped, under a status item; the
-// same view in a panel; the view without its mask; the content on a plain background.
+// Shows Waft's menu bar bubble (src-tauri/src/menu_bar/item.m) on a hosted Mac: as shipped under a
+// status item, and in panels with the text of other languages, so a screenshot shows how it draws.
 // Prints "NAME window=N" for each panel, then runs until killed.
 #import <AppKit/AppKit.h>
 
@@ -38,34 +37,18 @@ int main(void) {
         NSStatusItem *item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
         item.button.title = @"Probe";
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-            waft_menu_bar_bubble(item, "Shipped: under the status item", "Exactly what Waft shows the first time.");
+            // As shipped, under the status item, with Waft's English text; then the same bubble with
+            // the other languages' text, which wraps differently.
+            waft_menu_bar_bubble(item, "Waft is still here, getting your mail", "Click this icon to open Waft or write a message");
             for (NSWindow *window in NSApp.windows) {
                 if (window.level == NSPopUpMenuWindowLevel) printf("shipped window=%ld\n", (long)window.windowNumber);
             }
-            show(@"view", waft_menu_bar_bubble_view(
-                waft_menu_bar_bubble_content(@"Same view in a panel", @"Material, mask and hairline edge."), 40), 140);
-            NSVisualEffectView *unmasked = (NSVisualEffectView *)waft_menu_bar_bubble_view(
-                waft_menu_bar_bubble_content(@"Without the mask", @"Material and edge, no mask image."), 40);
-            unmasked.maskImage = nil;
-            show(@"unmasked", unmasked, 260);
-            // A mask that captures nothing: a rounded body drawn from the rectangle it is given.
-            NSView *rounded = waft_menu_bar_bubble_content(@"Rounded mask", @"Material, mask drawn without a path.");
-            NSVisualEffectView *roundedMaterial = [[NSVisualEffectView alloc] initWithFrame:rounded.frame];
-            roundedMaterial.material = NSVisualEffectMaterialPopover;
-            roundedMaterial.blendingMode = NSVisualEffectBlendingModeBehindWindow;
-            roundedMaterial.state = NSVisualEffectStateActive;
-            roundedMaterial.maskImage = [NSImage imageWithSize:rounded.frame.size flipped:NO drawingHandler:^BOOL(NSRect rect) {
-                [[NSBezierPath bezierPathWithRoundedRect:rect xRadius:12 yRadius:12] fill];
-                return YES;
-            }];
-            [roundedMaterial addSubview:rounded];
-            show(@"rounded", roundedMaterial, 500);
-            NSView *content = waft_menu_bar_bubble_content(@"Content alone", @"Icon and words on a plain fill.");
-            NSView *plain = [[NSView alloc] initWithFrame:content.frame];
-            plain.wantsLayer = YES;
-            plain.layer.backgroundColor = NSColor.systemYellowColor.CGColor;
-            [plain addSubview:content];
-            show(@"plain", plain, 380);
+            show(@"zh", waft_menu_bar_bubble_view(waft_menu_bar_bubble_content(
+                @"Waft 在这里，继续帮你收信", @"点这个图标打开 Waft 或写新邮件"), 40), 140);
+            show(@"fr", waft_menu_bar_bubble_view(waft_menu_bar_bubble_content(
+                @"Waft est toujours là et relève vos courriels", @"Cliquez sur cette icône pour ouvrir Waft ou écrire un message"), 40), 250);
+            show(@"ja", waft_menu_bar_bubble_view(waft_menu_bar_bubble_content(
+                @"Waft はここでメールを受信し続けます", @"このアイコンから Waft を開いたり、メールを書いたりできます"), 40), 380);
         });
         [app run];
     }
