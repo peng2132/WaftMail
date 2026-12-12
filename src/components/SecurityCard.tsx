@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/tauri";
+import { checksFor, senderChecks } from "@/lib/senderChecks";
 import { confirmMailAction } from "@/lib/mailConfirmation";
 import { securityFindingDetail, securitySummary } from "@/lib/securityText";
 import { ModalDialog } from "@/components/ModalDialog";
@@ -54,11 +55,6 @@ function rememberAiReviewConsent(cfg: AiConfig) {
     // Without storage the question simply comes back next time.
   }
 }
-
-// Live sender checks reach the mailbox provider and DNS. Suspicious mail runs them by itself,
-// at most once per message in a session, and the answers are reused when the card returns.
-const senderAuthResults = new Map<string, SenderDomainAuth>();
-const automaticChecks = new Set<string>();
 
 function healthStatusText(
   val: boolean | null | undefined,
@@ -137,17 +133,20 @@ export function SecurityCard({
   const authKey = JSON.stringify([messageId, message.bodyVersion, message.from.email, message.subject, message.rfcMessageId]);
   const [authCheck, setAuthCheck] = useState<{ key: string; result: SenderDomainAuth | "pending" } | null>(null);
   const request = useRef(0);
-  const auth = authCheck?.key === authKey ? authCheck.result : senderAuthResults.get(authKey) ?? null;
+  const cached = senderChecks.get(messageId)?.auth;
+  const auth = authCheck?.key === authKey ? authCheck.result : cached?.key === authKey ? cached.result ?? null : null;
   const canVerify = !message.isDraft && accountCanVerify;
   const authLabel = auth === "providerDmarcFail" ? uiText("发件域验证失败")
     : auth === "providerDmarcPass" || auth === "alignedDkimPass" ? uiText("发件域已验证") : uiText("发件身份未验证");
   const verifySender = async (quiet = false) => {
     const ticket = ++request.current;
     const key = authKey;
+    const checks = checksFor(messageId, accountId);
+    const active = checks.auth = { key, result: checks.auth?.key === key ? checks.auth.result : undefined };
     setAuthCheck({ key, result: "pending" });
     try {
       const result = await api.verifySenderDomain(messageId);
-      senderAuthResults.set(key, result);
+      active.result = result;
       if (request.current === ticket) setAuthCheck({ key, result });
     } catch (error) {
       if (request.current === ticket) {
@@ -207,15 +206,15 @@ export function SecurityCard({
   const domainChecked = analysis?.domainHealth.checkedLive ?? true;
   useEffect(() => {
     if (!expanded || !suspicious || message.isDraft) return;
-    if (canVerify && !senderAuthResults.has(authKey) && !automaticChecks.has("auth:" + authKey)) {
-      automaticChecks.add("auth:" + authKey);
+    const checks = checksFor(messageId, accountId);
+    if (canVerify && checks.auth?.key !== authKey) {
       void verifySender(true);
     }
-    if (!domainChecked && !automaticChecks.has("dns:" + messageId)) {
-      automaticChecks.add("dns:" + messageId);
+    if (!domainChecked && !checks.dns) {
+      checks.dns = true;
       void lookupDomainRecords(true);
     }
-  }, [expanded, suspicious, message.isDraft, canVerify, authKey, domainChecked, messageId]);
+  }, [expanded, suspicious, message.isDraft, canVerify, authKey, domainChecked, messageId, accountId]);
 
   const reviewWithAi = async () => {
     if (!aiConfig?.enabled) {

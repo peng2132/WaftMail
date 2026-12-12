@@ -19,6 +19,33 @@ let answeredTurn: unknown = null;
 let releases = 0;
 const kept: string[] = [];
 let hidden = false;
+const reads: unknown[] = [];
+const listReads: number[] = [];
+
+export function refreshDeep(reorder: boolean) {
+  const current = useWaftmailStore.getState();
+  const rows = Array.from({ length: 300 }, (_, i) => letter(i).summary);
+  for (const row of rows) letters.set(row.id, { ...letter(Number(row.id)), summary: row });
+  useWaftmailStore.setState({ threads: rows, listLimit: 300, hasMoreThreads: true });
+  const changed = letters.get("180")!;
+  changed.summary = { ...changed.summary, isStarred: true, lastDate: changed.summary.lastDate + (reorder ? 1000 : 0) };
+  listReads.length = 0;
+  void current.refreshThreads([{ accountId: account.id, threadIds: ["180"], accountChanged: false, foldersChanged: false }]);
+}
+
+export function refreshState() {
+  const s = useWaftmailStore.getState();
+  return { sizes: listReads, updated: s.threads[180]?.isStarred, more: s.hasMoreThreads };
+}
+
+export function search() {
+  useWaftmailStore.setState({ commandOpen: true });
+}
+
+export function searchState() {
+  const s = useWaftmailStore.getState();
+  return { folder: s.activeFolderRole, target: s.searchMessageId, reads };
+}
 
 function letter(index: number): ThreadDetail {
   const id = String(index);
@@ -62,11 +89,39 @@ export async function mount(handover: unknown = null, missed: unknown = null) {
       case "list_provider_presets":
       case "list_folders": return [];
       case "list_threads": {
-        const { onlyUnread, limit } = args as { onlyUnread: boolean; limit: number };
+        const { onlyUnread, limit, threadIds, folderRole } = args as {
+          onlyUnread: boolean; limit: number; threadIds?: string[]; folderRole: string;
+        };
+        listReads.push(limit);
+        if (folderRole === "spam") return [{ ...letter(0).summary, id: "mixed", isSpam: true, subject: "Delivery notice" }];
         return [...letters.values()].map((detail) => detail.summary)
-          .filter((summary) => !onlyUnread || summary.isUnread).slice(0, limit);
+          .filter((summary) => (!threadIds || threadIds.includes(summary.id)) && (!onlyUnread || summary.isUnread))
+          .slice(0, limit);
       }
-      case "get_thread_detail": return letters.get((args as { threadId: string }).threadId) ?? null;
+      case "search_messages": return ["spam-hit", "gone"].map((messageId) => ({
+        threadId: "mixed", messageId, accountId: account.id, accountColor: account.color, isSpam: true,
+        subject: messageId, fromName: sender.name, fromEmail: sender.email, highlightedSnippet: "needle",
+        date: Date.now(), isUnread: true, hasAttachments: false,
+      }));
+      case "get_thread_detail": {
+        const { threadId, spam } = args as { threadId: string; spam: boolean };
+        if (threadId !== "mixed") return letters.get(threadId) ?? null;
+        const base = letter(0);
+        return {
+          summary: { ...base.summary, id: threadId, isSpam: spam, messageCount: 2, subject: "Delivery notice" },
+          messages: (spam ? ["spam-hit", "newest"] : ["regular"]).map((id) => ({
+            ...base.messages[0], id, threadId, isSpam: spam, isUnread: true, subject: "Delivery notice",
+            htmlBody: id === "spam-hit" ? "<p>The first delivery notice matched your search.</p>" : "<p>Later notice</p>",
+          })),
+        };
+      }
+      case "mutate_threads": {
+        const { req, spamScope, expectedMessageId } = args as {
+          req: { threadIds: string[]; action: string }; spamScope: boolean; expectedMessageId?: string;
+        };
+        if (req.threadIds.includes("mixed")) reads.push([req.action, spamScope, expectedMessageId]);
+        return null;
+      }
       case "take_released_view": {
         const view = handover;
         handover = null;

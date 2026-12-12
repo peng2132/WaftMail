@@ -183,6 +183,18 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_attachments_message
             ON attachments(message_id);
+        CREATE INDEX IF NOT EXISTS idx_attachments_path
+            ON attachments(local_path, message_id) WHERE local_path IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_attachments_preview
+            ON attachments(id) WHERE preview_data_url IS NOT NULL;
+
+        CREATE TABLE IF NOT EXISTS removed_account_files (
+            account_id TEXT PRIMARY KEY, paths TEXT NOT NULL
+        ) WITHOUT ROWID;
+        CREATE TRIGGER IF NOT EXISTS forget_removed_account_files AFTER INSERT ON accounts
+        BEGIN
+            DELETE FROM removed_account_files WHERE account_id=NEW.id;
+        END;
 
         CREATE TABLE IF NOT EXISTS pending_body_refresh (
             message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE
@@ -218,6 +230,9 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL
         );
+        CREATE INDEX IF NOT EXISTS idx_pending_ops_seq ON pending_ops(seq);
+        CREATE INDEX IF NOT EXISTS idx_pending_ops_slot
+            ON pending_ops(account_id, slot_key) WHERE state!='settled';
         CREATE INDEX IF NOT EXISTS idx_pending_ops_due
             ON pending_ops(account_id, state, next_attempt_at, seq);
 
@@ -423,6 +438,7 @@ fn ensure_perf_aux_schema(conn: &Connection) -> rusqlite::Result<()> {
              trashed_at INTEGER NOT NULL,
              PRIMARY KEY (account_id, rfc_message_id, folder_id)
          ) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS idx_trash_origins_expiry ON trash_origins(trashed_at);
          CREATE INDEX IF NOT EXISTS idx_trash_origins_thread ON trash_origins(thread_id);",
     )?;
 

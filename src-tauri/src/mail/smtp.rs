@@ -3,8 +3,10 @@ use futures::future::select_ok;
 use lettre::message::{header, Attachment, Mailbox, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::{Credentials, DEFAULT_MECHANISMS};
 use lettre::transport::smtp::client::{AsyncSmtpConnection, TlsParameters};
-use lettre::transport::smtp::extension::ClientId;
-use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use lettre::transport::smtp::commands::{Data, Mail, Rcpt};
+use lettre::transport::smtp::extension::{ClientId, Extension, MailBodyParameter, MailParameter};
+use lettre::transport::smtp::response::Severity;
+use lettre::Message;
 use std::time::Duration;
 use tokio::net::{lookup_host, TcpStream};
 use tokio::time::{timeout, timeout_at, Instant};
@@ -97,7 +99,7 @@ pub async fn test_smtp_connection(
     email: &str,
     password: &str,
 ) -> Result<String, String> {
-    let connection = connect_and_authenticate_smtp(cfg, email, password).await?;
+    let connection = connect_and_authenticate_smtp(cfg, email, password, SMTP_CHECK_TIMEOUT).await?;
     Ok(finish_smtp_check(connection, cfg).await)
 }
 
@@ -105,6 +107,7 @@ async fn connect_and_authenticate_smtp(
     cfg: &ServerConfig,
     email: &str,
     password: &str,
+    timeout: Duration,
 ) -> Result<AsyncSmtpConnection, String> {
     let host = &cfg.smtp_host;
     if host.trim().is_empty() {
@@ -115,7 +118,7 @@ async fn connect_and_authenticate_smtp(
     let starttls = cfg.smtp_tls == "starttls" || cfg.smtp_port == 587;
     let mut connection = AsyncSmtpConnection::connect_tokio1(
         (host.as_str(), cfg.smtp_port),
-        Some(SMTP_CHECK_TIMEOUT),
+        Some(timeout),
         &hello_name,
         (!starttls).then(|| tls.clone()),
         None,
@@ -239,7 +242,7 @@ pub(crate) async fn test_gmail_smtp_connection(
     };
     let result = timeout(
         SMTP_CHECK_TIMEOUT,
-        connect_and_authenticate_smtp(&fallback, email, password),
+        connect_and_authenticate_smtp(&fallback, email, password, SMTP_CHECK_TIMEOUT),
     )
     .await
     .unwrap_or_else(|_| Err("SMTP 验证超时".into()));
@@ -283,65 +286,76 @@ pub async fn send_via_smtp(
         identify_message(&mut message, rfc_id, date);
     }
 
-    let creds = Credentials::new(from_email.to_string(), password_or_token.to_string());
-    let mailer_res = if cfg.smtp_tls == "starttls" || cfg.smtp_port == 587 {
-        AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&cfg.smtp_host)
-    } else {
-        AsyncSmtpTransport::<Tokio1Executor>::relay(&cfg.smtp_host)
-    };
-
-    let mailer = match mailer_res {
-        Ok(b) => b
-            .port(cfg.smtp_port)
-            .credentials(creds)
-            .hello_name(ClientId::Domain("[127.0.0.1]".into()))
-            .timeout(Some(std::time::Duration::from_secs(25)))
-            .build(),
-        Err(e) => {
-            return SendResponse {
-                outcome: SendOutcome::Failed,
-                message_id: None,
-                detail: format!("创建 SMTP 连接失败: {e}"),
-            }
-        }
-    };
-
-    deliver_smtp(&mailer, message).await
+    let session = connect_and_authenticate_smtp(
+        cfg, from_email, password_or_token, Duration::from_secs(25),
+    ).await;
+    match session {
+        Ok(connection) => deliver_smtp(connection, message).await,
+        Err(detail) => SendResponse { outcome: SendOutcome::Failed, message_id: None, detail },
+    }
 }
 
 pub(crate) async fn deliver_smtp(
-    mailer: &AsyncSmtpTransport<Tokio1Executor>,
+    mut connection: AsyncSmtpConnection,
     message: Message,
 ) -> SendResponse {
-    match mailer.send(message).await {
-        Ok(resp) => SendResponse {
+    let envelope = message.envelope().clone();
+    let bytes = message.formatted();
+    drop(message);
+    let failed = |reason: String| SendResponse {
+        outcome: SendOutcome::Failed,
+        message_id: None,
+        detail: format!("SMTP 发送失败: {reason}"),
+    };
+    // Nothing has been submitted until DATA is accepted. Keep all recipients
+    // mandatory, including blind copies which exist only in the envelope.
+    let mut options = Vec::new();
+    if envelope.from().into_iter().chain(envelope.to()).any(|a| !AsRef::<str>::as_ref(a).is_ascii()) {
+        if !connection.server_info().supports_feature(Extension::SmtpUtfEight) {
+            return failed("Envelope contains non-ascii chars but server does not support SMTPUTF8".into());
+        }
+        options.push(MailParameter::SmtpUtfEight);
+    }
+    if !bytes.is_ascii() {
+        if !connection.server_info().supports_feature(Extension::EightBitMime) {
+            return failed("Message contains non-ascii chars but server does not support 8BITMIME".into());
+        }
+        options.push(MailParameter::Body(MailBodyParameter::EightBitMime));
+    }
+    let ready = async {
+        let check = |response: lettre::transport::smtp::response::Response| {
+            if response.code().severity == Severity::PositiveCompletion {
+                Ok(())
+            } else {
+                Err(format!("unexpected reply code {}", response.code()))
+            }
+        };
+        let error = |e: lettre::transport::smtp::Error| e.to_string();
+        check(connection.command(Mail::new(envelope.from().cloned(), options)).await.map_err(error)?)?;
+        for recipient in envelope.to() {
+            check(connection.command(Rcpt::new(recipient.clone(), vec![])).await.map_err(error)?)?;
+        }
+        connection.command(Data).await.map_err(error)
+    }.await;
+    match ready {
+        Ok(response) if response.has_code(354) => {}
+        Ok(response) => return failed(format!("unexpected reply code {}", response.code())),
+        Err(error) => return failed(error),
+    }
+    // Lettre dot-stuffs across chunks. Avoid another message-sized scratch
+    // buffer and never treat a lost final reply as permission to resend.
+    match connection.message_iter(bytes.chunks(64 * 1024)).await {
+        Ok(resp) if resp.code().severity == Severity::PositiveCompletion => SendResponse {
             outcome: SendOutcome::Sent,
             message_id: None,
             detail: format!("已投递 (SMTP {})", resp.code()),
         },
-        Err(e) => {
-            let err_str = e.to_string();
-            let certificate_error = super::tls::certificate_message("SMTP", &e);
-            // Connection drop / timeout after DATA is treated as Uncertain — never blindly resend
-            if certificate_error.is_none()
-                && (err_str.contains("timed out")
-                    || err_str.contains("connection reset")
-                    || err_str.contains("unexpected EOF")
-                    || err_str.contains("broken pipe"))
-            {
-                SendResponse {
-                    outcome: SendOutcome::Uncertain,
-                    message_id: None,
-                    detail: "投递确认超时，请先检查「已发送」确认是否已发出，避免重复发送。".into(),
-                }
-            } else {
-                SendResponse {
-                    outcome: SendOutcome::Failed,
-                    message_id: None,
-                    detail: certificate_error.unwrap_or_else(|| format!("SMTP 发送失败: {err_str}")),
-                }
-            }
-        }
+        Err(e) if e.is_transient() || e.is_permanent() => failed(e.to_string()),
+        _ => SendResponse {
+            outcome: SendOutcome::Uncertain,
+            message_id: None,
+            detail: "投递确认超时，请先检查「已发送」确认是否已发出，避免重复发送。".into(),
+        },
     }
 }
 

@@ -192,6 +192,7 @@ export const api = {
     hasAttachment: boolean;
     limit?: number;
     before?: ThreadCursor;
+    threadIds?: string[];
     /** "reply" or a category id: what the decision model concluded. */
     triage?: string | null;
   }) =>
@@ -203,6 +204,7 @@ export const api = {
       hasAttachment: params.hasAttachment,
       limit: params.limit ?? 150,
       before: params.before ?? null,
+      threadIds: params.threadIds ?? null,
       triage: params.triage ?? null,
     }),
   getThreadDetail: (threadId: string, spam = false) =>
@@ -220,7 +222,8 @@ export const api = {
     action: ThreadAction;
     targetFolderId?: string | null;
     snoozeUntil?: number | null;
-  }, spamScope = false) => invoke<void>("mutate_threads", { req, spamScope }),
+  }, spamScope = false, expectedMessageId?: string) =>
+    invoke<void>("mutate_threads", { req, spamScope, expectedMessageId }),
   /** Removes drafts and leaves the mail they answer alone: one draft, or all in the conversations. */
   discardDrafts: (threadIds: string[], messageId: string | null = null) =>
     invoke<DiscardedDrafts>("discard_drafts", { threadIds, messageId }),

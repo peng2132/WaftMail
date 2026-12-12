@@ -64,7 +64,7 @@ export function App() {
   const listWidth = useWaftmailStore((s) => s.listWidth);
   const isNarrow = useWaftmailStore((s) => s.viewportWidth < NARROW_BREAKPOINT);
   const hasSelection = useWaftmailStore((s) => s.selectedThreadId !== null);
-  const todoSelection = useWaftmailStore((s) => s.todoSelection);
+  const sourceMessageId = useWaftmailStore((s) => s.todoSelection?.messageId ?? s.searchMessageId);
   const accountId = useWaftmailStore((s) => s.activeAccountId);
   const isTodoView = viewMode === "todos";
 
@@ -408,7 +408,7 @@ export function App() {
                           className="w-full h-full flex"
                         >
                           <ThreadReader isOverlay onCloseOverlay={closeOverlay} onExtractTodos={extractMessageTodos}
-                            isTodoView={isTodoView} sourceMessageId={todoSelection?.messageId} />
+                            isTodoView={isTodoView} sourceMessageId={sourceMessageId} />
                         </motion.div>
                       ) : (
                         <motion.div
@@ -466,7 +466,7 @@ export function App() {
                       </div>
 
                       <ThreadReader onExtractTodos={extractMessageTodos} isTodoView={isTodoView}
-                        sourceMessageId={todoSelection?.messageId} />
+                        sourceMessageId={sourceMessageId} />
                     </>
                   )}
                 </motion.div>

@@ -1009,6 +1009,16 @@ impl Database {
         .map_err(|e| e.to_string())
     }
 
+    pub(crate) fn attachment_account(&self, id: &str, inline_version: Option<i64>) -> Result<Option<String>, String> {
+        let conn = self.quick.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT m.account_id FROM attachments a JOIN messages m ON m.id=a.message_id
+             WHERE a.id=?1 AND (?2 IS NULL OR (a.is_inline=1 AND EXISTS (
+                 SELECT 1 FROM message_bodies b WHERE b.message_id=m.id AND b.body_version=?2)))",
+            params![id, inline_version], |row| row.get(0)
+        ).optional().map_err(|e| e.to_string())
+    }
+
     pub fn get_attachment_for_open(
         &self,
         attachment_id: &str,
@@ -1127,7 +1137,14 @@ impl Database {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn delete_account(&self, account_id: &str) -> Result<(), String> {
+        self.delete_account_checked(account_id, || Ok(()))
+    }
+
+    pub(crate) fn delete_account_checked(
+        &self, account_id: &str, remove_secret: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
         let guard = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = guard.unchecked_transaction().map_err(|e| e.to_string())?;
         tx.execute(
@@ -1135,6 +1152,15 @@ impl Database {
             [account_id],
         )
         .map_err(|e| e.to_string())?;
+        // Persist the cleanup intent in the same transaction as the cascade. A crash
+        // after COMMIT must leave a retryable list, never a live mailbox missing files.
+        tx.execute(
+            "INSERT OR REPLACE INTO removed_account_files(account_id,paths)
+             SELECT ?1,json_group_array(DISTINCT a.local_path) FROM attachments a
+             JOIN messages m ON m.id=a.message_id WHERE m.account_id=?1 AND a.local_path IS NOT NULL
+             HAVING EXISTS(SELECT 1 FROM accounts WHERE id=?1)",
+            [account_id],
+        ).map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM accounts WHERE id=?1", [account_id])
             .map_err(|e| e.to_string())?;
         tx.execute(
@@ -1149,6 +1175,7 @@ impl Database {
                 SELECT lower(from_email) email,from_name name,0 sent,1 received,date FROM messages WHERE is_sent=0
                 UNION ALL SELECT lower(j.value->>'email'),j.value->>'name',1,0,m.date FROM messages m,json_each(m.to_json) j WHERE m.is_sent=1
             ) WHERE email IS NOT NULL AND email!='' GROUP BY email",[]).map_err(|e|e.to_string())?;
+        remove_secret()?;
         tx.commit().map_err(|e| e.to_string())
     }
 
@@ -1309,10 +1336,11 @@ impl Database {
         {
             let guard = self.conn.lock().map_err(|e| e.to_string())?;
             let tx = guard.unchecked_transaction().map_err(|e| e.to_string())?;
+            let mut incoming = BTreeSet::new();
             for (mut item, received_at) in prepared {
                 let sign_in = item.sign_in.take();
                 let (thread, previous_thread, new_inbox_date) =
-                    Self::write_message_prepared(&tx, item)?;
+                    Self::write_message_in_batch(&tx, item, Some(&mut incoming))?;
                 if let Some(date) = new_inbox_date {
                     inbox_dates.push((received_at.unwrap_or(date), sign_in));
                 }
@@ -1320,6 +1348,10 @@ impl Database {
                 if let Some(prev) = previous_thread {
                     changed_threads.push(prev);
                 }
+            }
+            for thread in incoming {
+                recompute_thread_aggregates(&tx, &thread, &[])?;
+                triage::refresh_thread_triage(&tx, &thread)?;
             }
             tx.commit().map_err(|e| e.to_string())?;
         }
@@ -1330,6 +1362,27 @@ impl Database {
         Ok(count)
     }
 
+    // Probe only the current server listing, in bounded groups. Historical UIDLs
+    // for messages no longer on the server never need to enter memory.
+    pub(crate) fn filter_pop3_listing(&self, account: &str, ids: &mut HashMap<u32, String>) -> Result<(), String> {
+        let numbers = ids.keys().copied().collect::<Vec<_>>();
+        for batch in numbers.chunks(512) {
+            let values: Vec<_> = batch.iter().map(|n| &ids[n]).collect();
+            let json = serde_json::to_string(&values).map_err(|e| e.to_string())?;
+            let conn = self.read.lock().map_err(|e| e.to_string())?;
+            let mut stmt = conn.prepare_cached(
+                "SELECT j.key FROM json_each(?2) j WHERE EXISTS
+                 (SELECT 1 FROM pop3_downloads d WHERE d.account_id=?1 AND d.uidl=j.value)"
+            ).map_err(|e| e.to_string())?;
+            let rows = stmt.query_map(params![account, json], |r| r.get::<_, u32>(0)).map_err(|e| e.to_string())?;
+            for row in rows {
+                ids.remove(&batch[row.map_err(|e| e.to_string())? as usize]);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) fn downloaded_pop3_uids(&self, account_id: &str) -> Result<HashSet<String>, String> {
         let conn = self.read.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
@@ -1371,6 +1424,14 @@ impl Database {
     fn write_message_prepared(
         conn: &Connection,
         prepared: PreparedMessageWrite,
+    ) -> Result<(String, Option<String>, Option<i64>), String> {
+        Self::write_message_in_batch(conn, prepared, None)
+    }
+
+    fn write_message_in_batch(
+        conn: &Connection,
+        prepared: PreparedMessageWrite,
+        incoming: Option<&mut BTreeSet<String>>,
     ) -> Result<(String, Option<String>, Option<i64>), String> {
         let PreparedMessageWrite {
             mut input,
@@ -1522,9 +1583,10 @@ impl Database {
         // Reuse a security verdict across flag-only syncs, but never across changed content.
         conn.execute(
             "DELETE FROM security_analyses WHERE message_id=?1 AND EXISTS (
-            SELECT 1 FROM messages m LEFT JOIN message_bodies b ON b.message_id=m.id WHERE m.id=?1
+            SELECT 1 FROM messages m LEFT JOIN message_bodies b ON b.message_id=m.id
+            LEFT JOIN gmail_message_bodies g ON g.id=b.shared_body_id WHERE m.id=?1
             AND (m.from_name!=?2 OR m.from_email!=?3 OR m.subject!=?4 OR m.rfc_message_id!=?5
-                 OR b.html IS NOT ?6 OR b.text IS NOT ?7 OR m.list_unsubscribe IS NOT ?8 OR m.reply_to_json IS NOT ?9))",
+                 OR COALESCE(g.html,b.html) IS NOT ?6 OR COALESCE(g.text,b.text) IS NOT ?7 OR m.list_unsubscribe IS NOT ?8 OR m.reply_to_json IS NOT ?9))",
             params![
                 message_id,
                 input.from.name,
@@ -1727,7 +1789,7 @@ impl Database {
                         previous_attachment(att).and_then(|entry| entry.5.as_ref()) == Some(cid)
                     })
             });
-        if !keep_graph_attachments {
+        if !keep_graph_attachments && (!cached.is_empty() || !input.attachments.is_empty()) {
             let mut cached_previews = HashMap::<String, String>::new();
             if graph_attachments && cached.values().any(|entry| entry.4) {
                 let mut stmt = conn.prepare_cached(
@@ -1779,7 +1841,12 @@ impl Database {
             r#"
             INSERT OR REPLACE INTO message_search (
                 rowid, message_id, thread_id, account_id, subject, sender, recipients, snippet, body
-            ) VALUES ((SELECT id FROM search_keys WHERE message_id=?1), ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ) SELECT k.id, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+              FROM search_keys k WHERE k.message_id=?1 AND NOT EXISTS (
+                SELECT 1 FROM message_search s WHERE s.rowid=k.id AND s.message_id IS ?1
+                  AND s.thread_id IS ?2 AND s.account_id IS ?3 AND s.subject IS ?4
+                  AND s.sender IS ?5 AND s.recipients IS ?6 AND s.snippet IS ?7 AND s.body IS ?8
+              )
             "#,
             params![
                 message_id,
@@ -1932,8 +1999,18 @@ impl Database {
                 store_analysis(conn, &verdict)?;
             }
         }
-        // Recompute thread aggregates
-        recompute_thread_aggregates(&conn, &thread_id, &input.labels)?;
+        // Fresh, unlabelled inbox additions only contribute to the final aggregate.
+        // Keep updates, moves and label/archival transitions on the immediate path.
+        if let Some(threads) = incoming {
+            if previous.is_none() && input.in_inbox && input.labels.is_empty()
+                && !input.is_trash && !input.is_spam && !input.is_sent && !input.is_draft
+            {
+                threads.insert(thread_id.clone());
+                return Ok((thread_id, None, new_inbox_date));
+            }
+            threads.remove(&thread_id);
+        }
+        recompute_thread_aggregates(conn, &thread_id, &input.labels)?;
         // A new message changes what the decision model's conclusion about the conversation
         // refers to (and a reply of the user's own settles "needs a reply").
         triage::refresh_thread_triage(conn, &thread_id)?;
@@ -2413,9 +2490,18 @@ impl Database {
         before: Option<&ThreadCursor>,
         triage: Option<&triage::TriageFilter>,
     ) -> Result<Vec<ThreadSummary>, String> {
+        self.list_thread_rows(account_id, folder_role, folder_id, only_unread, has_attachment, limit, before, triage, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn list_thread_rows(
+        &self, account_id: Option<&str>, folder_role: &str, folder_id: Option<&str>,
+        only_unread: bool, has_attachment: bool, limit: i64, before: Option<&ThreadCursor>,
+        triage: Option<&triage::TriageFilter>, ids: Option<&[String]>,
+    ) -> Result<Vec<ThreadSummary>, String> {
         let conn = self.read.lock().map_err(|e| e.to_string())?;
         let (sql, bind_values) = thread_list_query_triaged(
-            account_id, folder_role, folder_id, only_unread, has_attachment, limit, before, triage,
+            account_id, folder_role, folder_id, only_unread, has_attachment, limit, before, triage, ids,
         );
         let only_spam = i64::from(folder_role == "spam");
 
@@ -2475,7 +2561,7 @@ pub(crate) fn thread_list_query(
     before: Option<&ThreadCursor>,
 ) -> (String, Vec<rusqlite::types::Value>) {
     thread_list_query_triaged(
-        account_id, folder_role, folder_id, only_unread, has_attachment, limit, before, None,
+        account_id, folder_role, folder_id, only_unread, has_attachment, limit, before, None, None,
     )
 }
 
@@ -2489,6 +2575,7 @@ pub(crate) fn thread_list_query_triaged(
     limit: i64,
     before: Option<&ThreadCursor>,
     triage: Option<&triage::TriageFilter>,
+    ids: Option<&[String]>,
 ) -> (String, Vec<rusqlite::types::Value>) {
         let sent = folder_role == "sent";
         let (mut conditions, mut bind_values) =
@@ -2531,6 +2618,10 @@ pub(crate) fn thread_list_query_triaged(
             ("t.subject", "t.snippet", "t.participants_json", "t.last_date",
              "t.message_count", "t.is_unread", "")
         };
+        if let Some(ids) = ids {
+            conditions.push("t.id IN (SELECT value FROM json_each(?))".into());
+            bind_values.push(serde_json::to_string(ids).expect("string array").into());
+        }
         if let Some(cursor) = before {
             conditions.push(format!("({date}, t.id) < (?, ?)"));
             bind_values.push(cursor.last_date.into());
@@ -2689,8 +2780,23 @@ impl Database {
     }
 
     pub fn mutate_thread_scope(&self, req: &ThreadMutationRequest, spam: Option<bool>) -> Result<Vec<PendingOp>, String> {
+        self.mutate_thread_scope_checked(req, spam, None)
+    }
+
+    pub(crate) fn mutate_thread_scope_checked(
+        &self, req: &ThreadMutationRequest, spam: Option<bool>, expected: Option<&str>,
+    ) -> Result<Vec<PendingOp>, String> {
         let guard = self.conn.lock().map_err(|e| e.to_string())?;
         let conn = guard.unchecked_transaction().map_err(|e| e.to_string())?;
+        // Sync may move or delete a search hit between rendering and automatic read.
+        if let Some(id) = expected {
+            if req.thread_ids.len() != 1 || !conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE id=?1 AND thread_id=?2 AND is_spam=?3)",
+                params![id, req.thread_ids[0], spam], |r| r.get::<_, bool>(0)
+            ).map_err(|e| e.to_string())? {
+                return Err("找不到原邮件".into());
+            }
+        }
         let created_ops = mutate_threads_in(&conn, req, spam)?;
         conn.commit().map_err(|e| e.to_string())?;
         Ok(created_ops)
@@ -2778,8 +2884,8 @@ impl Database {
         );
         for id in message_ids {
             let found: Option<(String, String, bool)> = tx
+                .prepare_cached(&lookup).map_err(|e| e.to_string())?
                 .query_row(
-                    &lookup,
                     [id],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
@@ -2788,7 +2894,8 @@ impl Database {
             let Some((thread_id, account_id, local_only)) = found else {
                 continue;
             };
-            tx.execute("UPDATE messages SET is_unread=1 WHERE id=?1", [id])
+            tx.prepare_cached("UPDATE messages SET is_unread=1 WHERE id=?1")
+                .map_err(|e| e.to_string())?.execute([id])
                 .map_err(|e| e.to_string())?;
             if !local_only {
                 ops.push(enqueue_mutation(
@@ -2807,13 +2914,12 @@ impl Database {
         }
         for thread in &threads {
             // Same rule as the thread totals: spam copies count only in all-spam threads.
-            tx.execute(
+            tx.prepare_cached(
                 "UPDATE threads SET is_unread = EXISTS(SELECT 1 FROM messages m
                    WHERE m.thread_id=threads.id AND m.is_unread=1 AND (m.is_spam=0 OR NOT EXISTS(
                      SELECT 1 FROM messages n WHERE n.thread_id=threads.id AND n.is_spam=0)))
                  WHERE id=?1",
-                [thread],
-            )
+            ).map_err(|e| e.to_string())?.execute([thread])
             .map_err(|e| e.to_string())?;
         }
         tx.commit().map_err(|e| e.to_string())?;
@@ -3336,7 +3442,7 @@ impl Database {
             SELECT m.thread_id, m.id, m.account_id, a.color, m.subject,
                    m.from_name, m.from_email,
                    COALESCE(NULLIF(snippet(message_search, 7, char(1), char(2), '…', 18), ''), m.snippet),
-                   m.date, m.is_unread, t.has_attachments
+                   m.date, m.is_unread, t.has_attachments, m.is_spam
             FROM message_search
             JOIN messages m ON m.id = message_search.message_id
             JOIN threads t ON t.id = m.thread_id
@@ -3363,6 +3469,7 @@ impl Database {
                     from_name: r.get(5)?,
                     from_email: r.get(6)?,
                     highlighted_snippet: r.get(7)?,
+                    is_spam: r.get(11)?,
                     date: r.get(8)?,
                     is_unread: r.get::<_, i64>(9)? != 0,
                     has_attachments: r.get::<_, i64>(10)? != 0,
@@ -4161,10 +4268,10 @@ fn mutate_threads_in(
     } else {
         &req.thread_ids
     };
+    let mut lookup = conn.prepare_cached(&lookup).map_err(|e| e.to_string())?;
     for tid in thread_ids {
-        let acc_info: Option<(String, bool)> = conn
+        let acc_info: Option<(String, bool)> = lookup
             .query_row(
-                &lookup,
                 params![tid, spam],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -4195,10 +4302,9 @@ fn mutate_threads_in(
         }
 
         let update_messages = |assignment: &str| -> Result<(), String> {
-            conn.execute(
+            conn.prepare_cached(
                 &format!("UPDATE messages SET {assignment} WHERE thread_id=?1 AND (?2 IS NULL OR is_spam=?2)"),
-                params![tid, spam],
-            ).map(|_| ()).map_err(|e| e.to_string())
+            ).and_then(|mut stmt| stmt.execute(params![tid, spam])).map(|_| ()).map_err(|e| e.to_string())
         };
         match req.action.as_str() {
             "archive" => {
@@ -4243,19 +4349,13 @@ fn mutate_threads_in(
                 update_messages("is_spam = 0, in_inbox = 1")?;
             }
             "read" => {
-                conn.execute(
-                    "UPDATE threads SET is_unread = 0 WHERE id = ?1",
-                    params![tid],
-                )
-                .map_err(|e| e.to_string())?;
+                conn.prepare_cached("UPDATE threads SET is_unread = 0 WHERE id = ?1")
+                    .and_then(|mut stmt| stmt.execute([tid])).map_err(|e| e.to_string())?;
                 update_messages("is_unread = 0")?;
             }
             "unread" => {
-                conn.execute(
-                    "UPDATE threads SET is_unread = 1 WHERE id = ?1",
-                    params![tid],
-                )
-                .map_err(|e| e.to_string())?;
+                conn.prepare_cached("UPDATE threads SET is_unread = 1 WHERE id = ?1")
+                    .and_then(|mut stmt| stmt.execute([tid])).map_err(|e| e.to_string())?;
                 update_messages("is_unread = 1")?;
             }
             "star" => {
@@ -4308,7 +4408,10 @@ fn mutate_threads_in(
             _ => {}
         }
 
-        if spam.is_some() && !matches!(req.action.as_str(), "snooze" | "unsnooze" | "move") {
+        // The regular view contains every message contributing to the unread
+        // total. Changing that flag alone cannot alter the other aggregates.
+        let regular_read = spam == Some(false) && matches!(req.action.as_str(), "read" | "unread");
+        if spam.is_some() && !regular_read && !matches!(req.action.as_str(), "snooze" | "unsnooze" | "move") {
             recompute_thread_aggregates(conn, tid, &[])?;
         }
     }
@@ -4578,7 +4681,7 @@ fn enqueue_mutation(
     mut payload: MutationOpPayload,
     spam: Option<bool>,
 ) -> Result<PendingOp, String> {
-    let mut stmt = conn.prepare(&format!(
+    let mut stmt = conn.prepare_cached(&format!(
         "{REMOTE_TARGET} WHERE m.thread_id=?1 AND (?2 IS NULL OR m.id=?2) AND (?3 IS NULL OR m.is_spam=?3)"
     )).map_err(|e| e.to_string())?;
     let rows = stmt.query_map(params![payload.thread_id, payload.message_id, spam], remote_target)
@@ -4653,18 +4756,20 @@ fn queue_mutation(
             format!("thread:{}", payload.thread_id)
         },
         payload_json: serde_json::to_string(&payload).map_err(|e| e.to_string())?,
-        seq: conn.query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM pending_ops", [], |r| r.get(0))
+        seq: conn.prepare_cached("SELECT COALESCE(MAX(seq), 0) + 1 FROM pending_ops")
+            .and_then(|mut stmt| stmt.query_row([], |r| r.get(0)))
             .map_err(|e| e.to_string())?,
         state: "pending".into(),
         attempt: 0,
         last_error: None,
         created_at: now,
     };
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO pending_ops (
             op_id, account_id, queue, kind, slot_key, payload_json, seq, state,
             attempt, next_attempt_at, created_at, updated_at
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?9, ?9)",
+    ).map_err(|e| e.to_string())?.execute(
         params![op.op_id, op.account_id, op.queue, op.kind, op.slot_key, op.payload_json,
             op.seq, op.state, now],
     ).map_err(|e| e.to_string())?;

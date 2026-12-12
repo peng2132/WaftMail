@@ -243,6 +243,7 @@ export interface SearchResultItem {
   fromName: string;
   fromEmail: string;
   highlightedSnippet: string;
+  isSpam: boolean;
   date: number;
   isUnread: boolean;
   hasAttachments: boolean;

@@ -126,18 +126,46 @@ fn sweep_orphan_files_in_owned(
     Ok((removed, bytes))
 }
 
+// Caller holds the account and attachment locks. A failed sweep keeps its journal
+// entry for next launch. Do not follow old paths into another account's directory.
+pub(crate) fn cleanup_removed_account(db: &Database, root: &Path, account: &str) -> Result<(), String> {
+    let Some(paths) = db.removed_account_paths(account)? else { return Ok(()) };
+    if root.try_exists().map_err(|e| e.to_string())? {
+        let root = root.canonicalize().map_err(|e| e.to_string())?;
+        let owned = root.join(files::cache_key(account));
+        let mut shared = false;
+        for path in paths {
+            let file = Path::new(&path);
+            if !file.try_exists().map_err(|e| e.to_string())? { continue; }
+            let Some((file, _)) = managed_file(&root, &path) else { continue };
+            if !db.cached_attachment_owners(&path)?.is_empty() {
+                shared |= file.starts_with(&owned);
+                continue;
+            }
+            if file.parent() == Some(&root) || file.starts_with(&owned) {
+                std::fs::remove_file(file).map_err(|e| e.to_string())?;
+            }
+        }
+        if !shared && owned.try_exists().map_err(|e| e.to_string())?
+            && owned.canonicalize().map_err(|e| e.to_string())? == owned
+        {
+            std::fs::remove_dir_all(&owned).map_err(|e| e.to_string())?;
+        }
+    }
+    db.finish_cache_removal(account)
+}
+
 async fn migrate_account_previews_unlocked(
     db: &Database,
     account: &str,
     root: &Path,
 ) -> Result<usize, String> {
     let mut total = 0usize;
+    let mut after = String::new();
     loop {
-        let batch = db.legacy_preview_batch(Some(account), 64)?;
-        if batch.is_empty() {
-            break;
-        }
-        let batch_len = batch.len();
+        let batch = db.legacy_preview_batch(account, &after, 64)?;
+        let Some(last) = batch.last() else { break };
+        after.clone_from(&last.id);
         let db_clone = db.clone();
         let root_clone = root.to_path_buf();
         let account_owned = account.to_owned();
@@ -145,68 +173,83 @@ async fn migrate_account_previews_unlocked(
             let owned = owned_directory(&root_clone, &account_owned);
             let mut updates = Vec::with_capacity(batch.len());
             for row in batch {
-                let has_existing_file = owned.as_ref().is_some_and(|dir| {
-                    row.local_path
-                        .as_deref()
-                        .and_then(|p| managed_file(dir, p))
-                        .is_some()
-                });
-                if has_existing_file {
-                    updates.push((row.id, None));
+                let Some(bytes) = decode_preview_data_url(&row.preview_data_url) else {
+                    // A malformed part can be the only copy. Leave it for recovery.
+                    continue;
+                };
+                let path = match row.local_path.as_deref() {
+                    Some(path) if owned.as_ref().and_then(|d| managed_file(d, path)).is_some() => PathBuf::from(path),
+                    _ => files::write_cached_blob(&root_clone, &row.account_id, &row.filename, &bytes)?,
+                };
+                // A filename or a matching file length alone does not prove the data survived.
+                let Ok(mut file) = std::fs::OpenOptions::new().read(true).write(true).open(&path) else {
+                    continue;
+                };
+                let mut block = [0u8; 16384];
+                if file.metadata().map_err(|e| e.to_string())?.len() != bytes.len() as u64
+                    || !bytes.chunks(block.len()).all(|chunk| {
+                        let buf = &mut block[..chunk.len()];
+                        file.read_exact(buf).is_ok() && buf == chunk
+                    })
+                {
                     continue;
                 }
-                if let Some(bytes) = decode_preview_data_url(&row.preview_data_url) {
-                    let dest = files::write_cached_blob(
-                        &root_clone,
-                        &row.account_id,
-                        &row.filename,
-                        &bytes,
-                    )?;
-                    updates.push((row.id, Some(dest.to_string_lossy().into_owned())));
-                } else {
-                    // Empty or malformed legacy preview value: clear so migration cannot stall.
-                    updates.push((row.id, None));
-                }
+                file.sync_all().map_err(|e| e.to_string())?;
+                let path = path.to_string_lossy().into_owned();
+                updates.push((row, path));
             }
             db_clone.complete_preview_migration(&updates)
         })
         .await
         .map_err(|e| e.to_string())??;
         total += updated;
-        if updated == 0 || updated < batch_len {
-            break;
-        }
         tokio::task::yield_now().await;
     }
     Ok(total)
+}
+
+pub(crate) fn retire_verified_sent_payloads(db: &Database, root: &Path, account: &Account) -> Result<usize, String> {
+    if !sync::uses_imap(account) || account.server_config.pop3.is_some() || account.auth_method != AuthMethod::Password {
+        return Ok(0);
+    }
+    let Some(owned) = owned_directory(root, &account.id) else { return Ok(0) };
+    db.retire_sent_payloads(&account.id, |req, parts| {
+        req.account_id == account.id && !parts.is_empty() && parts.len() == req.attachments.len()
+            && req.attachments.iter().zip(parts).all(|(att, (name, mime, size, path))| {
+                let Some(id) = att.staged_id.as_deref() else { return false };
+                let Some((file, len)) = path.as_ref().and_then(|p| managed_file(&owned, p)) else { return false };
+                file.starts_with(owned.join("blobs")) && att.data_base64.is_empty()
+                    && att.filename == *name && att.mime_type == *mime && att.size == Some(*size)
+                    && len == *size as u64 && files::staged_matches(id, &file, len)
+            })
+    })
 }
 
 pub(crate) async fn migrate_all_previews_and_compact(
     db: &Database,
     root: &Path,
 ) -> Result<u64, String> {
+    for account in db.pending_cache_removals()? {
+        let _lock = sync::account_lock(&account).await;
+        let _files = sync::attachment_cache_lock(&account).await;
+        if let Err(error) = cleanup_removed_account(db, root, &account) {
+            tracing::warn!("重试清理已移除账号缓存失败: {error}");
+        }
+    }
     let accounts = db.list_accounts()?;
     let mut touched = 0usize;
     for account in &accounts {
         let _lock = sync::account_lock(&account.id).await;
         let _files = sync::attachment_cache_lock(&account.id).await;
         touched += migrate_account_previews_unlocked(db, &account.id, root).await?;
+        let (db, root, account) = (db.clone(), root.to_owned(), account.clone());
+        touched += tauri::async_runtime::spawn_blocking(move || retire_verified_sent_payloads(&db, &root, &account))
+            .await.map_err(|e| e.to_string())??;
     }
-    // Also catch any orphaned preview rows whose account is no longer present.
-    loop {
-        let batch = db.legacy_preview_batch(None, 64)?;
-        if batch.is_empty() {
-            break;
-        }
-        let ids: Vec<_> = batch.into_iter().map(|row| (row.id, None)).collect();
-        let count = db.complete_preview_migration(&ids)?;
-        touched += count;
-        if count == 0 {
-            break;
-        }
-    }
+    // A previous account may already be syncing again. Only the locked pass
+    // above may retire inline content, and only with a durable replacement.
     let orphaned_translations = db.cleanup_orphaned_translations()?;
-    if touched > 0 || orphaned_translations > 0 || db.freelist_bytes()? > 0 {
+    if touched > 0 || orphaned_translations > 0 || db.freelist_bytes()? >= 4 * 1024 * 1024 {
         let db_clone = db.clone();
         return tauri::async_runtime::spawn_blocking(move || db_clone.reclaim_database_pages())
             .await
@@ -542,6 +585,9 @@ pub(crate) fn persist_fetched_inline_image(
     let Some(preview) = mime::raster_preview_with_limit(bytes, graph::INLINE_IMAGE_LIMIT) else {
         return Ok(None);
     };
+    if db.attachment_account(&image.id, Some(body_version))?.as_deref() != Some(account_id) {
+        return Ok(None);
+    }
     let dest = files::write_cached_blob(root, account_id, &image.filename, bytes)?;
     let mut db_image = image.clone();
     db_image.local_path = Some(dest.to_string_lossy().into_owned());

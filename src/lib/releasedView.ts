@@ -16,6 +16,7 @@ export interface ReleasedView {
   listLimit: number;
   selectedThreadId: string | null;
   todoSelection: { id: string; messageId: string } | null;
+  searchMessageId?: string;
   /** The open letter was not part of the list (opened from search, or just read). */
   detachedSelection: boolean;
   flowIndex: number;
@@ -76,6 +77,7 @@ export function parseReleasedView(value: unknown): ReleasedView | null {
     triageFilter: v.triageFilter,
     listLimit: Math.floor(v.listLimit),
     selectedThreadId: v.selectedThreadId,
+    ...(typeof v.searchMessageId === "string" && { searchMessageId: v.searchMessageId }),
     todoSelection: isRecord(todo) ? { id: String(todo.id), messageId: String(todo.messageId) } : null,
     detachedSelection: v.detachedSelection,
     flowIndex: Math.floor(v.flowIndex),

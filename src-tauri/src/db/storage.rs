@@ -123,6 +123,83 @@ impl Database {
         parts.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
     }
 
+    // Only local Sent rows taken over by a confirmed IMAP copy can retire their
+    // transport payload. Read/compare files without holding a DB lock, then check
+    // the exact request, attachment list and mailbox state again in the write tx.
+    pub(crate) fn retire_sent_payloads(
+        &self, account: &str,
+        verified: impl Fn(&crate::models::ComposeRequest, &[(String, String, i64, Option<String>)]) -> bool,
+    ) -> Result<usize, String> {
+        let ids = {
+            let conn = self.read.lock().map_err(|e| e.to_string())?;
+            let mut stmt = conn.prepare(
+                "SELECT d.message_id FROM draft_payloads d JOIN messages m ON m.id=d.message_id
+                 WHERE d.state='sent' AND m.account_id=?1 AND m.is_sent=1 AND m.remote_uid>0
+                   AND instr(m.id,?1||':local-sent:')=1 AND instr(d.request,'stagedId')>0"
+            ).map_err(|e| e.to_string())?;
+            let rows = stmt.query_map([account], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
+        };
+        let mut count = 0;
+        for id in ids {
+            let snapshot = |conn: &Connection| -> Result<Option<(String, String)>, String> {
+                conn.query_row(
+                    "SELECT d.request, (SELECT json_group_array(json_array(a.filename,a.mime_type,a.size,a.local_path)
+                        ORDER BY a.id) FROM attachments a WHERE a.message_id=m.id)
+                     FROM draft_payloads d JOIN messages m ON m.id=d.message_id
+                     JOIN folders f ON f.id=m.folder_id JOIN message_bodies b ON b.message_id=m.id
+                     WHERE m.id=?1 AND m.account_id=?2 AND d.state='sent' AND m.is_sent=1
+                       AND m.is_draft=0 AND m.is_trash=0 AND m.is_spam=0 AND m.local_state IS NULL
+                       AND m.remote_uid>0 AND m.uid_validity>0 AND f.is_present=1 AND f.uid_validity=m.uid_validity
+                       AND m.id=?2||':local-sent:'||substr(m.rfc_message_id,2,36)
+                       AND m.rfc_message_id='<'||substr(m.rfc_message_id,2,36)||'@waftmail.local>'
+                       AND b.evicted=0 AND b.shared_body_id IS NULL AND m.subject=json_extract(d.request,'$.subject')
+                       AND rtrim(b.text,char(13)||char(10))=rtrim(json_extract(d.request,'$.textBody'),char(13)||char(10))
+                       AND rtrim(b.html,char(13)||char(10))=rtrim(json_extract(d.request,'$.htmlBody'),char(13)||char(10))
+                       AND NOT EXISTS (SELECT 1 FROM pending_ops p WHERE p.account_id=?2 AND p.state!='settled')
+                       AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.message_id=m.id AND a.is_inline=1)",
+                    params![id, account], |r| Ok((r.get(0)?, r.get(1)?))
+                ).optional().map_err(|e| e.to_string())
+            };
+            let row = {
+                let conn = self.read.lock().map_err(|e| e.to_string())?;
+                snapshot(&conn)?
+            };
+            let Some((request, paths)) = &row else { continue };
+            let (Ok(req), Ok(parts)) = (serde_json::from_str(request), serde_json::from_str::<Vec<_>>(paths)) else { continue };
+            if !verified(&req, &parts) { continue; }
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            if snapshot(&tx)? == row {
+                count += tx.execute("DELETE FROM draft_payloads WHERE message_id=?1", [&id]).map_err(|e| e.to_string())?;
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+        Ok(count)
+    }
+
+    pub(crate) fn pending_cache_removals(&self) -> Result<Vec<String>, String> {
+        let conn = self.read.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn.prepare("SELECT account_id FROM removed_account_files").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], |r| r.get(0)).map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn removed_account_paths(&self, account: &str) -> Result<Option<Vec<String>>, String> {
+        let conn = self.read.lock().map_err(|e| e.to_string())?;
+        let paths: Option<String> = conn.query_row(
+            "SELECT paths FROM removed_account_files WHERE account_id=?1
+             AND NOT EXISTS (SELECT 1 FROM accounts WHERE id=?1)", [account], |r| r.get(0)
+        ).optional().map_err(|e| e.to_string())?;
+        paths.map(|s| serde_json::from_str(&s).map_err(|e| e.to_string())).transpose()
+    }
+
+    pub(crate) fn finish_cache_removal(&self, account: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM removed_account_files WHERE account_id=?1", [account])
+            .map(|_| ()).map_err(|e| e.to_string())
+    }
+
     pub(crate) fn referenced_attachment_paths(&self, account: &str) -> Result<Vec<String>, String> {
         let conn = self.read.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
@@ -156,66 +233,40 @@ impl Database {
 
     pub(crate) fn legacy_preview_batch(
         &self,
-        account: Option<&str>,
+        account: &str,
+        after: &str,
         limit: usize,
     ) -> Result<Vec<LegacyPreviewRow>, String> {
         let conn = self.read.lock().map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
-        if let Some(account_id) = account {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT a.id, m.account_id, a.filename, a.local_path, a.preview_data_url
-                       FROM attachments a
-                       JOIN messages m ON m.id = a.message_id
-                      WHERE m.account_id = ?1 AND a.preview_data_url IS NOT NULL
-                      LIMIT ?2",
-                )
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(params![account_id, limit as i64], |row| {
-                    Ok(LegacyPreviewRow {
-                        id: row.get(0)?,
-                        account_id: row.get(1)?,
-                        filename: row.get(2)?,
-                        local_path: row.get(3)?,
-                        preview_data_url: row.get(4)?,
-                    })
-                })
-                .map_err(|e| e.to_string())?;
-            for row in rows {
-                out.push(row.map_err(|e| e.to_string())?);
-            }
-        } else {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT a.id, m.account_id, a.filename, a.local_path, a.preview_data_url
-                       FROM attachments a
-                       JOIN messages m ON m.id = a.message_id
-                      WHERE a.preview_data_url IS NOT NULL
-                      LIMIT ?1",
-                )
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(params![limit as i64], |row| {
-                    Ok(LegacyPreviewRow {
-                        id: row.get(0)?,
-                        account_id: row.get(1)?,
-                        filename: row.get(2)?,
-                        local_path: row.get(3)?,
-                        preview_data_url: row.get(4)?,
-                    })
-                })
-                .map_err(|e| e.to_string())?;
-            for row in rows {
-                out.push(row.map_err(|e| e.to_string())?);
-            }
+        let mut stmt = conn.prepare_cached(
+            "SELECT a.id, m.account_id, a.filename, a.local_path, a.preview_data_url
+             FROM attachments a JOIN messages m ON m.id=a.message_id
+             WHERE m.account_id=?1 AND a.preview_data_url IS NOT NULL AND a.id>?2
+             ORDER BY a.id LIMIT ?3",
+        ).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![account, after, limit as i64], |row| {
+            Ok(LegacyPreviewRow {
+                id: row.get(0)?,
+                account_id: row.get(1)?,
+                filename: row.get(2)?,
+                local_path: row.get(3)?,
+                preview_data_url: row.get(4)?,
+            })
+        }).map_err(|e| e.to_string())?;
+        let mut batch = Vec::new();
+        let mut bytes = 0usize;
+        for row in rows {
+            let row = row.map_err(|e| e.to_string())?;
+            bytes = bytes.saturating_add(row.preview_data_url.len());
+            batch.push(row);
+            if bytes >= 8 * 1024 * 1024 { break; }
         }
-        Ok(out)
+        Ok(batch)
     }
 
     pub(crate) fn complete_preview_migration(
         &self,
-        updates: &[(String, Option<String>)],
+        updates: &[(LegacyPreviewRow, String)],
     ) -> Result<usize, String> {
         if updates.is_empty() {
             return Ok(0);
@@ -227,14 +278,16 @@ impl Database {
             let mut stmt = tx
                 .prepare_cached(
                     "UPDATE attachments
-                        SET local_path = COALESCE(?2, local_path),
-                            preview_data_url = NULL
-                      WHERE id = ?1 AND preview_data_url IS NOT NULL",
+                        SET local_path=?2, preview_data_url=NULL
+                      WHERE id=?1 AND preview_data_url=?3 AND local_path IS ?4
+                        AND filename=?5 AND EXISTS (SELECT 1 FROM messages m
+                          WHERE m.id=attachments.message_id AND m.account_id=?6)",
                 )
                 .map_err(|e| e.to_string())?;
-            for (id, local_path) in updates {
+            for (row, local_path) in updates {
                 updated += stmt
-                    .execute(params![id, local_path])
+                    .execute(params![row.id, local_path, row.preview_data_url, row.local_path,
+                        row.filename, row.account_id])
                     .map_err(|e| e.to_string())?;
             }
         }

@@ -37,6 +37,11 @@ pub(crate) async fn account_lock(id: &str) -> tokio::sync::OwnedMutexGuard<()> {
     keyed_lock(&LOCKS, id).await
 }
 
+pub(crate) async fn outgoing_lock(id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    static LOCKS: LockTable = LazyLock::new(Default::default);
+    keyed_lock(&LOCKS, id).await
+}
+
 pub(crate) async fn attachment_cache_lock(id: &str) -> tokio::sync::OwnedMutexGuard<()> {
     static LOCKS: LockTable = LazyLock::new(Default::default);
     keyed_lock(&LOCKS, id).await

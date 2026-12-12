@@ -183,6 +183,7 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
   const [savingDraft, setSavingDraft] = useState(false);
   const [revision, setRevision] = useState(0);
   const [readingFiles, setReadingFiles] = useState(0);
+  const attachmentQueue = useRef(Promise.resolve());
   const initialContent = useMemo(() => extractComposeQuotedReply(compose), [compose]);
   const [quote, setQuote] = useState<QuotedReply | null>(initialContent.quotedReply);
   const [quoteExpanded, setQuoteExpanded] = useState(false);
@@ -463,7 +464,9 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
         continue;
       }
       setReadingFiles((n) => n + 1);
-      void readAsBase64(file)
+      // Keep only one FileReader/base64/IPC payload alive, including across drops.
+      attachmentQueue.current = attachmentQueue.current
+        .then(() => readAsBase64(file))
         .then(async (b64) => {
           const base = {
             filename,
@@ -482,7 +485,7 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
             setAttachments((prev) => [...prev, { ...base, dataBase64: b64 }]);
           }
         })
-        .catch(() => toast.error(uiText("附件读取失败，请重新选择")))
+        .catch(() => { toast.error(uiText("附件读取失败，请重新选择")); })
         .finally(() => setReadingFiles((n) => n - 1));
     }
   }
