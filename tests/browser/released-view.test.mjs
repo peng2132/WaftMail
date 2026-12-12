@@ -143,12 +143,17 @@ for (const engine of availableEngines()) {
         await until("!document.querySelector('[cmdk-input]')");
       };
       await choose("gone");
+      await until("fixture.notices().some(([kind]) => kind === 'error')");
       assert.equal((await read("fixture.searchState()")).folder, "inbox");
       assert.deepEqual((await read("fixture.searchState()")).reads, []);
+      // An independent page verifies a valid result without the stale-hit notice.
+      await freshPage(null);
+      await until("fixture.state().status === 'ready' && fixture.state().rows === 120");
       await choose("spam-hit");
-      await until("fixture.searchState().reads.length > 0");
+      await until("fixture.searchState().reads.length > 0 && fixture.searchState().rowUnread !== undefined");
+      assert.deepEqual(await read("fixture.notices()"), []);
       assert.deepEqual(await read("fixture.searchState()"), {
-        folder: "spam", target: "spam-hit", reads: [["read", true, "spam-hit"]],
+        folder: "spam", target: "spam-hit", reads: [["read", true, "spam-hit"]], rowUnread: false,
       });
       await until(`!!document.querySelector('[data-message-id="spam-hit"]')`);
       assert.equal(await read(`!!document.querySelector('[data-message-id="regular"]')`), false);

@@ -44,7 +44,8 @@ export function search() {
 
 export function searchState() {
   const s = useWaftmailStore.getState();
-  return { folder: s.activeFolderRole, target: s.searchMessageId, reads };
+  const row = s.threads.find((t) => t.id === "mixed");
+  return { folder: s.activeFolderRole, target: s.searchMessageId, reads, rowUnread: row?.isUnread };
 }
 
 function letter(index: number): ThreadDetail {
@@ -93,7 +94,10 @@ export async function mount(handover: unknown = null, missed: unknown = null) {
           onlyUnread: boolean; limit: number; threadIds?: string[]; folderRole: string;
         };
         listReads.push(limit);
-        if (folderRole === "spam") return [{ ...letter(0).summary, id: "mixed", isSpam: true, subject: "Delivery notice" }];
+        if (folderRole === "spam") return [{
+          ...letter(0).summary, id: "mixed", isSpam: true, subject: "Delivery notice",
+          isUnread: reads.length === 0, snippet: "Later notice", messageCount: 2,
+        }];
         return [...letters.values()].map((detail) => detail.summary)
           .filter((summary) => (!threadIds || threadIds.includes(summary.id)) && (!onlyUnread || summary.isUnread))
           .slice(0, limit);
@@ -108,9 +112,11 @@ export async function mount(handover: unknown = null, missed: unknown = null) {
         if (threadId !== "mixed") return letters.get(threadId) ?? null;
         const base = letter(0);
         return {
-          summary: { ...base.summary, id: threadId, isSpam: spam, messageCount: 2, subject: "Delivery notice" },
+          summary: { ...base.summary, id: threadId, isSpam: spam, messageCount: 2, subject: "Delivery notice",
+            isUnread: !spam || reads.length === 0 },
           messages: (spam ? ["spam-hit", "newest"] : ["regular"]).map((id) => ({
-            ...base.messages[0], id, threadId, isSpam: spam, isUnread: true, subject: "Delivery notice",
+            ...base.messages[0], id, threadId, isSpam: spam, isUnread: !spam || reads.length === 0,
+            subject: "Delivery notice", snippet: id === "spam-hit" ? "First delivery notice" : "Later notice",
             htmlBody: id === "spam-hit" ? "<p>The first delivery notice matched your search.</p>" : "<p>Later notice</p>",
           })),
         };

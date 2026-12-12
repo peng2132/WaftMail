@@ -1065,7 +1065,7 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
     const shared = shareDetail(get().activeDetail, detail);
     cacheDetail(shared);
     if (shared !== get().activeDetail) set({ activeDetail: shared });
-    if (scopeChanged) void get().refreshThreads();
+    const openingScope = listScopeVersion;
     if (accountChanged) void refreshFolders(hit!.accountId).catch((e) => toast.error(uiDiagnostic(e)));
     if (!todo) prefetchNeighbours(get().threads, threadId, spam);
 
@@ -1095,8 +1095,12 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
       } catch (e) {
         toast.error(uiDiagnostic(e));
         void get().refreshAll().catch(() => {});
+        return;
       }
     }
+    // A cross-folder search has no list yet. Read it after the automatic write,
+    // so a pre-write snapshot cannot put the unread indicator back.
+    if (scopeChanged && openingScope === listScopeVersion) void get().refreshThreads();
   },
 
   selectFolder: async (role, folderId = null) => {
