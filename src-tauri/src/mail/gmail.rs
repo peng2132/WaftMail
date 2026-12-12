@@ -39,6 +39,13 @@ struct GmailPayload {
     parts: Option<Vec<GmailPayload>>,
 }
 
+impl GmailPayload {
+    fn encoded_bytes(&self) -> usize {
+        let data = self.body.as_ref().and_then(|b| b.data.as_ref()).map_or(0, String::len);
+        self.parts.iter().flatten().fold(data, |n, child| n.saturating_add(child.encoded_bytes()))
+    }
+}
+
 #[derive(Deserialize)]
 struct GmailHeader {
     name: String,
@@ -316,12 +323,8 @@ pub(crate) async fn sync_gmail_at(
         }
         // A handful of requests at a time instead of one after another: the same mailbox
         // arrives several times faster while staying far below Gmail's per-user quota.
-        enum GmailPageStep {
-            Message(GmailMessage),
-            Gone(String),
-        }
-        let mut steps = Vec::new();
-        let mut page_err: Option<String> = None;
+        let mut pending = Vec::new();
+        let mut pending_bytes = 0usize;
         {
             let http = &client;
             let mut downloads = futures::stream::iter(wanted.into_iter().map(|id| async move {
@@ -350,28 +353,27 @@ pub(crate) async fn sync_gmail_at(
             .buffer_unordered(GMAIL_PARALLEL_DOWNLOADS);
             while let Some(done) = downloads.next().await {
                 match done {
-                    Ok((id, None)) => steps.push(GmailPageStep::Gone(id)),
-                    Ok((_, Some(msg))) => steps.push(GmailPageStep::Message(msg)),
+                    Ok((id, None)) => {
+                        synced += flush_gmail_page_batch(db, account_id, &mut pending).await?;
+                        pending_bytes = 0;
+                        db.remove_remote_message(account_id, &id, None)?;
+                    }
+                    Ok((_, Some(msg))) => {
+                        pending_bytes = pending_bytes.saturating_add(
+                            msg.payload.as_ref().map_or(0, GmailPayload::encoded_bytes)
+                        );
+                        pending.push(msg);
+                        if pending.len() >= 16 || pending_bytes >= 8 * 1024 * 1024 {
+                            synced += flush_gmail_page_batch(db, account_id, &mut pending).await?;
+                            pending_bytes = 0;
+                        }
+                    }
                     Err(err) => {
-                        page_err = Some(err);
-                        break;
+                        let _ = flush_gmail_page_batch(db, account_id, &mut pending).await;
+                        return Err(err);
                     }
                 }
             }
-        }
-        let mut pending: Vec<GmailMessage> = Vec::new();
-        for step in steps {
-            match step {
-                GmailPageStep::Gone(id) => {
-                    synced += flush_gmail_page_batch(db, account_id, &mut pending).await?;
-                    db.remove_remote_message(account_id, &id, None)?;
-                }
-                GmailPageStep::Message(msg) => pending.push(msg),
-            }
-        }
-        if let Some(err) = page_err {
-            let _ = flush_gmail_page_batch(db, account_id, &mut pending).await;
-            return Err(err);
         }
         synced += flush_gmail_page_batch(db, account_id, &mut pending).await?;
         if let Some(next) = next {

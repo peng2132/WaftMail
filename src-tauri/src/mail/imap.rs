@@ -733,7 +733,39 @@ async fn fetch_and_store_sequence(
     if missing.is_empty() {
         return Ok(reused);
     }
+    // Keep the original DB transaction, but release raw MIME buffers as we go.
+    // Each fetch owns its bytes. Only carry the Gmail key for this UID to the worker.
+    let parse = |batch: Vec<(u32, async_imap::types::Fetch, Option<String>)>| {
+        let account = account_id.to_owned();
+        let folder = folder_id.to_owned();
+        let role = role.to_owned();
+        let dir = attachments_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let parser = MessageParser::default();
+            let mut inputs = Vec::with_capacity(batch.len());
+            for (uid, fetch, key) in batch {
+                let Some(parsed) = fetch.body().and_then(|bytes| parser.parse(bytes)) else { continue };
+                let received_at = fetch.internal_date().map(|date| date.timestamp_millis());
+                let mut input = super::mime::incoming_message(
+                    &parsed, format!("{folder}:imap:{uid_validity}:{uid}"), &account,
+                    &folder, &dir, 25 * 1024 * 1024, received_at,
+                )?;
+                input.remote_uid = Some(i64::from(uid));
+                input.uid_validity = Some(uid_validity);
+                input.provider_msg_id = Some(key.unwrap_or_else(|| format!("{folder}:{uid_validity}:{uid}")));
+                let flags: Vec<_> = fetch.flags().collect();
+                apply_imap_location_flags(&mut input, &role, (
+                    !flags.contains(&Flag::Seen), flags.contains(&Flag::Flagged),
+                    flags.contains(&Flag::Draft), flags.contains(&Flag::Answered),
+                ));
+                inputs.push((input, received_at));
+            }
+            Ok(inputs)
+        })
+    };
+    let mut writes = Vec::with_capacity(missing.len());
     let mut fetched = Vec::with_capacity(missing.len());
+    let mut raw_size = 0usize;
     {
         let query = "(UID FLAGS INTERNALDATE BODY.PEEK[])";
         let range = missing.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
@@ -759,75 +791,29 @@ async fn fetch_and_store_sequence(
                 seen_uids.remove(&uid);
                 continue;
             };
-            let (is_seen, is_flagged, is_draft_flag, is_answered) = {
-                let flags: Vec<Flag<'_>> = fetch.flags().collect();
-                (
-                    flags.iter().any(|f| matches!(f, Flag::Seen)),
-                    flags.iter().any(|f| matches!(f, Flag::Flagged)),
-                    flags.contains(&Flag::Draft),
-                    flags.contains(&Flag::Answered),
-                )
-            };
-            let received_at = fetch.internal_date().map(|date| date.timestamp_millis());
-            fetched.push((uid, raw_bytes.to_vec(), received_at, (!is_seen, is_flagged, is_draft_flag, is_answered)));
+            raw_size = raw_size.saturating_add(raw_bytes.len());
+            fetched.push((uid, fetch, gmail_ids.get(&uid).map(|(key, _)| key.clone())));
+            if raw_size >= 16 * 1024 * 1024 {
+                writes.extend(parse(std::mem::take(&mut fetched)).await.map_err(|e| e.to_string())??);
+                raw_size = 0;
+            }
         }
     }
-
-    let account_id_owned = account_id.to_owned();
-    let account_email_owned = account_email.to_owned();
-    let folder_id_owned = folder_id.to_owned();
-    let role_owned = role.to_owned();
-    let gmail_ids_owned = gmail_ids.clone();
-    let attachments_dir_owned = attachments_dir.to_path_buf();
-    let mut sent_owned = sent_name.clone();
-    let mut fallback_owned = fallback_name.clone();
-    let db_owned = db.clone();
-
-    let (stored, sent_out, fallback_out) = tokio::task::spawn_blocking(move || -> Result<_, String> {
-        let parser = MessageParser::default();
-        let mut stored = std::collections::HashSet::with_capacity(fetched.len());
-        let mut writes = Vec::with_capacity(fetched.len());
-        for (uid, raw_bytes, received_at, status) in fetched {
-            let Some(parsed) = parser.parse(&raw_bytes) else {
-                continue;
-            };
-            let msg_id = format!("{folder_id_owned}:imap:{uid_validity}:{uid}");
-            let mut input = super::mime::incoming_message(
-                &parsed,
-                msg_id,
-                &account_id_owned,
-                &folder_id_owned,
-                &attachments_dir_owned,
-                25 * 1024 * 1024,
-                received_at,
-            )?;
-            note_account_name(
-                &input,
-                &role_owned,
-                &account_email_owned,
-                &mut sent_owned,
-                &mut fallback_owned,
-            );
-            input.remote_uid = Some(uid as i64);
-            input.uid_validity = Some(uid_validity);
-            input.provider_msg_id = Some(
-                gmail_ids_owned
-                    .get(&uid)
-                    .map(|(key, _)| key.clone())
-                    .unwrap_or_else(|| format!("{folder_id_owned}:{uid_validity}:{uid}")),
-            );
-            apply_imap_location_flags(&mut input, &role_owned, status);
-            writes.push((input, received_at));
-            stored.insert(uid);
-        }
-        db_owned.upsert_received_messages_batch(writes)?;
-        Ok((stored, sent_owned, fallback_owned))
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-
-    *sent_name = sent_out;
-    *fallback_name = fallback_out;
+    if !fetched.is_empty() {
+        writes.extend(parse(fetched).await.map_err(|e| e.to_string())??);
+    }
+    let mut stored = std::collections::HashSet::with_capacity(writes.len());
+    let mut sent = sent_name.clone();
+    let mut fallback = fallback_name.clone();
+    for (input, _) in &writes {
+        if let Some(uid) = input.remote_uid { stored.insert(uid as u32); }
+        note_account_name(input, role, account_email, &mut sent, &mut fallback);
+    }
+    let db = db.clone();
+    tokio::task::spawn_blocking(move || db.upsert_received_messages_batch(writes))
+        .await.map_err(|e| e.to_string())??;
+    *sent_name = sent;
+    *fallback_name = fallback;
 
     if stored.len() < missing.len() {
         let unreadable: Vec<_> = missing.iter().copied().filter(|uid| !stored.contains(uid)).collect();

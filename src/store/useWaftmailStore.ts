@@ -1,5 +1,6 @@
 import { latestReplyMessage, replyFields, signatureHtml, type ReplyMode } from "@/lib/reply";
 import { readMessageBody, trimMessageBodyCache, warmMessageBody } from "@/lib/messageBody";
+import { senderChecks } from "@/lib/senderChecks";
 import { clearSanitizeCache } from "@/lib/emailSanitizer";
 import { clearDarkHtmlCache } from "@/lib/darkFormatter";
 import { confirmMailAction } from "@/lib/mailConfirmation";
@@ -28,6 +29,7 @@ import type {
   MailTodo,
   MessageDetail,
   ProviderPreset,
+  SearchResultItem,
   SyncDataChange,
   SyncStatusPayload,
   ThreadAction,
@@ -71,6 +73,7 @@ interface WaftmailState {
   loadMoreThreads: () => Promise<void>;
   selectedThreadId: string | null;
   todoSelection: TodoSelection | null;
+  searchMessageId?: string;
   activeDetail: ThreadDetail | null;
   selectedIds: string[];
   /** Moving end of a Shift range; the list scrolls to keep it in view. */
@@ -117,7 +120,7 @@ interface WaftmailState {
   bootstrap: () => Promise<void>;
   refreshAll: (changes?: SyncDataChange[]) => Promise<void>;
   refreshThreads: (changes?: SyncDataChange[]) => Promise<void>;
-  selectThread: (threadId: string | null, todo?: TodoSelection) => Promise<void>;
+  selectThread: (threadId: string | null, todo?: TodoSelection, hit?: SearchResultItem) => Promise<void>;
   selectFolder: (role: string, folderId?: string | null) => Promise<void>;
   selectAccount: (accountId: string | null) => Promise<void>;
   setViewMode: (mode: ViewMode) => void;
@@ -396,6 +399,15 @@ function sameJson(a: unknown, b: unknown): boolean {
 
 function shareList<T extends { id: string }>(prev: T[], next: T[]): T[] {
   if (prev.length === 0) return next;
+  if (prev.length === next.length && prev.every((row, i) => row.id === next[i].id)) {
+    let changed = false;
+    const rows = next.map((row, i) => {
+      if (sameJson(prev[i], row)) return prev[i];
+      changed = true;
+      return row;
+    });
+    return changed ? rows : prev;
+  }
   const byId = new Map(prev.map((item) => [item.id, item]));
   let identical = prev.length === next.length;
   const out = next.map((item, i) => {
@@ -424,6 +436,7 @@ function shareDetail(
 // ---- Recently opened threads ----
 // Shown instantly when a thread is reopened, then replaced by the fresh copy from disk.
 const DETAIL_CACHE_MAX = 12;
+const DETAIL_MESSAGE_BUDGET = 500;
 const detailCache = new Map<string, ThreadDetail>();
 
 function detailKey(id: string, spam: boolean) {
@@ -434,12 +447,16 @@ function cacheDetail(detail: ThreadDetail | null | undefined) {
   if (!detail) return;
   const key = detailKey(detail.summary.id, detail.summary.isSpam);
   detailCache.delete(key);
+  if (detail.messages.length > DETAIL_MESSAGE_BUDGET) return;
   detailCache.set(key, detail);
   const latest = detail.messages[detail.messages.length - 1];
   if (latest) warmMessageBody(latest);
-  while (detailCache.size > DETAIL_CACHE_MAX) {
+  let messages = 0;
+  for (const cached of detailCache.values()) messages += cached.messages.length;
+  while (detailCache.size > DETAIL_CACHE_MAX || messages > DETAIL_MESSAGE_BUDGET) {
     const oldest = detailCache.keys().next().value;
     if (oldest === undefined) break;
+    messages -= detailCache.get(oldest)!.messages.length;
     detailCache.delete(oldest);
   }
 }
@@ -478,6 +495,8 @@ export function captureView(
     listLimit: s.listLimit,
     selectedThreadId: s.selectedThreadId,
     todoSelection: s.todoSelection,
+    ...(s.searchMessageId && s.activeDetail?.messages.some((m) => m.id === s.searchMessageId)
+      ? { searchMessageId: s.searchMessageId } : {}),
     detachedSelection: s.selectedThreadId !== null && detachedSelection?.id === s.selectedThreadId,
     flowIndex: s.flowIndex,
     flowHandledToday: s.flowHandledToday,
@@ -502,6 +521,7 @@ export function restoreView(view: ReleasedView): void {
     listLimit: Math.max(THREAD_PAGE_SIZE, view.listLimit),
     selectedThreadId: view.selectedThreadId,
     todoSelection: view.todoSelection,
+    searchMessageId: view.searchMessageId,
     flowIndex: view.flowIndex,
     flowHandledToday: view.flowHandledToday,
   });
@@ -516,7 +536,8 @@ function prefetchNeighbours(threads: ThreadSummary[], threadId: string, spam: bo
     const idx = threads.findIndex((t) => t.id === threadId);
     if (idx < 0) return;
     for (const neighbour of [threads[idx + 1], threads[idx - 1]]) {
-      if (!neighbour || detailCache.has(detailKey(neighbour.id, spam))) continue;
+      if (!neighbour || neighbour.messageCount > DETAIL_MESSAGE_BUDGET ||
+        detailCache.has(detailKey(neighbour.id, spam))) continue;
       void api
         .getThreadDetail(neighbour.id, spam)
         .then(cacheDetail)
@@ -577,6 +598,9 @@ async function refreshAccounts() {
  */
 function forgetAccounts(gone: Account[], remaining: Account[]) {
   const ids = new Set(gone.map((account) => account.id));
+  for (const [key, checks] of senderChecks) {
+    if (ids.has(checks.accountId)) senderChecks.delete(key);
+  }
   for (const [key, detail] of detailCache) {
     if (ids.has(detail.summary.accountId)) detailCache.delete(key);
   }
@@ -887,10 +911,30 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
     if (loadedListScope !== scope || state.listStatus === "error") {
       set({ listStatus: "loading" });
     }
-    const read = api.listThreads({
-      ...threadListQuery(state),
-      limit: listLimit + 1,
-    });
+    const query = threadListQuery(state);
+    const full = () => api.listThreads({ ...query, limit: listLimit + 1 });
+    // A precise event for rows already on a deep page can only change the
+    // loaded prefix if a row leaves the filter or its sort key changes.
+    const canPatch = changes && !listRead && loadedListScope === scope &&
+      state.listStatus === "ready" && state.threads.length === listLimit &&
+      listLimit > THREAD_PAGE_SIZE && !query.triage && query.folderRole === "inbox" &&
+      !query.folderId && !query.onlyUnread && !query.hasAttachment &&
+      changes.every((c) => c.threadIds && !c.foldersChanged && !c.accountChanged);
+    const ids = canPatch ? new Set(changes.flatMap((c) => c.threadIds ?? [])) : null;
+    let patched = false;
+    const read = (async () => {
+      if (!ids?.size || ids.size > 50) return full();
+      const visible = state.threads.filter((row) => ids.has(row.id));
+      if (visible.length !== ids.size) return full();
+      const rows = await api.listThreads({ ...query, limit: ids.size, threadIds: [...ids] });
+      if (version !== listVersion) return [];
+      const byId = new Map(rows.map((row) => [row.id, row]));
+      if (get().threads !== state.threads || rows.length !== visible.length ||
+        !visible.every((row) => byId.get(row.id)?.lastDate === row.lastDate &&
+          byId.get(row.id)?.accountId === row.accountId)) return full();
+      patched = true;
+      return state.threads.map((row) => byId.get(row.id) ?? row);
+    })();
     listRead = read;
     let result: ThreadSummary[];
     try {
@@ -930,7 +974,7 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
     set({
       threads,
       listStatus: "ready",
-      hasMoreThreads: result.length > listLimit,
+      hasMoreThreads: patched ? state.hasMoreThreads : result.length > listLimit,
       selectedThreadId: id,
       activeDetail:
         current?.summary.id === id
@@ -946,18 +990,47 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
     }
   },
 
-  selectThread: async (threadId, todo) => {
+  selectThread: async (threadId, todo, hit) => {
     if (threadId) perfMark("waft:thread-open");
     const request = ++detailVersion;
-    const spam = get().activeFolderRole === "spam";
-    const current = get().activeDetail;
+    const scope = listScopeVersion;
+    const spam = hit?.isSpam ?? (get().activeFolderRole === "spam");
+    let matched: ThreadDetail | undefined;
+    if (hit && threadId) {
+      try {
+        const detail = await api.getThreadDetail(threadId, spam);
+        if (request !== detailVersion || scope !== listScopeVersion) return;
+        if (!detail || detail.summary.accountId !== hit.accountId ||
+          !detail.messages.some((m) => m.id === hit.messageId && m.threadId === threadId &&
+            m.accountId === hit.accountId && Boolean(m.isSpam) === spam)) {
+          toast.error(uiText("找不到原邮件"));
+          return;
+        }
+        matched = detail;
+      } catch (e) {
+        if (request === detailVersion) toast.error(uiDiagnostic(e));
+        return;
+      }
+    }
+    const state = get();
+    const accountChanged = !!hit && state.activeAccountId !== null && state.activeAccountId !== hit.accountId;
+    const scopeChanged = accountChanged || spam !== (state.activeFolderRole === "spam");
+    if (scopeChanged) ++listScopeVersion;
+    const current = matched ?? state.activeDetail;
     detachedSelection =
-      threadId && !get().threads.some((t) => t.id === threadId)
+      threadId && (hit || !state.threads.some((t) => t.id === threadId))
         ? { id: threadId }
         : null;
     set({
       selectedThreadId: threadId,
       todoSelection: todo ?? null,
+      searchMessageId: hit?.messageId,
+      ...(hit && { selectedIds: [], selectionCursor: null }),
+      ...(scopeChanged && {
+        activeAccountId: accountChanged ? hit!.accountId : state.activeAccountId,
+        activeFolderRole: spam ? "spam" : "inbox", activeFolderId: null,
+        listLimit: THREAD_PAGE_SIZE, threads: [],
+      }),
       // Reopened threads paint from memory at once; the fresh copy replaces it below.
       activeDetail: threadId
         ? current?.summary.id === threadId
@@ -968,7 +1041,7 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
     if (!threadId) return;
     let detail: ThreadDetail | null;
     try {
-      detail = await api.getThreadDetail(threadId, spam);
+      detail = matched ?? await api.getThreadDetail(threadId, spam);
     } catch (e) {
       if (request === detailVersion) {
         if (todo && !get().activeDetail) set({ selectedThreadId: null, todoSelection: null });
@@ -992,6 +1065,8 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
     const shared = shareDetail(get().activeDetail, detail);
     cacheDetail(shared);
     if (shared !== get().activeDetail) set({ activeDetail: shared });
+    const openingScope = listScopeVersion;
+    if (accountChanged) void refreshFolders(hit!.accountId).catch((e) => toast.error(uiDiagnostic(e)));
     if (!todo) prefetchNeighbours(get().threads, threadId, spam);
 
     if (detail?.summary.isUnread && get().settings.markReadOnOpen) {
@@ -1016,12 +1091,16 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
       );
       try {
         // The backend announces the change, which refreshes folder and account counts.
-        await api.mutateThreads({ threadIds: [threadId], action: "read" }, spam);
+        await api.mutateThreads({ threadIds: [threadId], action: "read" }, spam, hit?.messageId);
       } catch (e) {
         toast.error(uiDiagnostic(e));
         void get().refreshAll().catch(() => {});
+        return;
       }
     }
+    // A cross-folder search has no list yet. Read it after the automatic write,
+    // so a pre-write snapshot cannot put the unread indicator back.
+    if (scopeChanged && openingScope === listScopeVersion) void get().refreshThreads();
   },
 
   selectFolder: async (role, folderId = null) => {

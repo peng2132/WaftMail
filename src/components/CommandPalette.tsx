@@ -183,6 +183,7 @@ export function CommandPalette() {
   const [response, setResponse] = useState<{ key: string; results: SearchResultItem[] | null }>();
   // Enter pressed before any result was there: open the first one when it arrives.
   const pendingEnter = useRef<string | null>(null);
+  const runningSearch = useRef<Promise<SearchResultItem[]> | null>(null);
   const searchInput = useRef<HTMLInputElement>(null);
   const trimmed = query.trim();
   const mailQuery = page === "root" ? trimmed : "";
@@ -200,7 +201,7 @@ export function CommandPalette() {
 
   const openResult = (item: SearchResultItem) => runAndClose(() => {
     setViewMode("inbox");
-    void selectThread(item.threadId);
+    void selectThread(item.threadId, undefined, item);
   });
 
   useEffect(() => {
@@ -217,13 +218,18 @@ export function CommandPalette() {
     let stale = false;
     const timer = window.setTimeout(async () => {
       try {
-        const res = await api.searchMessages({
+        // Only the latest input may start a query after the current SQLite read.
+        if (runningSearch.current) await runningSearch.current.catch(() => {});
+        if (stale) return;
+        const search = api.searchMessages({
           query: mailQuery,
           accountId: searchAccountId,
           onlyUnread: false,
           hasAttachment: false,
           limit: 20,
         });
+        runningSearch.current = search;
+        const res = await search.finally(() => { runningSearch.current = null; });
         if (stale) return;
         setResponse({ key: searchKey, results: res });
         if (pendingEnter.current === searchKey) {

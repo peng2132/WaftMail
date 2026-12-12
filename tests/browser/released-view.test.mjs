@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { availableEngines, buildTestBundle } from "./engines.mjs";
@@ -119,6 +120,51 @@ for (const engine of availableEngines()) {
       assert.equal((await read("fixture.state()")).listTop, 0);
       assert.deepEqual(await read("fixture.notices()"), []);
       assert.deepEqual(await read("fixture.syncs()"), []);
+
+      await read("fixture.refreshDeep(false); void 0");
+      await until("fixture.refreshState().updated");
+      assert.deepEqual(await read("fixture.refreshState()"), { sizes: [1], updated: true, more: true });
+      await read("fixture.refreshDeep(true); void 0");
+      await until("fixture.refreshState().updated");
+      assert.deepEqual(await read("fixture.refreshState()"), { sizes: [1, 301], updated: true, more: false });
+
+      // Click through the real palette. A stale hit must not read the other half of a thread.
+      const choose = async (id) => {
+        await read("fixture.search(); void 0");
+        await until("!!document.querySelector('[cmdk-input]')");
+        await read(`{
+          const el = document.querySelector('[cmdk-input]');
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, 'needle');
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+        }; void 0`);
+        const row = `document.querySelector('[data-value="mail:${id}"]')`;
+        await until("!!" + row);
+        await read(row + ".click(); void 0");
+        await until("!document.querySelector('[cmdk-input]')");
+      };
+      await choose("gone");
+      await until("fixture.notices().some(([kind]) => kind === 'error')");
+      assert.equal((await read("fixture.searchState()")).folder, "inbox");
+      assert.deepEqual((await read("fixture.searchState()")).reads, []);
+      // An independent page verifies a valid result without the stale-hit notice.
+      await freshPage(null);
+      await until("fixture.state().status === 'ready' && fixture.state().rows === 120");
+      await choose("spam-hit");
+      await until("fixture.searchState().reads.length > 0 && fixture.searchState().rowUnread !== undefined");
+      assert.deepEqual(await read("fixture.notices()"), []);
+      assert.deepEqual(await read("fixture.searchState()"), {
+        folder: "spam", target: "spam-hit", reads: [["read", true, "spam-hit"]], rowUnread: false,
+      });
+      await until(`!!document.querySelector('[data-message-id="spam-hit"]')`);
+      assert.equal(await read(`!!document.querySelector('[data-message-id="regular"]')`), false);
+      await until(`!!document.querySelector('[data-message-id="spam-hit"] iframe')`);
+      assert.equal(await read(`!!document.querySelector('[data-message-id="newest"] iframe')`), false);
+      const directory = process.env.WAFT_QA_SCREENSHOT_DIR;
+      if (directory && page.screenshot) {
+        await delay(400);
+        mkdirSync(directory, { recursive: true });
+        writeFileSync(join(directory, "search-spam-hit.png"), await page.screenshot());
+      }
     } finally {
       await browser.close();
     }

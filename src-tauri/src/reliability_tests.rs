@@ -109,6 +109,99 @@ fn source(id: &str, folder: &str, epoch: i64, subject: &str) -> UpsertMessageInp
 }
 
 #[test]
+fn search_hits_keep_spam_scope_and_reject_stale_reads() {
+    let db = Database::open_in_memory().unwrap();
+    let a = account(&db);
+    let mut normal = source(&a, &format!("{a}:inbox"), 1, "regularneedle");
+    normal.provider_thread_id = Some("shared".into());
+    let mut spam = source(&a, &format!("{a}:spam"), 1, "spamneedle");
+    spam.provider_thread_id = normal.provider_thread_id.clone();
+    spam.is_spam = true;
+    spam.in_inbox = false;
+    let thread = db.upsert_message(normal.clone()).unwrap();
+    assert_eq!(db.upsert_message(spam.clone()).unwrap(), thread);
+    let results = db.search_messages(&SearchRequest {
+        query: spam.subject, account_id: Some(a), only_unread: true, has_attachment: false, limit: None,
+    }).unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(results[0].is_spam);
+    assert_eq!(results[0].message_id, spam.id);
+    let read = ThreadMutationRequest {
+        thread_ids: vec![thread.clone()], action: "read".into(), target_folder_id: None, snooze_until: None,
+    };
+    assert!(db.mutate_thread_scope_checked(&read, Some(false), Some(&spam.id)).is_err());
+    assert!(db.mutate_thread_scope_checked(&read, Some(true), Some("gone")).is_err());
+    db.mutate_thread_scope_checked(&read, Some(true), Some(&spam.id)).unwrap();
+    assert!(db.get_thread_view(&thread, false).unwrap().unwrap().messages[0].is_unread);
+    assert!(!db.get_thread_view(&thread, true).unwrap().unwrap().messages[0].is_unread);
+}
+
+#[test]
+fn failed_account_removal_keeps_originals_and_committed_cleanup_resumes_after_restart() {
+    let dir = scratch();
+    let path = dir.join("mail.sqlite");
+    let root = dir.join("attachments");
+    let db = Database::open(&path).unwrap();
+    let a = account(&db);
+    let original = files::write_cached_blob(&root, &a, "only.txt", b"original").unwrap();
+    let mut input = source(&a, &format!("{a}:inbox"), 1, "onlycopy");
+    input.attachments = req(&a).attachment_info(&input.id);
+    input.attachments[0].local_path = Some(original.to_string_lossy().into_owned());
+    db.upsert_message(input).unwrap();
+    assert!(db.delete_account_checked(&a, || Err("vault busy".into())).is_err());
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch("CREATE TRIGGER stop_delete BEFORE DELETE ON accounts BEGIN SELECT RAISE(ABORT, 'busy'); END;").unwrap();
+    assert!(db.delete_account_checked(&a, || panic!("vault must stay intact")).is_err());
+    raw.execute_batch("DROP TRIGGER stop_delete").unwrap();
+    drop(raw);
+    assert!(db.get_account(&a).unwrap().is_some());
+    assert_eq!(db.cached_files(&a).unwrap().len(), 1);
+    assert!(db.pending_cache_removals().unwrap().is_empty());
+    assert_eq!(std::fs::read(&original).unwrap(), b"original");
+    db.delete_account(&a).unwrap();
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    assert_eq!(db.pending_cache_removals().unwrap(), [a.clone()]);
+    assert!(original.exists());
+    crate::mail::cache::cleanup_removed_account(&db, &root, &a).unwrap();
+    assert!(!original.exists());
+    assert!(db.pending_cache_removals().unwrap().is_empty());
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn preview_migration_preserves_replacements_corrupt_blobs_and_malformed_parts() {
+    let db = Database::open_in_memory().unwrap();
+    let a = account(&db);
+    let root = scratch();
+    let mut input = source(&a, &format!("{a}:inbox"), 1, "preview");
+    let prefix = format!("{}:part:", input.id);
+    let preview = "data:text/plain;base64,aGVsbG8=";
+    let corrupt = files::write_cached_blob(&root, &a, "bad.txt", b"other").unwrap();
+    for i in 0..68 {
+        let mut part = req(&a).attachment_info(&input.id).remove(0);
+        part.id = format!("{prefix}{i:02}");
+        part.preview_data_url = Some(if i < 65 { "malformed" } else { preview }.into());
+        if i == 65 { part.local_path = Some(corrupt.to_string_lossy().into_owned()); }
+        input.attachments.push(part);
+    }
+    db.upsert_message(input.clone()).unwrap();
+    let old = db.legacy_preview_batch(&a, "", 1).unwrap().remove(0);
+    input.attachments[0].preview_data_url = Some("changed".into());
+    db.upsert_message(input).unwrap();
+    assert_eq!(db.complete_preview_migration(&[(old, "stale".into())]).unwrap(), 0);
+    crate::mail::cache::migrate_all_previews_and_compact(&db, &root).await.unwrap();
+    let part = |i| db.get_attachment_for_open(&format!("{prefix}{i:02}")).unwrap().unwrap().0;
+    assert_eq!(part(0).preview_data_url.as_deref(), Some("changed"));
+    assert_eq!(part(64).preview_data_url.as_deref(), Some("malformed"));
+    assert_eq!(part(65).preview_data_url.as_deref(), Some(preview));
+    assert!(part(67).preview_data_url.is_none());
+    assert_eq!(std::fs::read(part(67).local_path.unwrap()).unwrap(), b"hello");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn thread_cursor_preserves_order_and_filters_across_equal_dates() {
     let db = Database::open_in_memory().unwrap();
     let account = account(&db);
@@ -1479,7 +1572,34 @@ async fn graph_consumes_nextlink_attachments_tombstones_and_failure() {
 
 #[tokio::test]
 async fn smtp_session_delivers_three_envelopes_and_private_headers_stay_out_of_data() {
-    use lettre::{AsyncSmtpTransport, Tokio1Executor};
+    let (result, envelope, data, q, id) = smtp_transaction("250 queued\r\n", false).await;
+    assert_eq!(result.outcome, SendOutcome::Sent);
+    assert_eq!(envelope.len(), 3);
+    for address in [&q.to[0], &q.cc[0], &q.bcc[0]] {
+        assert!(envelope.iter().any(|r| r.contains(address)));
+    }
+    assert!(!data.contains(&q.bcc[0]));
+    assert!(data.contains(&format!("Message-ID: {id}\r\n")), "{data}");
+    assert!(data.contains("notes.txt"));
+}
+
+#[tokio::test]
+async fn smtp_distinguishes_lost_confirmation_from_a_rejection_or_early_disconnect() {
+    for (reply, early, expected) in [
+        ("", false, SendOutcome::Uncertain),
+        ("354 unexpected\r\n", false, SendOutcome::Uncertain),
+        ("550 refused\r\n", false, SendOutcome::Failed),
+        ("451 unavailable\r\n", false, SendOutcome::Failed),
+        ("", true, SendOutcome::Failed),
+    ] {
+        let (result, _, data, _, _) = smtp_transaction(reply, early).await;
+        assert_eq!(data.is_empty(), early);
+        assert_eq!(result.outcome, expected, "{}", result.detail);
+    }
+}
+
+async fn smtp_transaction(reply: &'static str, early: bool) -> (SendResponse, Vec<String>, String, ComposeRequest, &'static str) {
+    use lettre::transport::smtp::{client::AsyncSmtpConnection, extension::ClientId};
     use tokio::io::{AsyncBufReadExt, BufReader};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1499,7 +1619,13 @@ async fn smtp_session_delivers_three_envelopes_and_private_headers_stay_out_of_d
                     body.push_str(&line);
                     continue;
                 }
-                tx.write_all(b"250 queued\r\n").await.unwrap();
+                tx.write_all(reply.as_bytes()).await.unwrap();
+                if reply.starts_with("250 ") {
+                    let mut quit = String::new();
+                    rx.read_line(&mut quit).await.unwrap();
+                    assert_eq!(quit, "QUIT\r\n");
+                    // Close without sending 221. The accepted message must still be Sent.
+                }
                 break;
             } else if line.starts_with("EHLO") {
                 "250 localhost\r\n"
@@ -1507,6 +1633,9 @@ async fn smtp_session_delivers_three_envelopes_and_private_headers_stay_out_of_d
                 recipients.push(line.trim().to_owned());
                 "250 ok\r\n"
             } else if line.starts_with("DATA") {
+                if early {
+                    break;
+                }
                 data = true;
                 "354 go ahead\r\n"
             } else {
@@ -1520,21 +1649,12 @@ async fn smtp_session_delivers_three_envelopes_and_private_headers_stay_out_of_d
     let mut message = smtp::build_rfc5322_message("Sender", "sender@example.invalid", &q).unwrap();
     let id = "<ba6e8195-73ae-4051-b540-25fab878c3c1@waftmail.local>";
     smtp::identify_message(&mut message, id, 1_760_000_000_000);
-    let transport = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous("127.0.0.1")
-        .port(port)
-        .build();
-    assert_eq!(
-        smtp::deliver_smtp(&transport, message).await.outcome,
-        SendOutcome::Sent
-    );
+    let connection = AsyncSmtpConnection::connect_tokio1(
+        ("127.0.0.1", port), Some(std::time::Duration::from_secs(5)), &ClientId::default(), None, None,
+    ).await.unwrap();
+    let result = smtp::deliver_smtp(connection, message).await;
     let (envelope, data) = capture.await.unwrap();
-    assert_eq!(envelope.len(), 3);
-    for address in [&q.to[0], &q.cc[0], &q.bcc[0]] {
-        assert!(envelope.iter().any(|r| r.contains(address)));
-    }
-    assert!(!data.contains(&q.bcc[0]));
-    assert!(data.contains(&format!("Message-ID: {id}\r\n")), "{data}");
-    assert!(data.contains("notes.txt"));
+    (result, envelope, data, q, id)
 }
 
 #[tokio::test]
@@ -2792,6 +2912,60 @@ async fn forward_copies_original_bytes_through_draft_queue_and_mime() {
         .await
         .unwrap_err();
     assert!(error.contains("unavailable.txt"));
+}
+
+#[test]
+fn sent_staging_is_released_only_after_the_confirmed_copy_matches_byte_for_byte() {
+    let dir = scratch();
+    files::set_staging_dir(scratch());
+    let path = dir.join("sent.sqlite");
+    let db = Database::open(&path).unwrap();
+    let a = own_account(&db, "sent-cache", ProviderKind::CustomImap, AuthMethod::Password);
+    let mut request = req(&a.id);
+    let token = files::stage(b"hello").unwrap();
+    let part = &mut request.attachments[0];
+    part.data_base64.clear();
+    part.staged_id = Some(token.clone());
+    part.size = Some(5);
+    let folder = format!("{}:sent", a.id);
+    let mut remote = source(&a.id, &folder, 10, &request.subject);
+    let uuid = uuid::Uuid::new_v4();
+    remote.rfc_message_id = format!("<{uuid}@waftmail.local>");
+    remote.is_sent = true;
+    remote.in_inbox = false;
+    remote.text_body = request.text_body.clone();
+    remote.html_body = request.html_body.clone();
+    let mut local = remote.clone();
+    local.id = format!("{}:local-sent:{uuid}", a.id);
+    local.remote_uid = None;
+    local.uid_validity = None;
+    local.provider_msg_id = Some(local.id.clone());
+    local.attachments = request.attachment_info(&local.id);
+    let id = local.id.clone();
+    db.save_local_draft_checked(local, &request, None, crate::db::DraftWrite::SentCopy).unwrap();
+    let cleanup = || crate::mail::cache::retire_verified_sent_payloads(&db, &dir, &a).unwrap();
+    assert_eq!(cleanup(), 0);
+    let file = files::write_cached_blob(&dir, &a.id, "notes.txt", b"hello").unwrap();
+    remote.attachments = request.attachment_info(&remote.id);
+    remote.attachments[0].local_path = Some(file.to_string_lossy().into_owned());
+    let att = remote.attachments[0].id.clone();
+    db.upsert_message(remote).unwrap();
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute("UPDATE folders SET uid_validity=10 WHERE id=?1", [&folder]).unwrap();
+    assert_eq!(cleanup(), 0, "pending APPEND must keep its request");
+    raw.execute("DELETE FROM pending_ops WHERE account_id=?1", [&a.id]).unwrap();
+    std::fs::write(&file, b"other").unwrap();
+    assert_eq!(cleanup(), 0);
+    assert!(db.referenced_staged_ids().unwrap().contains(&token));
+    std::fs::write(&file, b"hello").unwrap();
+    assert_eq!(cleanup(), 1);
+    assert!(db.draft_request(&id).unwrap().is_none());
+    assert!(!db.referenced_staged_ids().unwrap().contains(&token));
+    let saved = db.get_attachment_for_open(&att).unwrap().unwrap().0;
+    assert_eq!(std::fs::read(saved.local_path.unwrap()).unwrap(), b"hello");
+    files::discard_staged(&token);
+    drop((raw, db));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

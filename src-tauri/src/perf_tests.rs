@@ -511,6 +511,21 @@ fn uses(plan: &[String], index: &str) -> bool {
     plan.iter().any(|step| step.contains(index))
 }
 
+#[test]
+fn growing_attachment_and_write_queues_keep_indexed_lookups() {
+    let db = Database::open_in_memory().unwrap();
+    for (sql, index) in [
+        ("SELECT COALESCE(MAX(seq), 0) + 1 FROM pending_ops", "idx_pending_ops_seq"),
+        ("SELECT message_id FROM attachments WHERE local_path='p'", "idx_attachments_path"),
+        ("UPDATE attachments SET local_path=NULL WHERE local_path='p'", "idx_attachments_path"),
+        ("DELETE FROM trash_origins WHERE trashed_at<100", "idx_trash_origins_expiry"),
+        ("SELECT 1 FROM pending_ops WHERE account_id='a' AND state!='settled' AND slot_key='x'", "idx_pending_ops_slot"),
+    ] {
+        let plan = db.query_plan(sql, &[]);
+        assert!(uses(&plan, index), "{sql}: {plan:?}");
+    }
+}
+
 /// SQLite picks a plan from the schema alone (the app never gathers statistics), so the
 /// plans of an empty database are the plans of a full one. These are the plans the timings
 /// in docs were measured with; a new index that silently changes one fails here.
@@ -1068,6 +1083,78 @@ fn bench_due_pending_ops() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn batched_inbox_aggregation_matches_individual_writes() {
+    let db = Database::open_in_memory().unwrap();
+    let single = Database::open_in_memory().unwrap();
+    let account = add_account(&db, "bulk");
+    add_account(&single, &account);
+    let folder = format!("{account}:inbox");
+    let mut batch = Vec::new();
+    let mut ids = std::collections::BTreeSet::new();
+    for uid in 1..=64 {
+        let mut m = mail(&account, &folder, uid, format!("<p>body {uid}</p>"));
+        m.provider_thread_id = Some(format!("thread-{}", uid % 3));
+        m.date = (uid % 5) * 100;
+        if uid % 17 == 0 { m.labels.push(format!("label-{uid}")); }
+        if uid % 13 == 0 { m.is_spam = true; m.in_inbox = false; }
+        ids.insert(single.upsert_message(m.clone()).unwrap());
+        batch.push((m, None));
+    }
+    db.upsert_received_messages_batch(batch).unwrap();
+    let list = db.list_threads(Some(&account), "inbox", None, false, false, 100, None).unwrap();
+    assert!(list.len() > 1);
+    let one = db.list_thread_rows(Some(&account), "inbox", None, false, false, 1, None, None,
+        Some(&[list[1].id.clone()])).unwrap();
+    assert_eq!(serde_json::to_value(&one[0]).unwrap(), serde_json::to_value(&list[1]).unwrap());
+    for id in ids {
+        let view = |db: &Database| {
+            let mut detail = db.get_thread_detail(&id).unwrap().unwrap();
+            for message in &mut detail.messages {
+                if let Some(analysis) = message.security_analysis.as_mut() {
+                    // The two independent writes run at different wall-clock times.
+                    assert!(analysis.analyzed_at > 0);
+                    analysis.analyzed_at = 0;
+                }
+            }
+            serde_json::to_value(detail).unwrap()
+        };
+        assert_eq!(view(&db), view(&single));
+    }
+}
+
+#[test]
+#[ignore]
+fn bench_attachment_paths() {
+    let dir=scratch();
+    let path=dir.join("cache.sqlite");
+    let db=Database::open(&path).unwrap();
+    let a=add_account(&db,"a");
+    let mut conn=rusqlite::Connection::open(&path).unwrap();
+    println!("Bundled SQLite {} schema {}",rusqlite::version(),conn.query_row("pragma user_version",[],|r|r.get::<_,i64>(0)).unwrap());
+    conn.execute("UPDATE folders SET uid_validity=10, is_present=1 WHERE id='a:inbox'",[]).unwrap();
+    let mut k=0;
+    for n in [500,1000,2000,4000,8000] {
+        let tx=conn.transaction().unwrap();
+        for i in (k+1)..=n {
+            tx.execute("INSERT INTO threads(id,account_id,last_date,folder_id) VALUES('t'||?1,'a',?1,'a:inbox')",[i]).unwrap();
+            tx.execute("INSERT INTO messages(id,thread_id,account_id,folder_id,remote_uid,uid_validity,date,subject) VALUES('m'||?1,'t'||?1,'a','a:inbox',?1,10,?1,'Report')",[i]).unwrap();
+            tx.execute("INSERT INTO attachments(id,message_id,filename,mime_type,local_path) VALUES('p'||?1,'m'||?1,'a.txt','text/plain','/synthetic/path/'||?1)",[i]).unwrap();
+        }
+        tx.commit().unwrap();
+        k=n;
+        let mut t=vec![];
+        for _ in 0..3 {
+            let start=std::time::Instant::now();
+            let paths=db.cache_attachment_paths(&a).unwrap();
+            assert_eq!(paths.len(),n as usize);
+            t.push(start.elapsed().as_secs_f64()*1000.);
+        }
+        println!("cache_path_rows={} ms={t:?}",n);
+    }
+    drop(conn);drop(db);std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Not a pass/fail test: prints how long the window's reads take on a 200,000-conversation
 /// mailbox. Run with `cargo test --release perf_tests::bench_large -- --ignored --nocapture`.
 #[test]
@@ -1102,6 +1189,12 @@ fn bench_large_mailbox() {
     println!("pending gmail bodies   {:8.2} ms", best_ms(|| { db.pending_gmail_bodies(big).unwrap(); }));
     println!("backfill (nothing due) {:8.2} ms", best_ms(|| { db.backfill_security_batch("").unwrap(); }));
     println!("file size              {:8.1} MB", std::fs::metadata(&path).unwrap().len() as f64 / 1_048_576.0);
+    let started = std::time::Instant::now();
+    let (ops, read) = db.mark_scope_read(None, "inbox", None, false).unwrap();
+    println!("mark read {} messages {} ops {:.2} ms", read.message_ids.len(), ops.len(), started.elapsed().as_secs_f64() * 1000.);
+    let started = std::time::Instant::now();
+    let undo = db.restore_unread(&read.message_ids).unwrap();
+    println!("undo read {} ops {:.2} ms", undo.len(), started.elapsed().as_secs_f64() * 1000.);
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
 }

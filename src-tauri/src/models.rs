@@ -379,6 +379,7 @@ pub struct SearchResultItem {
     pub from_name: String,
     pub from_email: String,
     pub highlighted_snippet: String,
+    pub is_spam: bool,
     pub date: i64,
     pub is_unread: bool,
     pub has_attachments: bool,

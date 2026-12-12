@@ -40,6 +40,9 @@ use db::Database;
 use std::path::Path;
 use tauri::{Emitter, Manager};
 
+// Budget MIME construction across interactive and scheduled sends. Acquire before
+// claiming a draft so waiting for capacity never looks like an interrupted delivery.
+pub(crate) static DELIVERY_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
 pub(crate) static DELIVERY_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// Gives every stored message that has no risk verdict yet its verdict (after an update
@@ -253,6 +256,7 @@ pub fn run() {
             // Some time after launch, drop staged attachment files nothing refers to any more,
             // migrate any legacy SQLite inline image previews to deduplicated disk files, and
             // compact free pages / stale attachment files without blocking app startup.
+            let sweep_app = app.handle().clone();
             let sweep_db = db.clone();
             let sweep_attachments_dir = data_dir.join("attachments");
             tauri::async_runtime::spawn(async move {
@@ -275,20 +279,28 @@ pub fn run() {
                     tracing::warn!("清理过期孤立附件缓存失败: {error}");
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(37)).await;
-                let _ = tauri::async_runtime::spawn_blocking(move || {
-                    if let Ok(referenced) = sweep_db.referenced_staged_ids() {
-                        mail::files::sweep_staged(&referenced);
+                loop {
+                    // Never age out an attachment of a compose window left open overnight.
+                    if !sweep_app.webview_windows().keys().any(|label| label.starts_with(compose_window::LABEL_PREFIX)) {
+                        let db = sweep_db.clone();
+                        let _ = tauri::async_runtime::spawn_blocking(move || {
+                            if let Ok(referenced) = db.referenced_staged_ids() {
+                                mail::files::sweep_staged(&referenced);
+                            }
+                        }).await;
                     }
-                })
-                .await;
+                    tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
+                }
             });
             let delivery_db = db.clone();
             let delivery_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 loop {
+                    let Ok(slot) = DELIVERY_SLOTS.acquire().await else { break };
                     let activity = match desktop_update::begin_activity() {
                         Ok(activity) => activity,
                         Err(_) => {
+                            drop(slot);
                             DELIVERY_CHANGED.notified().await;
                             continue;
                         }
@@ -301,6 +313,8 @@ pub fn run() {
                             let app = delivery_app.clone();
                             tauri::async_runtime::spawn(async move {
                                 let _activity = activity;
+                                let _slot = slot;
+                                let _sending = mail::sync::outgoing_lock(&req.account_id).await;
                                 let result = mail::sync::send_message_now(&app, &db, &req)
                                     .await
                                     .unwrap_or_else(|detail| models::SendResponse {
@@ -317,6 +331,7 @@ pub fn run() {
                         }
                         Ok(None) => {
                             drop(activity);
+                            drop(slot);
                             match delivery_db.next_delivery_at() {
                                 Ok(Some(due)) => {
                                     let delay = due
@@ -337,6 +352,7 @@ pub fn run() {
                         }
                         Err(e) => {
                             drop(activity);
+                            drop(slot);
                             tracing::error!("读取发件箱失败: {e}");
                             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                         }

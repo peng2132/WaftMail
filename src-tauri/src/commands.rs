@@ -449,15 +449,34 @@ pub async fn remove_account(
 ) -> Result<(), String> {
     let _activity = crate::desktop_update::begin_activity()?;
     let _lock = sync::account_lock(&account_id).await;
+    let _sending = sync::outgoing_lock(&account_id).await;
+    let _files = sync::attachment_cache_lock(&account_id).await;
     let _auth = sync::auth_lock(&account_id).await;
     let dir = app
         .path()
         .app_data_dir()
         .map_err(|e| e.to_string())?
         .join("attachments");
-    remove_cached_files(&state.db, &dir, &account_id)?;
-    delete_secret(&account_id)?;
-    state.db.delete_account(&account_id)?;
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let mut removed = None;
+        if let Err(error) = db.delete_account_checked(&account_id, || {
+            let saved = load_secret(&account_id).ok().map(zeroize::Zeroizing::new);
+            delete_secret(&account_id)?;
+            removed = saved;
+            Ok(())
+        }) {
+            // Only a COMMIT failure can happen after the credential was deleted.
+            if let Some(saved) = removed {
+                save_secret(&account_id, &saved).map_err(|e| format!("{error}，恢复邮箱凭据失败: {e}"))?;
+            }
+            return Err(error);
+        }
+        if let Err(error) = crate::mail::cache::cleanup_removed_account(&db, &dir, &account_id) {
+            tracing::warn!("已移除账号的附件将在下次启动重试清理: {error}");
+        }
+        Ok(())
+    }).await.map_err(|e| e.to_string())??;
     let db = state.db.clone();
     if let Err(error) = tauri::async_runtime::spawn_blocking(move || db.reclaim_database_pages())
         .await
@@ -547,9 +566,10 @@ pub fn list_threads(
     limit: Option<i64>,
     before: Option<ThreadCursor>,
     triage: Option<String>,
+    thread_ids: Option<Vec<String>>,
 ) -> Result<Vec<ThreadSummary>, String> {
     let triage = crate::db::triage::TriageFilter::parse(triage.as_deref());
-    state.db.list_threads_triaged(
+    state.db.list_thread_rows(
         account_id.as_deref(),
         &folder_role,
         folder_id.as_deref(),
@@ -558,6 +578,7 @@ pub fn list_threads(
         limit.unwrap_or(150),
         before.as_ref(),
         triage.as_ref(),
+        thread_ids.as_deref(),
     )
 }
 
@@ -814,8 +835,11 @@ pub async fn mutate_threads(
     state: State<'_, AppState>,
     req: ThreadMutationRequest,
     spam_scope: Option<bool>,
+    expected_message_id: Option<String>,
 ) -> Result<(), String> {
-    let ops = state.db.mutate_thread_scope(&req, Some(spam_scope.unwrap_or(false)))?;
+    let ops = state.db.mutate_thread_scope_checked(
+        &req, Some(spam_scope.unwrap_or(false)), expected_message_id.as_deref(),
+    )?;
     let _ = app.emit("waftmail://data-changed", ());
 
     // Flag changes leave every message where it is; only moves need the folders read again.
@@ -992,6 +1016,8 @@ pub async fn send_message(
     req: ComposeRequest,
 ) -> Result<SendResponse, String> {
     let _activity = crate::desktop_update::begin_activity()?;
+    let _slot = crate::DELIVERY_SLOTS.acquire().await.map_err(|e| e.to_string())?;
+    let _sending = sync::outgoing_lock(&req.account_id).await;
     let resp = sync::send_message_now(&app, &state.db, &req).await?;
     let _ = app.emit("waftmail://data-changed", ());
     Ok(resp)
@@ -1623,10 +1649,12 @@ async fn resolve_attachment_file(
     db: &Database,
     attachment_id: &str,
 ) -> Result<(String, std::path::PathBuf), String> {
+    let owner = db.attachment_account(attachment_id, None)?.ok_or("未找到该附件记录")?;
+    let _cache = sync::attachment_cache_lock(&owner).await;
     let (att, account_id, provider_msg_id) = db
         .get_attachment_for_open(attachment_id)?
-        .ok_or_else(|| "未找到该附件记录".to_string())?;
-    let _cache = sync::attachment_cache_lock(&account_id).await;
+        .filter(|(_, account, _)| account == &owner)
+        .ok_or("未找到该附件记录")?;
     let owned = dir.join(crate::mail::files::cache_key(&account_id));
     let declared_eml = att.mime_type.eq_ignore_ascii_case("message/rfc822");
     let unnamed_opaque = att.mime_type.eq_ignore_ascii_case("application/octet-stream")
@@ -2200,6 +2228,30 @@ pub fn export_message_eml(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn concurrent_attachment_opens_reuse_the_first_persisted_copy() {
+        let root = crate::perf_tests::scratch();
+        let db = Database::open_in_memory().unwrap();
+        let a = crate::perf_tests::add_account(&db, "open-twice");
+        let mut m = crate::perf_tests::mail(&a, &format!("{a}:inbox"), 1, String::new());
+        let id = format!("{}:part:0", m.id);
+        m.attachments.push(crate::models::AttachmentInfo {
+            id: id.clone(), message_id: m.id.clone(), filename: "hello.txt".into(),
+            mime_type: "text/plain".into(), size: 5, is_inline: false, local_path: None,
+            content_id: None, preview_data_url: Some("data:text/plain;base64,aGVsbG8=".into()),
+        });
+        db.upsert_message(m).unwrap();
+        let (left, right) = tokio::join!(
+            resolve_attachment_file(&root, &db, &id),
+            resolve_attachment_file(&root, &db, &id),
+        );
+        let (_, path) = left.unwrap();
+        assert_eq!(path.canonicalize().unwrap(), right.unwrap().1.canonicalize().unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"hello");
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[tokio::test]
     async fn account_validation_names_an_smtp_service_in_the_pop3_field() {

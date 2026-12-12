@@ -414,12 +414,8 @@ async fn sync_session<S: AsyncRead + AsyncWrite + Unpin>(
     session: &mut Session<S>,
 ) -> Result<usize, String> {
     let mut ids = session.entries("UIDL", MISSING_UIDL, parse_uidl).await?;
-    let mut downloaded = if ids.is_empty() {
-        Default::default()
-    } else {
-        db.downloaded_pop3_uids(account_id)?
-    };
-    ids.retain(|_, uidl| !downloaded.contains(uidl));
+    db.filter_pop3_listing(account_id, &mut ids)?;
+    let mut downloaded = std::collections::HashSet::new();
     if ids.is_empty() {
         let _ = session.command("QUIT").await;
         return Ok(0);

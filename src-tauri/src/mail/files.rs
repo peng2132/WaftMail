@@ -276,6 +276,25 @@ pub fn stage_reader(mut source: impl Read) -> Result<crate::models::StagedAttach
     })
 }
 
+pub(crate) fn staged_matches(id: &str, cached: &Path, size: u64) -> bool {
+    let Ok(path) = staged_path(id) else { return false };
+    let Ok(mut left) = File::open(path) else { return false };
+    let Ok(mut right) = OpenOptions::new().read(true).write(true).open(cached) else { return false };
+    if !left.metadata().is_ok_and(|m| m.len() == size) || !right.metadata().is_ok_and(|m| m.len() == size) {
+        return false;
+    }
+    let (mut a, mut b) = ([0u8; 16384], [0u8; 16384]);
+    let mut remaining = size;
+    while remaining > 0 {
+        let n = remaining.min(a.len() as u64) as usize;
+        if left.read_exact(&mut a[..n]).is_err() || right.read_exact(&mut b[..n]).is_err() || a[..n] != b[..n] {
+            return false;
+        }
+        remaining -= n as u64;
+    }
+    right.sync_all().is_ok()
+}
+
 pub fn discard_staged(id: &str) {
     if let Ok(path) = staged_path(id) {
         let _ = fs::remove_file(path);
