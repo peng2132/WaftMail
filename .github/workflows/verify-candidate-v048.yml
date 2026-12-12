@@ -1,0 +1,65 @@
+name: Verify installed Waft 0.4.8 candidate
+on:
+  push:
+    branches: [peng/verify-public-v048]
+    paths: [.github/workflows/verify-candidate-v048.yml, .github/scripts/qa-check-compose.mjs]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compose:
+    name: Installed Windows receive-only, edit as new and attachments
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Check the installer source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/49017323518" | jq -e '.head_sha=="abd752d114bdb42559bfc29e5517421554be3fb3" and .path==".github/workflows/ci.yml" and .event=="pull_request"'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: 49017323518
+          name: windows-x64-test-installer
+          path: ${{ runner.temp }}/installer
+      - name: Open the installed app on a clean profile and check the synthetic mailbox
+        shell: pwsh
+        env:
+          WAFT_QA_COMPOSE: "1"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = Join-Path $env:RUNNER_TEMP 'installer/Waft_0.4.8_x64-setup.exe'
+          $dir = Join-Path $env:LOCALAPPDATA 'Waft'
+          if ((Test-Path $dir) -or (Test-Path "$env:APPDATA/app.waftmail.desktop")) { throw 'Use a clean Windows profile' }
+          $install = Start-Process -FilePath $bin -ArgumentList "/S /D=$dir" -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw 'Could not install the test app' }
+          $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+          $probe.Start()
+          try { $port = $probe.LocalEndpoint.Port } finally { $probe.Stop() }
+          $key = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey('Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments')
+          if ($key.GetValueNames() -contains 'Waft.exe') { throw 'Unexpected existing Waft test profile' }
+          try {
+              $key.SetValue('Waft.exe', "--remote-debugging-port=$port --remote-debugging-address=127.0.0.1", [Microsoft.Win32.RegistryValueKind]::String)
+              Start-Process -FilePath (Join-Path $dir 'Waft.exe')
+              node .github/scripts/check-windows-ai.mjs $port "$env:RUNNER_TEMP"
+              if ($LASTEXITCODE) { throw 'The installed client checks failed' }
+          } finally {
+              $key.DeleteValue('Waft.exe', $false)
+              $key.Dispose()
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: windows-048-compose
+          path: ${{ runner.temp }}/ai-*.png
+          retention-days: 3

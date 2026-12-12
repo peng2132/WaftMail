@@ -142,7 +142,10 @@ try {
     Boolean, "Load the synthetic inbox in Simplified Chinese", 30);
   await main.evaluate("document.fonts.ready.then(() => true)");
 
-  await checkInstalledAi({
+  if (process.env.WAFT_QA_COMPOSE === "1" && process.env.GITHUB_ACTIONS === "true") {
+    const { verifyCompose } = await import("./qa-check-compose.mjs");
+    await verifyCompose({ main, waitFor, findPage, checkDocuments });
+  } else await checkInstalledAi({
     platform: "Windows",
     evaluate: main.evaluate,
     waitFor,
@@ -161,7 +164,7 @@ try {
       };
     },
   });
-  console.log("Installed Windows app: the AI features, sorting, to-dos and the fixed address suffix passed.");
+  if (process.env.WAFT_QA_COMPOSE !== "1") console.log("Installed Windows app: the AI features, sorting, to-dos and the fixed address suffix passed.");
 } finally {
   clearTimeout(watchdog);
   main.close();
