@@ -5,13 +5,15 @@ import { createMessageBodyCache } from "./bodyCache.ts";
 import type { AttachmentInfo, MessageBody, MessageDetail, SecurityAnalysis } from "@/types/mail";
 
 const cache = createMessageBodyCache();
-const pending = new Map<string, Promise<MessageBody>>();
+const pending = new Map<string, { id: string; request: Promise<MessageBody>; keep: boolean }>();
 const pendingImages = new Map<string, Promise<AttachmentInfo[]>>();
 const queuedImages = new Set<() => void>();
 const maxImageRequests = 2;
 
 export function trimMessageBodyCache(keepMessageIds?: ReadonlySet<string>): void {
   cache.trim(keepMessageIds);
+  // Deliver in-flight reads to their callers without repopulating evicted history.
+  for (const entry of pending.values()) entry.keep = !!keepMessageIds?.has(entry.id);
 }
 
 function startQueuedImages() {
@@ -27,13 +29,16 @@ function getBody(id: string, version: number): Promise<MessageBody> {
   if (saved) return Promise.resolve(saved);
   const key = JSON.stringify([id, version]);
   const inFlight = pending.get(key);
-  if (inFlight) return inFlight;
+  if (inFlight) {
+    inFlight.keep = true;
+    return inFlight.request;
+  }
   const request = api.getMessageBody(id, version).then((body) => {
     if (!body) throw new Error(uiText("邮件内容已更新，请刷新后重试"));
-    cache.set(id, version, body);
+    if (pending.get(key)?.keep) cache.set(id, version, body);
     return body;
   }).finally(() => pending.delete(key));
-  pending.set(key, request);
+  pending.set(key, { id, request, keep: true });
   return request;
 }
 

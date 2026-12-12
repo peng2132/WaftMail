@@ -43,7 +43,7 @@ const BLOCKED_IMAGE_SVG =
   );
 
 // A forwarded-header separator starts the history, including the siblings beneath it.
-function wrapReplyHistory(doc: DocumentFragment): boolean {
+function wrapReplyHistory(doc: Element): boolean {
   const headingLabels = [
     /^(from|von|de|da|发件人|寄件者|差出人)$/i,
     /^(sent|date|gesendet|enviado|envoyé|inviato|发送时间|寄件日期|送信日時)$/i,
@@ -65,29 +65,15 @@ function wrapReplyHistory(doc: DocumentFragment): boolean {
       !Array.from(start.parentElement.childNodes).some((node) => node.nodeType === 3 && node.textContent?.trim())) {
     start = start.parentElement;
   }
-  const quote = document.createElement("div");
+  const quote = doc.ownerDocument.createElement("div");
   quote.className = "waftmail-quote-block";
   start.before(quote);
   while (quote.nextSibling) quote.append(quote.nextSibling);
   return true;
 }
 
-export function sanitizeEmailHtml(
-  rawHtml: string,
-  options: {
-    allowRemoteImages: boolean;
-    blockTrackers: boolean;
-    attachments?: AttachmentInfo[];
-  }
-): SanitizedEmailResult {
-  const declaresDarkScheme =
-    /<meta[^>]+name=["']color-scheme["'][^>]+content=["'][^"']*dark/i.test(
-      rawHtml
-    );
-
-  // Strip dangerous tags and event handlers first with DOMPurify
-  const doc = DOMPurify.sanitize(rawHtml, {
-    RETURN_DOM_FRAGMENT: true,
+function cleanMailBody(rawHtml: string): Element {
+  const rules = {
     FORBID_TAGS: [
       "script",
       "iframe",
@@ -102,7 +88,35 @@ export function sanitizeEmailHtml(
     ],
     FORBID_ATTR: ["onerror", "onload", "onclick", "onmouseover", "onfocus"],
     ADD_ATTR: ["target", "data-waftmail-src"],
-  });
+  };
+
+  // Keep the entire pass in one detached document. Moving each mail through a
+  // fragment and a template left many more old documents resident in WebKit.
+  const body = new DOMParser().parseFromString(rawHtml, "text/html").body;
+  if (body instanceof HTMLBodyElement && DOMPurify.isSupported) {
+    // Match DOMPurify's string parser, including whitespace before a full document.
+    const prefix = rawHtml.match(/^[\r\n\t ]+/)?.[0];
+    if (prefix) body.prepend(prefix);
+    if (DOMPurify.sanitize(body, { ...rules, IN_PLACE: true }) === body) return body;
+  }
+  return DOMPurify.sanitize(rawHtml, { ...rules, RETURN_DOM: true });
+}
+
+export function sanitizeEmailHtml(
+  rawHtml: string,
+  options: {
+    allowRemoteImages: boolean;
+    blockTrackers: boolean;
+    attachments?: AttachmentInfo[];
+  }
+): SanitizedEmailResult {
+  const declaresDarkScheme =
+    /<meta[^>]+name=["']color-scheme["'][^>]+content=["'][^"']*dark/i.test(
+      rawHtml
+    );
+  const doc = cleanMailBody(rawHtml);
+  // Removed nodes and attributes can keep their entire owner document alive.
+  DOMPurify.removed.length = 0;
 
   const cidMap = new Map<string, string>();
   if (options.attachments) {
@@ -218,10 +232,8 @@ export function sanitizeEmailHtml(
     f.removeAttribute("face");
   }
 
-  const template = document.createElement("template");
-  template.content.append(doc);
   return {
-    html: template.innerHTML,
+    html: doc.innerHTML,
     blockedImageCount,
     blockedTrackerCount,
     blockedTrackerVendors: [...blockedVendors].sort(),
@@ -230,7 +242,7 @@ export function sanitizeEmailHtml(
   };
 }
 
-const sanitizedByMessage = new WeakMap<
+let sanitizedByMessage = new WeakMap<
   object,
   Map<string, SanitizedEmailResult>
 >();
@@ -245,6 +257,7 @@ const sanitizedByContent = createSanitizeCache<SanitizedEmailResult>({
 });
 
 export function clearSanitizeCache(): void {
+  sanitizedByMessage = new WeakMap();
   sanitizedByContent.clear();
 }
 

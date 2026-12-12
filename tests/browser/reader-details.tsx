@@ -4,8 +4,9 @@ import { createRoot, type Root } from "react-dom/client";
 import { FlowView } from "@/components/FlowView";
 import { ThreadReader } from "@/components/ThreadReader";
 import { applyUiLanguage } from "@/i18n";
+import { readMessageBody } from "@/lib/messageBody";
 import { api } from "@/lib/tauri";
-import { useWaftmailStore } from "@/store/useWaftmailStore";
+import { trimInactiveCaches, useWaftmailStore } from "@/store/useWaftmailStore";
 import "@/styles/index.css";
 import type { Account, MessageDetail, ThreadDetail, ThreadSummary } from "@/types/mail";
 
@@ -135,4 +136,37 @@ export function open(view = "reader", mode = "suggest", { conversation = false, 
 
 export function nextMail() {
   flushSync(() => useWaftmailStore.setState({ activeDetail: next, selectedThreadId: next.summary.id, flowIndex: 1 }));
+}
+
+export async function trimDuringReads() {
+  root?.unmount();
+  const active = inlineExample("active");
+  const previous = inlineExample("previous");
+  const neighbour = inlineExample("neighbour");
+  const calls: string[] = [];
+  api.getMessageBody = async (id) => {
+    calls.push(id);
+    return { ...inlineBody, textBody: id };
+  };
+  useWaftmailStore.setState({
+    activeDetail: active, selectedThreadId: active.summary.id, threads: [active.summary, neighbour.summary],
+  });
+  const readBoth = () => Promise.all([active, previous].map((thread) => readMessageBody(thread.messages[0])));
+  const waiting = readBoth();
+  trimInactiveCaches();
+  const delivered = (await waiting).map((message) => message.textBody);
+  await readBoth();
+
+  // Trim just as a speculative detail finishes, before it can warm another body.
+  await new Promise<void>((resolve) => {
+    api.getThreadDetail = async (id) => {
+      if (id === active.summary.id) return active;
+      neighbour.messages[0].htmlBody = neighbour.messages[0].textBody = "";
+      trimInactiveCaches();
+      window.setTimeout(resolve, 0);
+      return neighbour;
+    };
+    void useWaftmailStore.getState().selectThread(active.summary.id);
+  });
+  return { calls, delivered };
 }
