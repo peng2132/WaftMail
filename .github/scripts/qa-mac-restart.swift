@@ -40,8 +40,12 @@ func findButtons(_ labels: Set<String>) -> [AXUIElement] {
 func findButton(_ labels: Set<String>) -> AXUIElement? { findButtons(labels).first }
 
 func pressKey(_ key: CGKeyCode) {
-    CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: true)?.postToPid(pid)
-    CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: false)?.postToPid(pid)
+    running?.activate(options: [.activateAllWindows])
+    Thread.sleep(forTimeInterval: 0.2)
+    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+    CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: true)?.post(tap: .cghidEventTap)
+    Thread.sleep(forTimeInterval: 0.08)
+    CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: false)?.post(tap: .cghidEventTap)
 }
 
 func visibleControls() -> [(String, CGPoint)] {
@@ -63,10 +67,19 @@ func visibleControls() -> [(String, CGPoint)] {
     request.recognitionLevel = .accurate
     request.recognitionLanguages = ["en-US", "zh-Hans"]
     try? VNImageRequestHandler(url: url).perform([request])
-    return (request.results ?? []).compactMap { item in
+    let controls: [(String, CGPoint)] = (request.results ?? []).compactMap { item in
         guard let text = item.topCandidates(1).first?.string else { return nil }
         return (text, CGPoint(x: x + width * item.boundingBox.midX, y: y + height * (1 - item.boundingBox.midY)))
     }
+    if let header = controls.first(where: { ["add email account", "添加邮箱账号"].contains($0.0.lowercased()) }) {
+        // The 0.4.7 provider dialog is centered, 540 points wide. Its X is 31 points from the edge.
+        click(CGPoint(x: x + width / 2 + 270 - 31, y: header.1.y))
+        print("Clicked the close button in the visible 0.4.7 account setup header.")
+        Thread.sleep(forTimeInterval: 0.8)
+        pressKey(53) // Skip the tour that follows setup.
+        return []
+    }
+    return controls
 }
 
 func click(_ point: CGPoint) {
