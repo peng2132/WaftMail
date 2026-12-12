@@ -31,7 +31,7 @@ jobs:
         run: |
           set -euo pipefail
           gh api "repos/$GITHUB_REPOSITORY/releases/latest" | jq -e '.tag_name=="v0.4.8" and (.draft or .prerelease | not)'
-          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/v0.4.8" --jq .sha)" = '22363b95c7c2b1c75ced0a954ff0bdc883fb2c52'
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/v0.4.8" --jq .sha)" = '069e1bebd5440324db22906fc2e917b09f1c4985'
           downloads="$RUNNER_TEMP/waft-public"
           inputs="$RUNNER_TEMP/waft-public-inputs"
           verified="$RUNNER_TEMP/waft-public-verified"
@@ -60,7 +60,7 @@ jobs:
           cmp "$verified/latest.json" "$RUNNER_TEMP/waft-latest.json"
           jq -e '.version=="0.4.8" and ([.history[].version]==["0.4.8","0.4.7","0.4.6","0.4.5"])
             and (.history[0].notes.zh.new|length)==2 and (.history[0].notes.en.improved|length)==3
-            and (.history[0].notes.zh.fixed|length)==4 and (.history[1].notes.en.fixed|length)==3
+            and (.history[0].notes.zh.fixed|length)==5 and (.history[1].notes.en.fixed|length)==3
             and (.notes|test("^- ")) and (.notes|test("###")|not)' "$RUNNER_TEMP/waft-latest.json"
           echo 'Verified five installers, all SHA-256 checksums and three updater signatures bound to v0.4.8.'
   windows:
