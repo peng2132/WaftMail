@@ -344,12 +344,19 @@ pub(crate) async fn deliver_smtp(
     }
     // Lettre dot-stuffs across chunks. Avoid another message-sized scratch
     // buffer and never treat a lost final reply as permission to resend.
-    match connection.message_iter(bytes.chunks(64 * 1024)).await {
-        Ok(resp) if resp.code().severity == Severity::PositiveCompletion => SendResponse {
-            outcome: SendOutcome::Sent,
-            message_id: None,
-            detail: format!("已投递 (SMTP {})", resp.code()),
-        },
+    let reply = connection.message_iter(bytes.chunks(64 * 1024)).await;
+    drop(bytes);
+    match reply {
+        Ok(resp) if resp.code().severity == Severity::PositiveCompletion => {
+            // DATA is already accepted. Close the SMTP session politely, but
+            // a lost QUIT reply cannot change the delivery outcome.
+            let _ = timeout(Duration::from_secs(1), connection.quit()).await;
+            SendResponse {
+                outcome: SendOutcome::Sent,
+                message_id: None,
+                detail: format!("已投递 (SMTP {})", resp.code()),
+            }
+        }
         Err(e) if e.is_transient() || e.is_permanent() => failed(e.to_string()),
         _ => SendResponse {
             outcome: SendOutcome::Uncertain,

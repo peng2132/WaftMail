@@ -1620,6 +1620,12 @@ async fn smtp_transaction(reply: &'static str, early: bool) -> (SendResponse, Ve
                     continue;
                 }
                 tx.write_all(reply.as_bytes()).await.unwrap();
+                if reply.starts_with("250 ") {
+                    let mut quit = String::new();
+                    rx.read_line(&mut quit).await.unwrap();
+                    assert_eq!(quit, "QUIT\r\n");
+                    // Close without sending 221. The accepted message must still be Sent.
+                }
                 break;
             } else if line.starts_with("EHLO") {
                 "250 localhost\r\n"
