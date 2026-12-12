@@ -438,6 +438,7 @@ function shareDetail(
 const DETAIL_CACHE_MAX = 12;
 const DETAIL_MESSAGE_BUDGET = 500;
 const detailCache = new Map<string, ThreadDetail>();
+let cacheGeneration = 0;
 
 function detailKey(id: string, spam: boolean) {
   return `${spam ? "spam" : "regular"}:${id}`;
@@ -466,6 +467,8 @@ function cacheDetail(detail: ThreadDetail | null | undefined) {
  * hidden, while keeping the currently open thread intact so reopening never flickers.
  */
 export function trimInactiveCaches(): void {
+  cacheGeneration++;
+  window.clearTimeout(prefetchTimer);
   const { selectedThreadId, activeDetail } = useWaftmailStore.getState();
   for (const [key, detail] of detailCache) {
     if (detail.summary.id !== selectedThreadId) {
@@ -532,6 +535,7 @@ let prefetchTimer: number | undefined;
 /** Warm the neighbours of the open thread so ↑/↓ navigation opens without a round trip. */
 function prefetchNeighbours(threads: ThreadSummary[], threadId: string, spam: boolean) {
   window.clearTimeout(prefetchTimer);
+  const generation = cacheGeneration;
   prefetchTimer = window.setTimeout(() => {
     const idx = threads.findIndex((t) => t.id === threadId);
     if (idx < 0) return;
@@ -540,7 +544,9 @@ function prefetchNeighbours(threads: ThreadSummary[], threadId: string, spam: bo
         detailCache.has(detailKey(neighbour.id, spam))) continue;
       void api
         .getThreadDetail(neighbour.id, spam)
-        .then(cacheDetail)
+        .then((detail) => {
+          if (generation === cacheGeneration) cacheDetail(detail);
+        })
         .catch(() => {});
     }
   }, 160);
@@ -647,6 +653,7 @@ async function refreshFolders(accountId: string | null) {
 
 async function refreshOpenThread(id: string, spam: boolean) {
   const request = ++detailVersion;
+  const generation = cacheGeneration;
   const detail = await api.getThreadDetail(id, spam);
   const state = useWaftmailStore.getState();
   if (request !== detailVersion || id !== state.selectedThreadId) return;
@@ -662,7 +669,7 @@ async function refreshOpenThread(id: string, spam: boolean) {
   const shared = shareDetail(state.activeDetail, detail);
   cacheDetail(shared);
   if (shared !== state.activeDetail) useWaftmailStore.setState({ activeDetail: shared });
-  prefetchNeighbours(state.threads, id, spam);
+  if (generation === cacheGeneration) prefetchNeighbours(state.threads, id, spam);
 }
 
 const REMOVING_ACTIONS: ThreadAction[] = [
@@ -993,6 +1000,7 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
   selectThread: async (threadId, todo, hit) => {
     if (threadId) perfMark("waft:thread-open");
     const request = ++detailVersion;
+    const generation = cacheGeneration;
     const scope = listScopeVersion;
     const spam = hit?.isSpam ?? (get().activeFolderRole === "spam");
     let matched: ThreadDetail | undefined;
@@ -1050,7 +1058,7 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
       return;
     }
     if (request !== detailVersion || threadId !== get().selectedThreadId) {
-      cacheDetail(detail);
+      if (generation === cacheGeneration) cacheDetail(detail);
       return;
     }
     if (!detail) {
@@ -1067,7 +1075,7 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
     if (shared !== get().activeDetail) set({ activeDetail: shared });
     const openingScope = listScopeVersion;
     if (accountChanged) void refreshFolders(hit!.accountId).catch((e) => toast.error(uiDiagnostic(e)));
-    if (!todo) prefetchNeighbours(get().threads, threadId, spam);
+    if (!todo && generation === cacheGeneration) prefetchNeighbours(get().threads, threadId, spam);
 
     if (detail?.summary.isUnread && get().settings.markReadOnOpen) {
       if (get().onlyUnread && detachedSelection?.id !== threadId) {

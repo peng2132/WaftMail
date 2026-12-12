@@ -159,6 +159,21 @@ for (const engine of availableEngines()) {
         await until(`${doc}.getElementById(${JSON.stringify(marker)}) !== null`);
       };
       const frame = "document.querySelector('iframe')";
+      await t.test("long mail expands and contracts with late images and text in both views", async () => {
+        await page.setViewport(1330, 850);
+        for (const view of ["reader", "flow"]) {
+          await openTemplate(view, '<p id="copy">Short</p><img id="late"><p id="ending">End</p>', "ending");
+          const fitsHeight = `${doc}.getElementById('ending').getBoundingClientRect().bottom <= ${frame}.clientHeight + 1`;
+          await until(`${frame}.clientHeight < 300 && ${fitsHeight}`);
+          const image = "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="80" height="1800"/>');
+          await read(`${doc}.getElementById('late').src = ${JSON.stringify(image)}; void 0`);
+          await until(`${frame}.clientHeight >= 1800 && ${fitsHeight}`);
+          await read(`${doc}.getElementById('copy').textContent = 'Longer text '.repeat(1200); void 0`);
+          await until(`${frame}.clientHeight >= 3000 && ${fitsHeight}`);
+          await read(`${doc}.getElementById('copy').textContent = 'Short'; ${doc}.getElementById('late').remove()`);
+          await until(`${frame}.clientHeight < 300 && ${fitsHeight}`);
+        }
+      });
       const fits = `(() => {
         const d = ${doc};
         const cell = d.getElementById("last-cell").getBoundingClientRect();
@@ -247,6 +262,13 @@ for (const engine of availableEngines()) {
         await page.pointer("down", point.x, point.y, "left", 1);
         await page.pointer("up", point.x, point.y, "left", 0);
         await until(`${doc}.scrollingElement.scrollLeft < 0 && ${fits}`);
+      });
+      await t.test("background trim keeps the current body and drops late history and prefetch results", async () => {
+        await read("void fixture.trimDuringReads().then(result => window.trimResult = result)");
+        await until("!!window.trimResult");
+        assert.deepEqual(await read("window.trimResult"), {
+          calls: ["active", "previous", "previous"], delivered: ["active", "previous"],
+        });
       });
     } finally {
       await browser.close();

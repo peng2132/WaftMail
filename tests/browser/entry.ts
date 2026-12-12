@@ -2,13 +2,14 @@
 // current code next to its plain path on the same synthetic input: the result must be the
 // same, and the fast path must actually have been taken.
 
+import DOMPurify from "dompurify";
 import {
   applyDarkLuminanceInversion,
   clearDarkHtmlCache,
   transformHtmlForDarkMode,
   transformHtmlForDarkModeCached,
 } from "@/lib/darkFormatter";
-import { sanitizeEmailHtml, sanitizeMessageHtml } from "@/lib/emailSanitizer";
+import { clearSanitizeCache, sanitizeEmailHtml, sanitizeMessageHtml } from "@/lib/emailSanitizer";
 import { translate, translateDiagnostic } from "@/i18n/catalog";
 import { DEFAULT_UI_LANGUAGE, UI_LANGUAGES, type UiLanguage } from "@/i18n/languages";
 import { cssMayUseHas } from "@/lib/ancestorMemo";
@@ -85,6 +86,21 @@ const sanitizeDirectly = (mail: SyntheticMail, switches: (typeof SWITCHES)[numbe
 
 function sanitizeSuite(): SuiteResult {
   return suite((check, notes) => {
+    const embedded = {
+      id: "full-document", textBody: "", attachments: [],
+      htmlBody: ' \n<!doctype html><html><head><title>Subject</title><meta name="color-scheme" content="dark"></head>' +
+        '<body><p>Tea &amp; coffee</p><input><div id="divRplyFwdMsg">From</div><p>Previous reply</p></body></html>',
+    };
+    const original = sanitizeMessageHtml(embedded, SWITCHES[0]);
+    check(original.declaresDarkScheme && original.hasQuotes && original.html ===
+      ' \n<p>Tea &amp; coffee</p><div class="waftmail-quote-block"><div id="divRplyFwdMsg">From</div><p>Previous reply</p></div>',
+      () => "full-document whitespace, body or reply history changed");
+    check(DOMPurify.removed.length === 0, () => "sanitizer diagnostics retained discarded mail nodes");
+    clearSanitizeCache();
+    const reopened = sanitizeMessageHtml(embedded, SWITCHES[0]);
+    check(reopened !== original && JSON.stringify(reopened) === JSON.stringify(original),
+      () => "retained message object kept its sanitized body after trimming or reopened differently");
+
     let hits = 0;
     let runs = 0;
     for (const [index, mail] of corpus.entries()) {
