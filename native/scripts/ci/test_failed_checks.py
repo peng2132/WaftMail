@@ -238,12 +238,17 @@ class RetryPlanTest(unittest.TestCase):
         artifact = dict(id=78, name="window-report", expired=False, created_at="2026-12-17T00:00:02Z",
                         workflow_run=dict(id=123, head_sha=SHA), digest="sha256:" + hashlib.sha256(data).hexdigest())
 
-        def read(**changes):
+        def read(ref="codex/gpui-acceptance-20261214", **changes):
             items = json.dumps({"artifacts": [artifact | changes]})
-            with patch.object(selector, "fetch", side_effect=[items, data]):
+            with (
+                patch.object(selector, "os", SimpleNamespace(environ={"GITHUB_REF_NAME": ref})),
+                patch.object(selector, "fetch", side_effect=[items, data]),
+            ):
                 return selector.report(123, "window-report", "window-report.json", source)
 
         self.assertEqual(read(), {"failed": [CASE]})
+        with self.assertRaisesRegex(SystemExit, "Wrong Apple window evidence"):
+            read(selector.APPLE_FIX)
         for changes in (dict(expired=True), dict(created_at="2026-12-17T00:00:00Z"),
                         dict(workflow_run=dict(id=123, head_sha=FIX)), dict(digest="sha256:bad")):
             with self.subTest(changes=changes), self.assertRaises(SystemExit):

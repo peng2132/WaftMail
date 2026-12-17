@@ -252,7 +252,17 @@ def check_main_parent(source, requested):
                 and source["head_branch"] == "main" and source["event"] == "push"
                 and source["path"] == ".github/workflows/ci.yml" and requested == {"windows@apple"},
                 "Only the original Apple window failures may be selected")
-        head = os.environ["GITHUB_SHA"]
+        # Only the fixture and its CI wiring changed. Test the original fix itself.
+        head = "9128668a380ca1362976791acf4dc75f0a9619b2"
+        controller = os.environ["GITHUB_SHA"]
+        require(commit_info(controller)[1] == [head], "Unexpected Apple selector parent")
+        files = subprocess.check_output([
+            "git", "diff", "--name-only", "--no-renames", "-z", head, controller,
+        ])
+        require(set(files.decode().rstrip("\0").split("\0")) == {
+            ".github/workflows/native.yml", "native/scripts/ci/failed-checks.py",
+            "native/scripts/ci/test_failed_checks.py",
+        }, "Expected only the Apple selector correction")
         tree, parents = commit_info(head)
         require(parents == [APPLE_BASE] and tree != commit_info(APPLE_BASE)[0],
                 "Expected a changed direct child of the exact failed main commit")
@@ -481,6 +491,7 @@ def plan():
                 and matrix[0]["cases"] == ["the_palette_opens_finds_and_runs_like_the_app",
                                           "the_reader_exports_prints_and_opens_files_as_the_app_does"],
                 "Expected exactly the two verified Apple window failures")
+        matrix[0]["fix_sha"] = "9128668a380ca1362976791acf4dc75f0a9619b2"
     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
         for label, rows in (("matrix", matrix), ("packages", packages)):
             if rows:

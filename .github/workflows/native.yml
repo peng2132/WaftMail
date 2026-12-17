@@ -30,7 +30,8 @@ jobs:
     name: Identify previously failed checks
     if: >-
       github.event_name == 'push' && (github.ref == 'refs/heads/codex/gpui-acceptance-20261214' ||
-      (github.ref == 'refs/heads/codex/gpui-apple-50063500404' && github.event.created == true && github.run_attempt == 1))
+      (github.ref == 'refs/heads/codex/gpui-apple-50063500404' && github.event.created == false && github.event.forced == false &&
+       github.event.before == '9128668a380ca1362976791acf4dc75f0a9619b2' && github.run_attempt == 1))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -112,6 +113,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ matrix.fix_sha || github.sha }}
       # Use the full window job's platform dependencies, but only start a
       # desktop session for a window retry.
       - name: Install Linux build and display dependencies
@@ -268,6 +270,10 @@ jobs:
           TARGETS: ${{ join(matrix.targets, ' ') }}
           WAFT_INTEL_MENU_ONLY: ${{ runner.environment == 'github-hosted' && matrix.runner == 'macos-26-intel' && '1' || '0' }}
         run: |
+          if [[ "$GITHUB_REF_NAME" == codex/gpui-apple-50063500404 ]]; then
+            [[ "$(git rev-parse HEAD)" == 9128668a380ca1362976791acf4dc75f0a9619b2 ]] || exit 1
+            echo 'Testing Apple fix 9128668, direct child of 7ad44cf.' >> "$GITHUB_STEP_SUMMARY"
+          fi
           read -ra cases <<< "$CASES"
           read -ra targets <<< "$TARGETS"
           (( ${#cases[@]} && ${#targets[@]} )) || exit 1
