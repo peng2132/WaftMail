@@ -7,7 +7,7 @@ name: Native client
 
 on:
   push:
-    branches: [codex/gpui-native-rewrite, codex/gpui-acceptance-20261214]
+    branches: [codex/gpui-native-rewrite, codex/gpui-acceptance-20261214, codex/gpui-apple-50063500404]
     paths:
       - "native/**"
       # waftmail-core compiles the desktop app's own sources in place, and the desktop job
@@ -28,7 +28,9 @@ concurrency:
 jobs:
   select:
     name: Identify previously failed checks
-    if: github.ref == 'refs/heads/codex/gpui-acceptance-20261214' && github.event_name == 'push'
+    if: >-
+      github.event_name == 'push' && (github.ref == 'refs/heads/codex/gpui-acceptance-20261214' ||
+      (github.ref == 'refs/heads/codex/gpui-apple-50063500404' && github.event.created == true && github.run_attempt == 1))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -342,7 +344,7 @@ jobs:
           [[ "$completed" == "${#targets[@]}" ]]
 
   native:
-    if: github.ref != 'refs/heads/codex/gpui-acceptance-20261214' || github.event_name != 'push'
+    if: github.ref != 'refs/heads/codex/gpui-apple-50063500404' && (github.ref != 'refs/heads/codex/gpui-acceptance-20261214' || github.event_name != 'push')
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.timeout || 150 }}
@@ -853,7 +855,7 @@ jobs:
   # The setup is ci.yml's: the frontend build for dist/ (tauri::generate_context! embeds it),
   # and the same isolated credential stores for the tests that need one.
   desktop:
-    if: github.ref != 'refs/heads/codex/gpui-acceptance-20261214' || github.event_name != 'push'
+    if: github.ref != 'refs/heads/codex/gpui-apple-50063500404' && (github.ref != 'refs/heads/codex/gpui-acceptance-20261214' || github.event_name != 'push')
     name: Desktop Rust tests (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 75
@@ -965,7 +967,7 @@ jobs:
   # (macOS), not notarized, and carry no updater signatures (package.sh without the APPLE_* and
   # TAURI_SIGNING_* variables). Signing stays with release.yml and its release environments.
   package:
-    if: github.ref != 'refs/heads/codex/gpui-acceptance-20261214' || github.event_name != 'push'
+    if: github.ref != 'refs/heads/codex/gpui-apple-50063500404' && (github.ref != 'refs/heads/codex/gpui-acceptance-20261214' || github.event_name != 'push')
     name: Package (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.timeout || 120 }}
@@ -1266,7 +1268,7 @@ jobs:
   summary:
     name: All jobs
     needs: [native, desktop, package]
-    if: always() && (github.ref != 'refs/heads/codex/gpui-acceptance-20261214' || github.event_name != 'push')
+    if: always() && (github.ref != 'refs/heads/codex/gpui-apple-50063500404' && (github.ref != 'refs/heads/codex/gpui-acceptance-20261214' || github.event_name != 'push'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

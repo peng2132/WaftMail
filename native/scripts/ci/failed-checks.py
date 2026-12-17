@@ -54,6 +54,10 @@ def report(run, artifact, filename, job):
     items = json.loads(fetch(f"runs/{run}/artifacts?name={artifact}"))["artifacts"]
     require(len(items) == 1 and items[0]["name"] == artifact and not items[0]["expired"],
             f"Missing report {artifact}")
+    if os.environ.get("GITHUB_REF_NAME") == APPLE_FIX:
+        require(job["id"] == 154340142343 and items[0]["id"] == 17125201848
+                and items[0]["digest"] == "sha256:846af5357e02262a26b1ccf0476d6a47f3442ae83c067fa59d3dd359db59ef4c",
+                "Wrong Apple window evidence")
     origin = items[0]["workflow_run"]
     require(origin["id"] == run and origin["head_sha"] == job["head_sha"]
             and items[0]["created_at"] >= job["started_at"], "Stale or unrelated report")
@@ -238,7 +242,27 @@ def selector_only(head):
     return bool(paths and paths <= SELECTOR_FILES)
 
 
+APPLE_FIX = "codex/gpui-apple-50063500404"
+APPLE_BASE = "7ad44cf24acf052af7dc90267fad6fb7331dc9d7"
+
+
 def check_main_parent(source, requested):
+    if os.environ["GITHUB_REF_NAME"] == APPLE_FIX:
+        require(source["id"] == 50063500404 and source["head_sha"] == APPLE_BASE
+                and source["head_branch"] == "main" and source["event"] == "push"
+                and source["path"] == ".github/workflows/ci.yml" and requested == {"windows@apple"},
+                "Only the original Apple window failures may be selected")
+        head = os.environ["GITHUB_SHA"]
+        tree, parents = commit_info(head)
+        require(parents == [APPLE_BASE] and tree != commit_info(APPLE_BASE)[0],
+                "Expected a changed direct child of the exact failed main commit")
+        changes = subprocess.check_output([
+            "git", "diff", "--raw", "--no-abbrev", "--no-renames", "--diff-filter=M",
+            APPLE_BASE, head, "--", "src-tauri/src/db/mod.rs",
+        ])
+        require(any(old != new for _, _, old, new, _, _ in map(bytes.split, changes.splitlines())),
+                "Missing the archive undo correction")
+        return
     require(os.environ["GITHUB_REF_NAME"] == "codex/gpui-acceptance-20261214"
             and requested and all(item.partition("@")[0] != "fixed" for item in requested)
             and source["event"] == "push" and source["head_branch"] == "main",
@@ -346,6 +370,11 @@ def plan():
     if "GPUI-Gaps:" in message:
         return outstanding(message)
     run, requested = request(message)
+    if os.environ["GITHUB_REF_NAME"] == APPLE_FIX:
+        require(os.environ["GITHUB_REPOSITORY"] == "peng2132/WaftMail"
+                and os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_RUN_ATTEMPT"] == "1"
+                and run == 50063500404 and requested == {"windows@apple"},
+                "Invalid one-time Apple verification")
     pr_run = required_pr_run()
     if pr_run is not None:
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
@@ -370,6 +399,8 @@ def plan():
             and (source.get("head_repository") or {}).get("full_name") == os.environ["GITHUB_REPOSITORY"],
             "Unrelated source run")
     main_retry = source["path"] == ".github/workflows/ci.yml"
+    if os.environ["GITHUB_REF_NAME"] == APPLE_FIX:
+        require(main_retry, "Source must be main CI")
     require(main_retry or requested != {"mail-ui@apple"}, "Mail UI requires a main CI push")
     require(not main_retry or requested != {"mail-tap@apple"}, "TAP requires a targeted run")
     if main_retry:
@@ -443,6 +474,13 @@ def plan():
                            unit=bool(units), units=units, fixed="fixed" in todo,
                            reader=bool(readers), reader_targets=readers))
     require((matrix or packages) and requested <= selected, "No matching prior failures. Refusing an unverified retry.")
+    if os.environ["GITHUB_REF_NAME"] == APPLE_FIX:
+        require(len(matrix) == 1 and not packages and selected == {"windows@apple"}
+                and matrix[0]["target"] == "aarch64-apple-darwin"
+                and matrix[0]["targets"] == ["palette_e2e", "reader_export_e2e"]
+                and matrix[0]["cases"] == ["the_palette_opens_finds_and_runs_like_the_app",
+                                          "the_reader_exports_prints_and_opens_files_as_the_app_does"],
+                "Expected exactly the two verified Apple window failures")
     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
         for label, rows in (("matrix", matrix), ("packages", packages)):
             if rows:
