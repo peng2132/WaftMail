@@ -4,6 +4,8 @@
 import AppKit
 import ApplicationServices
 
+setvbuf(stdout, nil, _IOLBF, 0)
+
 func stop(_ code: String) -> Never {
     print("proof post_release=" + code)
     exit(1)
@@ -90,6 +92,63 @@ while scan().buttons.count < 3 {
 }
 print("proof post_release=window_ready buttons=\(scan().buttons.count)")
 
+// A fresh profile starts with the welcome, offers to add a mailbox, then tours the sample
+// mail. Pass them as a newcomer does, so the sidebar, where the update card is, is in front.
+let intro = ["Get started", "开始使用", "開始使用"]
+let closeSetup = ["Close account setup", "关闭添加邮箱"]
+let skipTour = ["Skip tour", "跳过引导", "跳過引導"]
+let addAccount = ["Add account", "添加邮箱", "新增信箱"]
+func only(_ buttons: [(AXUIElement, [String])], _ labels: [String]) -> AXUIElement? {
+    let found = buttons.filter { b in b.1.contains(where: { labels.contains($0) }) && enabled(b.0) }
+    return found.count == 1 ? found[0].0 : nil
+}
+var done: [String] = []
+var calm: Date?
+var introSeen: Date?
+let firstRunEnd = Date().addingTimeInterval(180)
+firstRun: while true {
+    guard Date() < firstRunEnd else { stop("first_run_" + done.joined(separator: "_")) }
+    guard !app.isTerminated else { stop("terminated_in_first_run") }
+    let buttons = scan().buttons
+    if let button = only(buttons, intro) {
+        // The welcome ignores presses until it has focused its button.
+        introSeen = introSeen ?? Date()
+        let focused = (attribute(button, "AXFocused") as? Bool == true)
+            || (attribute(root, "AXFocusedUIElement").map { CFEqual($0, button) } ?? false)
+        if focused || Date().timeIntervalSince(introSeen!) > 24 {
+            press(button, "intro")
+            done.append("intro")
+            print("proof post_release=first_run_intro focused=\(focused ? 1 : 0)")
+            introSeen = nil
+            Thread.sleep(forTimeInterval: 1)
+        }
+        calm = nil
+    } else if let button = only(buttons, closeSetup) {
+        Thread.sleep(forTimeInterval: 0.35)
+        press(button, "close_setup")
+        done.append("setup")
+        print("proof post_release=first_run_setup")
+        calm = nil
+    } else if let button = only(buttons, skipTour) {
+        Thread.sleep(forTimeInterval: 0.35)
+        press(button, "skip_tour")
+        done.append("tour")
+        print("proof post_release=first_run_tour")
+        calm = nil
+    } else if only(buttons, addAccount) != nil {
+        calm = calm ?? Date()
+        // The tour starts once the sample mail is in front; give it time to appear.
+        if done.contains("tour") || Date().timeIntervalSince(calm!) > 20 {
+            print("proof post_release=mailbox_in_front first_run=\(done.joined(separator: ",")) "
+                  + "buttons=\(buttons.count)")
+            break firstRun
+        }
+    } else {
+        calm = nil
+    }
+    Thread.sleep(forTimeInterval: 0.5)
+}
+
 if !positive {
     // The public Latest is the running version: no offer may appear (the first check runs 5 s in).
     let end = Date().addingTimeInterval(75)
@@ -97,7 +156,7 @@ if !positive {
         let (buttons, texts) = scan()
         let names = buttons.flatMap { $0.1 } + texts
         if names.contains(where: { n in restart.contains(n) || downloading.contains(n) || failed.contains(n)
-                                       || n.hasSuffix(" is available") || n.hasPrefix("发现新版 Waft") }) {
+                                       || (n.hasPrefix("Waft ") && n.hasSuffix(" is available")) || n.hasPrefix("发现新版 Waft") }) {
             stop("unexpected_offer")
         }
         Thread.sleep(forTimeInterval: 1)

@@ -31,6 +31,8 @@ OFFERED = [f"Waft {EXPECTED} is available", f"发现新版 Waft {EXPECTED}", f"�
 DOWNLOADING = ["Downloading update…", "正在下载更新…", "正在下載更新…"]
 FAILED = ["Try download again", "重新下载", "重新下載"]
 TEXT = "(b => b.textContent.replace(/\\s+/g, ' ').trim())"
+SKIP_TOUR = ["Skip tour", "跳过引导", "跳過引導", "Passer la visite", "Omitir la visita", "ガイドをスキップ"]
+CLOSE_SETUP = ["Close account setup", "关闭添加邮箱"]
 
 
 def buttons(where, labels, attribute=False):
@@ -64,6 +66,40 @@ def save_shot(browser, name):
         (OUT / f"{name}.png").write_bytes(base64.b64decode(data))
     except Exception:  # Evidence only.
         pass
+
+
+def first_run(browser):
+    """A fresh profile starts with the welcome, offers to add a mailbox, then tours the sample
+    mail. Pass them as a newcomer does, so the sidebar, where the update card is, is in front."""
+    steps = (("intro", "document.querySelector('.waftmail-intro-enter[data-state=shown]')"),
+             ("setup", buttons("[role=dialog] button", CLOSE_SETUP, attribute=True) + "[0]"),
+             ("tour", buttons("[data-tour-card] button", SKIP_TOUR) + "[0]"))
+    clear = ("!!document.querySelector('[data-tour=add-account]') && !document.querySelector('.waftmail-intro-enter')"
+             " && !document.querySelector('[data-tour-card]') && !document.querySelector('[role=dialog]')")
+    done, calm = [], None
+    end = time.monotonic() + 180
+    while time.monotonic() < end:
+        for name, expression in steps:
+            node = browser.inspect(expression)
+            if node:
+                time.sleep(0.35)
+                browser.control = "first_run_" + name
+                browser.perform(node, "click", {})
+                done.append(name)
+                print(f"proof post_release=first_run_{name}", flush=True)
+                calm = None
+                break
+        else:
+            if browser.inspect(clear):
+                calm = calm or time.monotonic()
+                # The tour starts once the sample mail is in front; give it time to appear.
+                if "tour" in done or time.monotonic() - calm > 20:
+                    print("proof post_release=mailbox_in_front first_run=" + ",".join(done), flush=True)
+                    return
+            else:
+                calm = None
+        time.sleep(0.5)
+    raise StageError("first_run_" + "_".join(done))
 
 
 def offer(browser):
@@ -104,6 +140,7 @@ def main():
         try:
             with attached(port, proc) as browser:
                 until(lambda: browser.inspect("document.querySelectorAll('button').length >= 3"), "no_window", 60)
+                first_run(browser)
                 if MODE == "negative":
                     end = time.monotonic() + 75
                     while time.monotonic() < end:
