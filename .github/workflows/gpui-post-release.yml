@@ -1,0 +1,130 @@
+name: Released client finds the public update
+# After publication: the unmodified 0.4.8, installed from its published packages on disposable
+# runners, checks the public Latest on its own, downloads, installs and restarts into it.
+# With "expected": "0.4.8" (before publication) it must find no update.
+# No release environment, signing keys, publishing rights or uploads of installers.
+on:
+  push:
+    branches: [codex/gpui-post-release]
+    paths: [.github/post-release.json]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gpui-post-release
+
+jobs:
+  manifest:
+    name: Public manifest and the 0.4.8 updater hook
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      expected: ${{ steps.manifest.outputs.expected }}
+      mode: ${{ steps.manifest.outputs.mode }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - id: manifest
+        env:
+          WAFT_UPDATER_PUBLIC_KEY: ${{ vars.WAFT_UPDATER_PUBLIC_KEY }}
+        run: python3 -IB .github/scripts/upgrade-acceptance/post_release_manifest.py
+
+  mac:
+    name: ${{ matrix.name }}
+    needs: manifest
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS (Apple silicon)
+            runner: macos-26
+            old: Waft.app.tar.gz
+            digest: f9794a311281a5425d47d06ef704dbf2e803447a139b28f5a37fb4fcf92e77e6
+          - name: macOS (Intel)
+            runner: macos-26-intel
+            old: Waft_x64.app.tar.gz
+            digest: 9b70fc8ded51a9f48052832ac7ad49c58d24c75cbfa4a623b797243210d643d4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install the unmodified published 0.4.8
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OLD: ${{ matrix.old }}
+          DIGEST: ${{ matrix.digest }}
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/previous" "$RUNNER_TEMP/Waft Install"
+          cd "$RUNNER_TEMP/previous"
+          gh release download v0.4.8 --repo peng2132/WaftMail -p "$OLD" -p SHA256SUMS.txt
+          echo "$DIGEST  $OLD" | shasum -a 256 -c -
+          echo "e5b4e691353d7f950513ce9906700389ff672afeab209d5d30792b49f99661a9  SHA256SUMS.txt" | shasum -a 256 -c -
+          awk -v a="$OLD" '$2 == a || $2 == ("*" a) { print; n++ } END { exit n!=1 }' SHA256SUMS.txt | shasum -a 256 -c -
+          tar -xzf "$OLD" -C "$RUNNER_TEMP/Waft Install"
+          codesign --verify --strict --deep "$RUNNER_TEMP/Waft Install/Waft.app"
+      - name: Let 0.4.8 find, install and restart into the public Latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED: ${{ needs.manifest.outputs.expected }}
+          MODE: ${{ needs.manifest.outputs.mode }}
+          ARCHIVE: ${{ matrix.old }}
+        run: python3 -IB .github/scripts/upgrade-acceptance/post_release_mac.py
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: post-release-${{ matrix.runner }}
+          path: ${{ runner.temp }}/post-release/*.png
+          if-no-files-found: ignore
+          retention-days: 14
+
+  windows:
+    name: Windows (x64)
+    needs: manifest
+    runs-on: windows-2025
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Download the unmodified published 0.4.8 installer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python -m pip install --only-binary=:all: psutil==7.0.0 websockets==15.0.1
+          mkdir "$RUNNER_TEMP/previous"
+          cd "$RUNNER_TEMP/previous"
+          old=Waft_0.4.8_x64-setup.exe
+          gh release download v0.4.8 --repo peng2132/WaftMail -p "$old" -p SHA256SUMS.txt
+          echo "49131ea507537d82a12374ae91e6d266fb8a1c2b3d76101f2dc30885a15aef64  $old" | sha256sum -c -
+          echo "e5b4e691353d7f950513ce9906700389ff672afeab209d5d30792b49f99661a9  SHA256SUMS.txt" | sha256sum -c -
+          awk -v a="$old" '$2 == a || $2 == ("*" a) { print; n++ } END { exit n!=1 }' SHA256SUMS.txt | sha256sum -c -
+      - name: Let 0.4.8 find, install and restart into the public Latest
+        env:
+          EXPECTED: ${{ needs.manifest.outputs.expected }}
+          MODE: ${{ needs.manifest.outputs.mode }}
+        run: python -IB .github/scripts/upgrade-acceptance/post_release_windows.py
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: post-release-windows
+          path: ${{ runner.temp }}/post-release/*.png
+          if-no-files-found: ignore
+          retention-days: 14
