@@ -79,7 +79,7 @@ def main():
                 print(f"proof post_release_manifest=signed target={target} key=0.4.8", flush=True)
             path = folder / "latest.json"
             path.write_text(json.dumps(manifest), "utf-8")
-            subprocess.run(["node", str(HERE / "old_update_contract.mjs"), str(path)], check=True)
+            subprocess.run(["node", str(HERE / "old_update_contract.mjs"), str(path), expected], check=True)
             print("proof post_release_manifest=old_hook_accepts", flush=True)
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
         print(f"expected={expected}", file=out)

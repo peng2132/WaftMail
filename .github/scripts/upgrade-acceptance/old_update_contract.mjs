@@ -12,10 +12,17 @@ const source = readFileSync(path);
 assert.equal(createHash("sha1").update("blob " + source.length + "\0").update(source).digest("hex"),
   "6696eef3e315ab2bc66a70e6099c3ac4e7a26143", "use the released v0.4.8 source");
 const manifest = JSON.parse(readFileSync(process.argv[2], "utf8"));
+// The version 0.4.8 is offered: 0.5.0, the first GPUI release, unless a later one is named.
+const offered = process.argv[3] ?? "0.5.0";
+assert.match(offered, /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/);
+// A manifest swapped to another version between the check and the restart.
+const changed = offered.replace(/[0-9]+$/, patch => String(Number(patch) + 1));
 const targets = ["darwin-aarch64", "darwin-x86_64", "windows-x86_64"];
-assert.equal(manifest.version, "0.5.0");
+assert.equal(manifest.version, offered);
 assert.deepEqual(Object.keys(manifest.platforms).sort(), targets);
-assert.ok(manifest.history[0].version === "0.5.0" && manifest.notes.includes("GPUI"));
+assert.ok(manifest.history[0].version === offered
+  && (offered !== "0.5.0" || manifest.notes.includes("GPUI"))
+  && manifest.history.some(entry => entry.version === "0.5.0"));
 
 let app;
 const mocks = {
@@ -76,7 +83,7 @@ async function fixture(target, scenario) {
       if (checks > 1) {
         if (scenario === "changed-url") entry.url += ".changed";
         if (scenario === "changed-signature") entry.signature += "A";
-        if (scenario === "changed-version") rawJson.version = "0.5.1";
+        if (scenario === "changed-version") rawJson.version = changed;
         if (scenario === "removed-platform") delete rawJson.platforms[target];
       }
       return {
@@ -124,7 +131,7 @@ async function fixture(target, scenario) {
   }
   const downloaded = render();
   assert.equal(downloaded.notice.phase, "ready");
-  assert.equal(downloaded.notice.version, "0.5.0");
+  assert.equal(downloaded.notice.version, offered);
   assert.equal(downloaded.notice.from, "0.4.8");
   assert.deepEqual(downloaded.notice.history, manifest.history);
   await downloaded.restartToUpdate();
