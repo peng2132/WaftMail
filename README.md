@@ -12,6 +12,12 @@
   <a href="#contributing">Contributing</a>
 </p>
 
+## Native GPUI desktop client
+
+Starting with [v0.5.0](https://github.com/peng2132/WaftMail/releases/tag/v0.5.0), the released desktop client has been rewritten in Rust with [GPUI](https://www.gpui.rs/). The inbox, message reader, compose window, settings, menus, and platform shell are drawn by the native client in [`native/`](native/).
+
+The clearest measured improvement is memory use. On the same Mac, using the same synthetic mailbox and continuously reading 1,000 messages, three runs gave a median total memory footprint of **231 MB** for the GPUI build versus **622 MB** for the Tauri build, about **63% lower** in that workload. Results vary with the computer and mail content.
+
 ## Everyday email
 
 - **Find a message** with local search across subjects and message bodies. Browse mail by account, folder, or conversation.
