@@ -165,6 +165,30 @@ for (const engine of availableEngines()) {
         mkdirSync(directory, { recursive: true });
         writeFileSync(join(directory, "search-spam-hit.png"), await page.screenshot());
       }
+
+      // A live click leaves spam and reveals the precise inbox letter, not its spam siblings.
+      await read("fixture.setSettingsOpen(true)");
+      await until("!!document.querySelector('[role=dialog]')");
+      await read("void fixture.notificationClick('regular', true)");
+      await delay(300);
+      assert.equal((await read("fixture.notificationState()")).target, "spam-hit");
+      assert.deepEqual((await read("fixture.searchState()")).reads, [["read", true, "spam-hit"]]);
+      await read("fixture.setSettingsOpen(false)");
+      await until("fixture.notificationState().target === 'regular'");
+      assert.deepEqual(await read("fixture.notificationState()"), {
+        account: "released-fixture", mode: "inbox", folder: "inbox", target: "regular",
+      });
+      await until(`!!document.querySelector('[data-message-id="regular"] iframe')`);
+      await read("void fixture.notificationClick('gone')");
+      await until("fixture.notices().some(([kind]) => kind === 'error')");
+      assert.equal((await read("fixture.notificationState()")).target, "regular");
+
+      // A click that rebuilt the page takes precedence over its restored selection.
+      await freshPage(view, { notificationTarget: {
+        accountId: "released-fixture", threadId: "42", messageId: "42",
+      } });
+      await until("fixture.state().opened === '42' && fixture.notificationState().target === '42'");
+      await until(`!!document.querySelector('[data-message-id="42"] iframe')`);
     } finally {
       await browser.close();
     }

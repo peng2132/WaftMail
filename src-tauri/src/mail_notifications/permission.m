@@ -19,7 +19,7 @@ API_AVAILABLE(macos(10.14))
 }
 @end
 
-void waft_deliver_notification(const char *body, void (*complete)(const char *)) {
+void waft_deliver_notification(const char *title, const char *body, void (*complete)(const char *)) {
     if (@available(macOS 10.14, *)) {
         UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
         static WaftNotificationDelegate *delegate;
@@ -29,7 +29,7 @@ void waft_deliver_notification(const char *body, void (*complete)(const char *))
             center.delegate = delegate;
         });
         UNMutableNotificationContent *content = [UNMutableNotificationContent new];
-        content.title = @"Waft";
+        content.title = [NSString stringWithUTF8String:title];
         content.body = [NSString stringWithUTF8String:body];
         content.sound = UNNotificationSound.defaultSound;
         UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:NSUUID.UUID.UUIDString

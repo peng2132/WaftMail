@@ -904,17 +904,22 @@ fn new_settings_send_immediately_while_saved_undo_delays_are_retained() {
     let mut settings = db.get_settings().unwrap();
     assert_eq!(settings.send_delay_seconds, 0);
     assert!(settings.new_mail_notifications);
+    assert!(settings.show_notification_details);
+    settings.show_notification_details = false;
     settings.send_delay_seconds = 10;
     settings.new_mail_notifications = false;
     db.save_settings(&settings).unwrap();
     let saved = db.get_settings().unwrap();
     assert_eq!(saved.send_delay_seconds, 10);
     assert!(!saved.new_mail_notifications);
+    assert!(!saved.show_notification_details);
     let mut legacy = serde_json::to_value(saved).unwrap();
+    legacy.as_object_mut().unwrap().remove("showNotificationDetails");
     legacy.as_object_mut().unwrap().remove("newMailNotifications");
     let restored: crate::models::AppSettings = serde_json::from_value(legacy).unwrap();
     assert_eq!(restored.send_delay_seconds, 10);
     assert!(restored.new_mail_notifications);
+    assert!(restored.show_notification_details);
 }
 
 #[path = "../../tests/native/notification_inbox.rs"]
@@ -975,8 +980,60 @@ fn incoming_notification_counts_only_new_unread_inbox_mail() {
     tracked.upsert_received_message(new.clone(), Some(201)).unwrap();
     tracked.upsert_received_message(new, Some(201)).unwrap();
     assert!(tracked.take_sync_changes().is_some());
-    assert_eq!(tracked.take_new_inbox_count(), 1);
+    let pending = tracked.take_new_inbox();
+    assert_eq!(pending.count, 1);
+    let preview = tracked.inbox_preview(pending.preview_id().unwrap()).unwrap().unwrap();
+    assert_eq!(preview.email, "sender@example.invalid");
+    assert_eq!(preview.subject, "new");
     assert_eq!(tracked.take_new_inbox_count(), 0);
+
+    // Notification order follows delivery, not the sender's Date or the batch order.
+    tracked.upsert_received_messages_batch(vec![
+        (input(16, 150, "latest"), Some(203)),
+        (input(15, 500, "earlier"), Some(202)),
+    ]).unwrap();
+    let pending = tracked.take_new_inbox();
+    assert_eq!(pending.count, 2);
+    assert_eq!(tracked.inbox_preview(pending.preview_id().unwrap()).unwrap().unwrap().subject, "latest");
+    assert_eq!(tracked.take_new_inbox().message_id(), None);
+}
+
+#[test]
+fn notification_details_use_the_receiving_account_and_respect_privacy() {
+    use crate::mail_notifications::content;
+    let db = Database::open_in_memory().unwrap();
+    let first = account(&db);
+    let mut work = db.get_account(&first).unwrap().unwrap();
+    work.id = "work".into();
+    work.display_name = "工作邮箱".into();
+    work.email = "work@example.com".into();
+    db.insert_account(&work).unwrap();
+    db.ensure_default_folders(&work.id).unwrap();
+    let tracked = db.clone().track_inbox_notifications(&work.id, Some(60_200));
+    let other = db.track_inbox_notifications(&first, Some(60_200));
+    let mut mail = source(&work.id, "work:inbox", 1, "meeting");
+    mail.from.name = "林夏".into();
+    mail.subject = "周五会议改到 15:00".into();
+    mail.snippet = "会议室不变，更新后的议程见附件。".into();
+    assert!(tracked.store_pop3_message("fixture", mail).unwrap());
+    let pending = tracked.take_new_inbox();
+    let count = pending.count;
+    let id = pending.preview_id();
+    let target = tracked.notification_target(pending.message_id().unwrap()).unwrap().unwrap();
+    assert_eq!(target.account_id, work.id);
+    assert_eq!(target.message_id, id.unwrap());
+    assert_eq!(tracked.get_thread_detail(&target.thread_id).unwrap().unwrap().messages[0].id, target.message_id);
+    assert!(other.notification_target(&target.message_id).unwrap().is_none());
+    let mut settings = AppSettings { language: "zh-CN".into(), ..Default::default() };
+    assert_eq!(content(&tracked, &settings, count, id), (
+        "工作邮箱 · work@example.com".into(),
+        "林夏：周五会议改到 15:00\n会议室不变，更新后的议程见附件。".into(),
+    ));
+    let generic = ("Waft".to_owned(), "你有新邮件。".to_owned());
+    assert_eq!(content(&other, &settings, count, id), generic);
+    assert_eq!(content(&tracked, &settings, count, None), generic);
+    settings.show_notification_details = false;
+    assert_eq!(content(&tracked, &settings, count, id), generic);
 }
 
 #[test]
@@ -1017,10 +1074,24 @@ fn a_new_sign_in_code_is_left_to_the_notch_and_a_sign_in_link_is_also_announced(
     );
     assert!(tracked.take_new_sign_in_mail().is_empty());
     // The code waits for the notch; the link and the ordinary letter are announced as usual.
-    assert_eq!(tracked.take_new_inbox_count(), 2);
+    let mixed = tracked.take_new_inbox();
+    assert_eq!(mixed.count, 2);
+    assert_eq!(mixed.preview_id().unwrap(), format!("{account}:sign-in:3"));
+    assert_eq!(mixed.message_id(), mixed.preview_id());
     // A code the notch could not show is announced after all.
-    tracked.announce_as_new_mail(1);
-    assert_eq!(tracked.take_new_inbox_count(), 1);
+    tracked.announce_as_new_mail(&mails[0]);
+    let code = tracked.take_new_inbox();
+    assert_eq!(code.count, 1);
+    assert_eq!(code.preview_id(), None);
+    assert_eq!(code.message_id(), Some(mails[0].message_id.as_str()));
+    let link_only = letter(6, "Sign in to Northwind", "",
+        r#"<a href="https://northwind.example/auth/verify?token=0123456789abcdef0123">Sign in to Northwind</a>"#);
+    tracked.upsert_received_message(link_only, Some(205)).unwrap();
+    let link = tracked.take_new_inbox();
+    assert_eq!(link.count, 1);
+    assert_eq!(link.preview_id(), None);
+    assert_eq!(link.message_id().unwrap(), format!("{account}:sign-in:6"));
+    assert_eq!(tracked.take_new_sign_in_mail().len(), 1);
     // Sent mail and mail that was already there never reach the notch.
     let mut sent = letter(4, "Your code", "Your verification code is 111222", "");
     sent.is_sent = true;

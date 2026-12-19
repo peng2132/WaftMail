@@ -21,6 +21,7 @@ const kept: string[] = [];
 let hidden = false;
 const reads: unknown[] = [];
 const listReads: number[] = [];
+let refreshOnNextNotification = false;
 
 export function refreshDeep(reorder: boolean) {
   const current = useWaftmailStore.getState();
@@ -46,6 +47,18 @@ export function searchState() {
   const s = useWaftmailStore.getState();
   const row = s.threads.find((t) => t.id === "mixed");
   return { folder: s.activeFolderRole, target: s.searchMessageId, reads, rowUnread: row?.isUnread };
+}
+
+export function notificationClick(messageId: string, refresh = false) {
+  refreshOnNextNotification = refresh;
+  return emit("waftmail://open-notification", {
+    accountId: account.id, threadId: "mixed", messageId,
+  });
+}
+
+export function notificationState() {
+  const s = useWaftmailStore.getState();
+  return { account: s.activeAccountId, mode: s.viewMode, folder: s.activeFolderRole, target: s.searchMessageId };
 }
 
 function letter(index: number): ThreadDetail {
@@ -109,6 +122,11 @@ export async function mount(handover: unknown = null, missed: unknown = null) {
       }));
       case "get_thread_detail": {
         const { threadId, spam } = args as { threadId: string; spam: boolean };
+        if (refreshOnNextNotification && threadId === "mixed" && !spam) {
+          refreshOnNextNotification = false;
+          // Sync refreshes the old selection before the click's lookup completes.
+          await useWaftmailStore.getState().refreshThreads();
+        }
         if (threadId !== "mixed") return letters.get(threadId) ?? null;
         const base = letter(0);
         return {

@@ -189,12 +189,62 @@ pub struct Database {
 const INBOX_NOTIFICATION_CURSOR: &str = "inbox_notification_round";
 
 struct NewInbox {
+    account_id: String,
     since: Option<i64>,
     started_at: i64,
-    count: std::sync::atomic::AtomicUsize,
+    pending: Mutex<PendingInbox>,
     /// New sign-in letters, for the notch. A letter with a code is not in `count` unless
     /// the notch hands it back; a letter with a link is in both.
     sign_in: Mutex<Vec<crate::sign_in::SignInMail>>,
+}
+
+struct InboxArrival {
+    date: i64,
+    id: String,
+}
+
+#[derive(Default)]
+pub(crate) struct PendingInbox {
+    pub count: usize,
+    // Keep only an ID until a background notification with details is actually needed.
+    latest: Option<InboxArrival>,
+    private: Option<InboxArrival>,
+}
+
+impl PendingInbox {
+    fn add(&mut self, mail: InboxArrival, private: bool) {
+        self.count += 1;
+        let slot = if private { &mut self.private } else { &mut self.latest };
+        if slot.as_ref().is_none_or(|last| mail.date >= last.date) {
+            *slot = Some(mail);
+        }
+    }
+
+    pub fn preview_id(&self) -> Option<&str> {
+        self.latest.as_ref().map(|mail| mail.id.as_str())
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn message_id(&self) -> Option<&str> {
+        self.latest.as_ref().or(self.private.as_ref()).map(|mail| mail.id.as_str())
+    }
+}
+
+/// Opaque local IDs only. Neither the toast's activation arguments nor logs carry mail content.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NotificationTarget {
+    pub account_id: String,
+    pub thread_id: String,
+    pub message_id: String,
+}
+
+pub(crate) struct InboxPreview {
+    pub display_name: String,
+    pub email: String,
+    pub from: Participant,
+    pub subject: String,
+    pub snippet: String,
 }
 
 /// Enough for any burst of sign-in mail. Codes beyond it are announced as ordinary mail.
@@ -390,7 +440,10 @@ impl Database {
             Ok(since) => {
                 // IMAP INTERNALDATE has one-second precision. Only first inserts count across the overlap.
                 let started_at = Utc::now().timestamp_millis().saturating_sub(1_000);
-                Some(Arc::new(NewInbox { since, started_at, count: 0.into(), sign_in: Mutex::default() }))
+                Some(Arc::new(NewInbox {
+                    account_id: account_id.to_owned(), since, started_at,
+                    pending: Mutex::default(), sign_in: Mutex::default(),
+                }))
             }
             Err(error) => {
                 tracing::warn!(%error, "could not read inbox notification checkpoint");
@@ -408,10 +461,45 @@ impl Database {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn take_new_inbox_count(&self) -> usize {
-        self.new_inbox.as_ref().map_or(0, |inbox| {
-            inbox.count.swap(0, std::sync::atomic::Ordering::Relaxed)
-        })
+        self.take_new_inbox().count
+    }
+
+    pub(crate) fn take_new_inbox(&self) -> PendingInbox {
+        let Some(inbox) = &self.new_inbox else { return PendingInbox::default() };
+        std::mem::take(&mut *inbox.pending.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn notification_target(&self, id: &str) -> Result<Option<NotificationTarget>, String> {
+        let Some(inbox) = &self.new_inbox else { return Ok(None) };
+        let conn = self.quick.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT account_id, thread_id, id FROM messages
+             WHERE id=?1 AND account_id=?2 AND is_spam=0 AND is_trash=0",
+            params![id, inbox.account_id],
+            |row| Ok(NotificationTarget {
+                account_id: row.get(0)?, thread_id: row.get(1)?, message_id: row.get(2)?,
+            }),
+        ).optional().map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn inbox_preview(&self, id: &str) -> Result<Option<InboxPreview>, String> {
+        let Some(inbox) = &self.new_inbox else { return Ok(None) };
+        let conn = self.quick.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT a.display_name, a.email, m.from_name, m.from_email, m.subject, m.snippet
+             FROM messages m JOIN accounts a ON a.id=m.account_id
+             WHERE m.id=?1 AND m.account_id=?2 AND m.in_inbox=1 AND m.is_unread=1
+               AND m.is_spam=0 AND m.is_trash=0 AND m.is_sent=0 AND m.is_draft=0 AND m.otp_code IS NULL",
+            params![id, inbox.account_id],
+            |row| Ok(InboxPreview {
+                display_name: row.get(0)?, email: row.get(1)?,
+                from: Participant { name: row.get(2)?, email: row.get(3)? },
+                subject: row.get(4)?, snippet: row.get(5)?,
+            }),
+        ).optional().map_err(|e| e.to_string())
     }
 
     /// Sign-in letters that arrived since the last look, for the notch.
@@ -422,30 +510,33 @@ impl Database {
     }
 
     /// Letters the notch did not show are announced like any other new mail.
-    pub(crate) fn announce_as_new_mail(&self, letters: usize) {
+    pub(crate) fn announce_as_new_mail(&self, mail: &crate::sign_in::SignInMail) {
         if let Some(inbox) = &self.new_inbox {
-            inbox.count.fetch_add(letters, std::sync::atomic::Ordering::Relaxed);
+            let arrival = InboxArrival { id: mail.message_id.clone(), date: mail.received_at };
+            inbox.pending.lock().unwrap_or_else(|e| e.into_inner()).add(arrival, true);
         }
     }
 
-    fn record_new_inbox(&self, date: Option<i64>, sign_in: Option<crate::sign_in::SignInMail>) {
-        if let (Some(inbox), Some(date)) = (&self.new_inbox, date) {
-            if inbox.since.is_some_and(|since| date >= since) {
-                let mut announced = true;
-                if let Some(mut mail) = sign_in {
-                    let mut waiting = inbox.sign_in.lock().unwrap_or_else(|e| e.into_inner());
-                    if waiting.len() < MAX_NEW_SIGN_IN_MAIL {
-                        // A code is announced by the notch alone.
-                        announced = mail.code.is_none();
-                        mail.received_at = date;
-                        waiting.push(mail);
-                    }
-                }
-                if announced {
-                    inbox.count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
+    fn record_new_inbox(
+        &self, arrival: Option<InboxArrival>, received_at: Option<i64>, sign_in: Option<crate::sign_in::SignInMail>,
+    ) {
+        let (Some(inbox), Some(mut arrival)) = (&self.new_inbox, arrival) else { return };
+        arrival.date = received_at.unwrap_or(arrival.date);
+        if !inbox.since.is_some_and(|since| arrival.date >= since) {
+            return;
+        }
+        // Never use a recognized sign-in code or link as a lock-screen preview.
+        let private = sign_in.is_some();
+        if let Some(mut mail) = sign_in {
+            let mut waiting = inbox.sign_in.lock().unwrap_or_else(|e| e.into_inner());
+            if waiting.len() < MAX_NEW_SIGN_IN_MAIL {
+                let code = mail.code.is_some();
+                mail.received_at = arrival.date;
+                waiting.push(mail);
+                if code { return; }
             }
         }
+        inbox.pending.lock().unwrap_or_else(|e| e.into_inner()).add(arrival, private);
     }
 
     pub(crate) fn take_sync_changes(&self) -> Option<SyncDataChange> {
@@ -1363,9 +1454,9 @@ impl Database {
         let sign_in = prepared.sign_in.take();
         let guard = self.conn.lock().map_err(|e| e.to_string())?;
         let conn = guard.unchecked_transaction().map_err(|e| e.to_string())?;
-        let (thread, previous_thread, new_inbox_date) = Self::write_message_prepared(&conn, prepared)?;
+        let (thread, previous_thread, arrival) = Self::write_message_prepared(&conn, prepared)?;
         conn.commit().map_err(|e| e.to_string())?;
-        self.record_new_inbox(new_inbox_date.map(|date| received_at.unwrap_or(date)), sign_in);
+        self.record_new_inbox(arrival, received_at, sign_in);
         self.record_sync_threads(std::iter::once(&thread).chain(previous_thread.as_ref()));
         Ok(thread)
     }
@@ -1382,7 +1473,7 @@ impl Database {
             prepared.push((PreparedMessageWrite::new(input)?, received_at));
         }
         let count = prepared.len();
-        let mut inbox_dates = Vec::new();
+        let mut arrivals = Vec::new();
         let mut changed_threads = Vec::with_capacity(count);
         {
             let guard = self.conn.lock().map_err(|e| e.to_string())?;
@@ -1390,10 +1481,10 @@ impl Database {
             let mut incoming = BTreeSet::new();
             for (mut item, received_at) in prepared {
                 let sign_in = item.sign_in.take();
-                let (thread, previous_thread, new_inbox_date) =
+                let (thread, previous_thread, arrival) =
                     Self::write_message_in_batch(&tx, item, Some(&mut incoming))?;
-                if let Some(date) = new_inbox_date {
-                    inbox_dates.push((received_at.unwrap_or(date), sign_in));
+                if let Some(mail) = arrival {
+                    arrivals.push((mail, received_at, sign_in));
                 }
                 changed_threads.push(thread);
                 if let Some(prev) = previous_thread {
@@ -1406,8 +1497,8 @@ impl Database {
             }
             tx.commit().map_err(|e| e.to_string())?;
         }
-        for (date, sign_in) in inbox_dates {
-            self.record_new_inbox(Some(date), sign_in);
+        for (mail, received_at, sign_in) in arrivals {
+            self.record_new_inbox(Some(mail), received_at, sign_in);
         }
         self.record_sync_threads(changed_threads.iter());
         Ok(count)
@@ -1458,9 +1549,9 @@ impl Database {
         ).map_err(|e| e.to_string())? == 0 {
             return Ok(false);
         }
-        let (thread, previous_thread, new_inbox_date) = Self::write_message_prepared(&tx, prepared)?;
+        let (thread, previous_thread, arrival) = Self::write_message_prepared(&tx, prepared)?;
         tx.commit().map_err(|e| e.to_string())?;
-        self.record_new_inbox(new_inbox_date.map(|_| Utc::now().timestamp_millis()), sign_in);
+        self.record_new_inbox(arrival, Some(Utc::now().timestamp_millis()), sign_in);
         self.record_sync_threads(std::iter::once(&thread).chain(previous_thread.as_ref()));
         Ok(true)
     }
@@ -1468,14 +1559,14 @@ impl Database {
     fn write_message(
         conn: &Connection,
         input: UpsertMessageInput,
-    ) -> Result<(String, Option<String>, Option<i64>), String> {
+    ) -> Result<(String, Option<String>, Option<InboxArrival>), String> {
         Self::write_message_prepared(conn, PreparedMessageWrite::new(input)?)
     }
 
     fn write_message_prepared(
         conn: &Connection,
         prepared: PreparedMessageWrite,
-    ) -> Result<(String, Option<String>, Option<i64>), String> {
+    ) -> Result<(String, Option<String>, Option<InboxArrival>), String> {
         Self::write_message_in_batch(conn, prepared, None)
     }
 
@@ -1483,7 +1574,7 @@ impl Database {
         conn: &Connection,
         prepared: PreparedMessageWrite,
         incoming: Option<&mut BTreeSet<String>>,
-    ) -> Result<(String, Option<String>, Option<i64>), String> {
+    ) -> Result<(String, Option<String>, Option<InboxArrival>), String> {
         let PreparedMessageWrite {
             mut input,
             otp_code,
@@ -2069,6 +2160,7 @@ impl Database {
                 store_analysis(conn, &verdict)?;
             }
         }
+        let arrival = new_inbox_date.map(|date| InboxArrival { date, id: message_id });
         // Fresh, unlabelled inbox additions only contribute to the final aggregate.
         // Keep updates, moves and label/archival transitions on the immediate path.
         if let Some(threads) = incoming {
@@ -2076,7 +2168,7 @@ impl Database {
                 && !input.is_trash && !input.is_spam && !input.is_sent && !input.is_draft
             {
                 threads.insert(thread_id.clone());
-                return Ok((thread_id, None, new_inbox_date));
+                return Ok((thread_id, None, arrival));
             }
             threads.remove(&thread_id);
         }
@@ -2090,7 +2182,7 @@ impl Database {
             recompute_thread_aggregates(conn, old, &[])?;
             triage::refresh_thread_triage(conn, old)?;
         }
-        Ok((thread_id, previous_thread, new_inbox_date))
+        Ok((thread_id, previous_thread, arrival))
     }
 
     pub fn save_local_draft(

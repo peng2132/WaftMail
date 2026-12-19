@@ -1302,6 +1302,14 @@ export function SettingsModal({ updater }: { updater: DesktopUpdater }) {
                             checked={settings.newMailNotifications}
                             onChange={(v) => void updateSettings({ newMailNotifications: v })}
                           />
+                          {settings.newMailNotifications && (
+                            <SettingsToggleRow
+                              title={uiText("显示新邮件详情")}
+                              description={uiText("显示收件邮箱、发件人、主题和摘要，锁屏时也可能可见")}
+                              checked={settings.showNotificationDetails}
+                              onChange={(v) => void updateSettings({ showNotificationDetails: v })}
+                            />
+                          )}
                           <NotificationPermissionRow />
                           {USES_DOCK && isTauri() && (
                             <SettingsToggleRow

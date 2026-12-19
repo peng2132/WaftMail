@@ -19,6 +19,7 @@ use tauri::{
     WebviewWindowBuilder,
 };
 
+use crate::db::NotificationTarget;
 use crate::tray::MAIN_WINDOW;
 
 /// How long the window stays hidden before its page may be released. Long enough that
@@ -64,6 +65,7 @@ struct Frame {
 /// What a page that was not there did not hear. A page built after a release (or after a
 /// background start) asks for it; until it has, send results are kept rather than sent to
 /// a page that may not be listening yet.
+#[derive(Default)]
 struct Missed {
     listening: bool,
     /// How sends ended while no page was listening.
@@ -72,6 +74,7 @@ struct Missed {
     statuses: HashMap<String, Value>,
     /// A new message was asked for (from the menu bar) while no page was listening.
     compose: bool,
+    notification_target: Option<NotificationTarget>,
 }
 
 /// Handed to the page that asks what it missed.
@@ -83,6 +86,7 @@ pub struct MissedEvents {
     sync_statuses: Vec<Value>,
     /// Start a new message once the page is ready.
     compose_requested: bool,
+    notification_target: Option<NotificationTarget>,
 }
 
 /// More unseen results than this and the oldest are dropped.
@@ -115,12 +119,21 @@ impl Missed {
         self.listening
     }
 
+    #[cfg(any(windows, test))]
+    fn hears_notification(&mut self, target: &NotificationTarget) -> bool {
+        if !self.listening {
+            self.notification_target = Some(target.clone());
+        }
+        self.listening
+    }
+
     fn take(&mut self) -> MissedEvents {
         let late = !std::mem::replace(&mut self.listening, true);
         MissedEvents {
             deliveries: std::mem::take(&mut self.results),
             sync_statuses: if late { self.statuses.values().cloned().collect() } else { Vec::new() },
             compose_requested: std::mem::take(&mut self.compose),
+            notification_target: self.notification_target.take(),
         }
     }
 }
@@ -168,9 +181,7 @@ impl MainWindow {
             // A window built at startup hears everything, as it always has.
             missed: Mutex::new(Missed {
                 listening: true,
-                results: Vec::new(),
-                statuses: HashMap::new(),
-                compose: false,
+                ..Default::default()
             }),
         }
     }
@@ -448,6 +459,18 @@ pub fn request_compose<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn open_notification(app: &AppHandle, target: Option<NotificationTarget>) {
+    // Showing the window first cancels a pending release, or starts rebuilding the page.
+    crate::tray::show_main(app);
+    let Some(target) = target else { return };
+    let state = app.state::<MainWindow>();
+    let listening = state.missed.lock().is_ok_and(|mut missed| missed.hears_notification(&target));
+    if listening && app.emit_to(MAIN_WINDOW, "waftmail://open-notification", target).is_err() {
+        tracing::warn!("could not open the selected mail notification");
+    }
+}
+
 /// Tells the main page how a send ended. With no page there, the result waits for the
 /// next one, which shows it as the hidden page would have on coming back.
 pub fn announce_delivery<R: Runtime>(app: &AppHandle<R>, result: &crate::models::SendResponse) {
@@ -535,8 +558,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn notification_click_waits_for_the_rebuilt_window_and_is_consumed_once() {
+        let mut missed = Missed::default();
+        let target = NotificationTarget {
+            account_id: "work".into(), thread_id: "meeting".into(), message_id: "latest".into(),
+        };
+        assert!(!missed.hears_notification(&target));
+        assert_eq!(missed.take().notification_target.as_ref(), Some(&target));
+        assert!(missed.hears_notification(&target));
+        assert!(missed.take().notification_target.is_none());
+    }
+
+    #[test]
     fn send_results_wait_for_a_page_that_is_listening() {
-        let mut missed = Missed { listening: true, results: Vec::new(), statuses: HashMap::new(), compose: false };
+        let mut missed = Missed { listening: true, ..Default::default() };
         assert!(missed.hears(|| unreachable!("a listening page is told directly")));
         missed.statuses.insert("a".into(), Value::from("error"));
         // The page that was there from the start heard the status itself.
@@ -560,7 +595,7 @@ mod tests {
 
     #[test]
     fn a_new_message_asked_for_with_no_page_waits_for_the_next_one_and_is_started_once() {
-        let mut missed = Missed { listening: true, results: Vec::new(), statuses: HashMap::new(), compose: false };
+        let mut missed = Missed { listening: true, ..Default::default() };
         assert!(missed.hears_compose(), "a listening page is asked directly");
         assert!(!missed.take().compose_requested);
 

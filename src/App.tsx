@@ -51,7 +51,7 @@ import { whatHoldsPage, restoredShowCompletedTodos } from "@/lib/releasedView";
 import { readPagePlaces, pageHasOverlay, pageHasTypedText, pageIsWorking } from "@/lib/pageAtRest";
 import { EASE_APPLE } from "@/lib/motion";
 import { cn } from "@/lib/cn";
-import type { SendResponse, SyncDataChange } from "@/types/mail";
+import type { NotificationTarget, SendResponse, SyncDataChange } from "@/types/mail";
 
 export function App() {
   useUiLanguage();
@@ -76,6 +76,7 @@ export function App() {
   const [moveLoaded, setMoveLoaded] = useState(false);
   const [addAccountLoaded, setAddAccountLoaded] = useState(false);
   const [tourLoaded, setTourLoaded] = useState(() => tourActive);
+  const [notificationTarget, setNotificationTarget] = useState<NotificationTarget | null>(null);
   const [showCompletedTodos, setShowCompletedTodos] = useState(restoredShowCompletedTodos);
   const extractMessageTodos = useCallback(async (accountId: string, messageId: string) => {
     const store = useWaftmailStore.getState();
@@ -109,6 +110,17 @@ export function App() {
 
   useHotkeys(updater.installing);
   useEffect(installDesktopContextMenu, []);
+
+  // Do not discard an edit or mark mail read behind a modal. The newest click wins.
+  const readerBlocked = settingsOpen || addAccountOpen || moveOpen || tourActive || updater.installing;
+  useEffect(() => {
+    if (!notificationTarget || readerBlocked) return;
+    const { threadId, accountId, messageId } = notificationTarget;
+    setNotificationTarget(null);
+    void useWaftmailStore.getState().selectThread(threadId, undefined, {
+      accountId, messageId, isSpam: false, fromNotification: true,
+    }).catch((e) => toast.error(uiDiagnostic(e)));
+  }, [notificationTarget, readerBlocked]);
 
   useEffect(() => {
     if (settingsOpen) setSettingsLoaded(true);
@@ -153,9 +165,21 @@ export function App() {
     // or Waft started in the background): how sends ended, and where each account's sync
     // stands. Asked for only once this page is listening; from then on it hears them itself.
     const composeRequested = onComposeRequested(composeAsked);
-    void Promise.all([delivery, syncListening, composeRequested])
-      .then(() => api.takeMissedEvents())
+    const openNotification = (target: NotificationTarget) => {
+      if (![target?.accountId, target?.threadId, target?.messageId].every((id) => typeof id === "string" && id)) return;
+      void booted.then((ready) => {
+        if (ready && !stopped) setNotificationTarget(target);
+      });
+    };
+    let liveClick = false;
+    const notification = api.onOpenNotification((target) => {
+      liveClick = true;
+      openNotification(target);
+    });
+    void Promise.all([delivery, syncListening, composeRequested, notification])
+      .then(() => stopped ? null : api.takeMissedEvents())
       .then((missed) => {
+        if (!liveClick && missed?.notificationTarget) openNotification(missed.notificationTarget);
         const deliveries = Array.isArray(missed?.deliveries) ? missed.deliveries : [];
         for (const result of deliveries) {
           if (typeof result?.outcome === "string" && typeof result.detail === "string") showDelivery(result);
@@ -294,6 +318,7 @@ export function App() {
       void composeFinished.then((off) => off());
       void settingsRequested.then((off) => off());
       void composeRequested.then((off) => off());
+      void notification.then((off) => off()).catch(() => {});
       void accountSyncChanged.then((off) => off()).catch(() => {});
       document.removeEventListener("visibilitychange", onVisibilityChange);
       window.clearTimeout(trimTimer);

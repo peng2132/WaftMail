@@ -237,6 +237,16 @@ test("community feedback in the full desktop UI", async (t) => {
     await run("openGeneral");
     await until("document.querySelector('[role=dialog]')?.innerText.includes('系统已关闭 Waft 的通知')");
     await screenshot("system-notifications-denied-narrow");
+    assert.equal(await read("community.state().settings.showNotificationDetails"), true);
+    await run("toggle", "显示新邮件详情");
+    await until("community.state().settings.showNotificationDetails === false");
+    await run("toggle", "新邮件通知");
+    await until("!document.querySelector('[role=dialog]').innerText.includes('显示新邮件详情')");
+    await run("toggle", "新邮件通知");
+    await until("document.querySelector('[role=dialog]').innerText.includes('显示新邮件详情')");
+    assert.equal(await read("community.state().settings.showNotificationDetails"), false);
+    await run("toggle", "显示新邮件详情");
+    await until("community.state().settings.showNotificationDetails === true");
     await run("click", "打开系统通知设置", "[role=dialog]");
     await run("returnFromNotificationSettings", "noSound");
     await until("document.body.innerText.includes('系统已关闭通知声音')");

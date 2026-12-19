@@ -71,6 +71,8 @@ async fn run(app: &AppHandle, dir: &Path) {
     db.ensure_default_folders(&account.id).unwrap();
     let mut settings = db.get_settings().unwrap();
     settings.language = "en".into();
+    // The native OCR probe checks the fixed, privacy-preserving notification.
+    settings.show_notification_details = false;
     db.save_settings(&settings).unwrap();
     window.minimize().unwrap();
     for _ in 0..80 {

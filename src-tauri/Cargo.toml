@@ -83,7 +83,7 @@ flate2 = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications", "Win32_UI_Shell"] }
-notify-rust = "4"
+tauri-winrt-notification = "0.8.1"
 dirs = "7"
 tempfile = "3"
 rustls-platform-verifier = "0.7.1"

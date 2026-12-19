@@ -120,7 +120,8 @@ interface WaftmailState {
   bootstrap: () => Promise<void>;
   refreshAll: (changes?: SyncDataChange[]) => Promise<void>;
   refreshThreads: (changes?: SyncDataChange[]) => Promise<void>;
-  selectThread: (threadId: string | null, todo?: TodoSelection, hit?: SearchResultItem) => Promise<void>;
+  selectThread: (threadId: string | null, todo?: TodoSelection,
+    hit?: Pick<SearchResultItem, "accountId" | "messageId" | "isSpam"> & { fromNotification?: boolean }) => Promise<void>;
   selectFolder: (role: string, folderId?: string | null) => Promise<void>;
   selectAccount: (accountId: string | null) => Promise<void>;
   setViewMode: (mode: ViewMode) => void;
@@ -222,6 +223,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   todoScanHours: 48,
   todoRules: "",
   newMailNotifications: true,
+  showNotificationDetails: true,
   signInNotch: true,
   // As on the Rust side: off on Linux, where not every desktop shows tray icons.
   closeToTray: typeof navigator === "undefined" || !/^Linux/i.test(navigator.platform),
@@ -355,6 +357,7 @@ let loadedListScope = -1;
 let listRead: Promise<ThreadSummary[]> | undefined;
 let pageCursor: ThreadCursor | undefined;
 let detailVersion = 0;
+let openingNotification: number | undefined;
 let accountsVersion = 0;
 let foldersVersion = 0;
 let lastRefreshStartedAt = 0;
@@ -652,6 +655,8 @@ async function refreshFolders(accountId: string | null) {
 }
 
 async function refreshOpenThread(id: string, spam: boolean) {
+  // Refreshing the previous selection must not invalidate an explicit toast click.
+  if (openingNotification === detailVersion) return;
   const request = ++detailVersion;
   const generation = cacheGeneration;
   const detail = await api.getThreadDetail(id, spam);
@@ -1005,10 +1010,11 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
     const spam = hit?.isSpam ?? (get().activeFolderRole === "spam");
     let matched: ThreadDetail | undefined;
     if (hit && threadId) {
+      if (hit.fromNotification) openingNotification = request;
       try {
         const detail = await api.getThreadDetail(threadId, spam);
         if (request !== detailVersion || scope !== listScopeVersion) return;
-        if (!detail || detail.summary.accountId !== hit.accountId ||
+        if (!detail || detail.summary.accountId !== hit.accountId || (hit.fromNotification && detail.summary.isTrash) ||
           !detail.messages.some((m) => m.id === hit.messageId && m.threadId === threadId &&
             m.accountId === hit.accountId && Boolean(m.isSpam) === spam)) {
           toast.error(uiText("找不到原邮件"));
@@ -1018,11 +1024,15 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
       } catch (e) {
         if (request === detailVersion) toast.error(uiDiagnostic(e));
         return;
+      } finally {
+        if (openingNotification === request) openingNotification = undefined;
       }
     }
     const state = get();
-    const accountChanged = !!hit && state.activeAccountId !== null && state.activeAccountId !== hit.accountId;
-    const scopeChanged = accountChanged || spam !== (state.activeFolderRole === "spam");
+    const notified = hit?.fromNotification === true;
+    const accountChanged = !!hit && (notified || state.activeAccountId !== null) && state.activeAccountId !== hit.accountId;
+    const scopeChanged = accountChanged || spam !== (state.activeFolderRole === "spam") ||
+      (notified && (state.activeFolderRole !== "inbox" || state.activeFolderId !== null));
     if (scopeChanged) ++listScopeVersion;
     const current = matched ?? state.activeDetail;
     detachedSelection =
@@ -1033,6 +1043,7 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
       selectedThreadId: threadId,
       todoSelection: todo ?? null,
       searchMessageId: hit?.messageId,
+      ...(notified && { viewMode: "inbox" as const, focusStack: ["list"] as FocusArea[], commandOpen: false }),
       ...(hit && { selectedIds: [], selectionCursor: null }),
       ...(scopeChanged && {
         activeAccountId: accountChanged ? hit!.accountId : state.activeAccountId,

@@ -29,6 +29,7 @@ import type {
   Folder,
   MailTodo,
   MessageBody,
+  NotificationTarget,
   ProviderKind,
   ProviderPreset,
   SaveAiConfigRequest,
@@ -281,9 +282,11 @@ export const api = {
   /** macOS lightweight mode: whether the menu bar has room to show Waft's icon. */
   menuBarIconInView: () => invoke<boolean | null>("menu_bar_icon_in_view"),
   takeMissedEvents: () =>
-    invoke<{ deliveries?: unknown; syncStatuses?: unknown; composeRequested?: unknown } | null>(
+    invoke<{ deliveries?: unknown; syncStatuses?: unknown; composeRequested?: unknown; notificationTarget?: NotificationTarget } | null>(
       "take_missed_events",
     ),
+  onOpenNotification: (cb: (target: NotificationTarget) => void): Promise<UnlistenFn> =>
+    listen<NotificationTarget>("waftmail://open-notification", (event) => cb(event.payload)),
   /** `turn` names the request; the answer hands it back so a stale one is ignored. */
   onReleaseRequested: (cb: (turn: number) => void): Promise<UnlistenFn> =>
     listen<number>("waftmail://release-main-window", (event) => cb(event.payload)),

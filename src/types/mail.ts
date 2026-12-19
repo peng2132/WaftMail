@@ -236,6 +236,8 @@ export interface ContactImportSummary {
   invalid: number;
 }
 
+export type NotificationTarget = Pick<SearchResultItem, "accountId" | "threadId" | "messageId">;
+
 export interface SearchResultItem {
   threadId: string;
   messageId: string;
@@ -353,6 +355,7 @@ export interface AppSettings {
   darkenMessages: boolean;
   sendDelaySeconds: number;
   newMailNotifications: boolean;
+  showNotificationDetails: boolean;
   /** macOS: new sign-in codes, and trusted sign-in links, drop out of the notch. */
   signInNotch: boolean;
   markReadOnOpen: boolean;

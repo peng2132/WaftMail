@@ -538,6 +538,8 @@ pub struct AppSettings {
     pub send_delay_seconds: i64,
     #[serde(default = "default_new_mail_notifications")]
     pub new_mail_notifications: bool,
+    #[serde(default = "default_show_notification_details")]
+    pub show_notification_details: bool,
     /// macOS: a new sign-in code, or a sign-in link from a sender the provider vouches for,
     /// drops out of the notch at the top of the screen.
     #[serde(default = "default_sign_in_notch")]
@@ -605,6 +607,10 @@ fn default_new_mail_notifications() -> bool {
     true
 }
 
+fn default_show_notification_details() -> bool {
+    true
+}
+
 fn default_sign_in_notch() -> bool {
     true
 }
@@ -654,6 +660,7 @@ impl Default for AppSettings {
             darken_messages: true,
             send_delay_seconds: 0,
             new_mail_notifications: default_new_mail_notifications(),
+            show_notification_details: default_show_notification_details(),
             sign_in_notch: default_sign_in_notch(),
             mark_read_on_open: true,
             archive_after_reply: false,
