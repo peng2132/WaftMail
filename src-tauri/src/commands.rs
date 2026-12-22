@@ -297,6 +297,78 @@ pub async fn update_account_password(
     Ok(account)
 }
 
+pub(crate) fn prepare_smtp_update(
+    account: &Account,
+    receive_only: bool,
+    smtp_host: &str,
+    smtp_port: u16,
+    smtp_tls: &str,
+) -> Result<ServerConfig, String> {
+    if account.auth_method != AuthMethod::Password {
+        return Err("这个邮箱通过浏览器授权登录，无需单独配置 SMTP".into());
+    }
+    let mut server_config = account.server_config.clone();
+    if receive_only {
+        server_config.receive_only = true;
+        server_config.smtp_host.clear();
+        server_config.smtp_port = 0;
+        server_config.smtp_tls.clear();
+    } else {
+        server_config.receive_only = false;
+        server_config.smtp_host = smtp_host.trim().to_string();
+        server_config.smtp_port = smtp_port;
+        server_config.smtp_tls = smtp_tls.trim().to_string();
+        server_config.resolve_mailbox_defaults(&account.email);
+        if !server_config.valid_outgoing_server() {
+            return Err("请填写有效的 SMTP 发信服务器和端口".into());
+        }
+    }
+    Ok(server_config)
+}
+
+/// Updates whether a password-authenticated mailbox sends via SMTP and, when sending is
+/// enabled, tests the SMTP server with the stored password before persisting.
+#[tauri::command]
+pub async fn update_account_smtp(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    account_id: String,
+    receive_only: bool,
+    smtp_host: String,
+    smtp_port: u16,
+    smtp_tls: String,
+) -> Result<Account, String> {
+    let _activity = crate::desktop_update::begin_activity()?;
+    let account = state.db.get_account(&account_id)?.ok_or("账号不存在")?;
+    let mut server_config = prepare_smtp_update(&account, receive_only, &smtp_host, smtp_port, &smtp_tls)?;
+    if !server_config.receive_only {
+        let password = load_secret(&account_id)
+            .ok()
+            .and_then(|s| s.password)
+            .filter(|p| !p.is_empty())
+            .ok_or("找不到已保存的密码，请先更新密码")?;
+        if account.provider == ProviderKind::Gmail {
+            smtp::test_gmail_smtp_connection(&mut server_config, &account.email, &password).await?;
+        } else {
+            smtp::test_smtp_connection(&server_config, &account.email, &password).await?;
+        }
+    }
+    let _auth = sync::auth_lock(&account_id).await;
+    let current = state.db.get_account(&account_id)?.ok_or("账号不存在")?;
+    if current.email != account.email
+        || current.provider != account.provider
+        || current.auth_method != account.auth_method
+        || current.server_config != account.server_config
+    {
+        return Err(crate::account_sync::LOCAL_CHANGED.into());
+    }
+    state.db.update_account_server_config(&account_id, &server_config)?;
+    let mut updated = current;
+    updated.server_config = server_config;
+    let _ = app.emit("waftmail://data-changed", ());
+    Ok(updated)
+}
+
 /// The account a new password is for, and the password as the server expects it.
 pub(crate) fn password_update_target(
     db: &Database,
@@ -2386,5 +2458,75 @@ mod tests {
         assert!(eml.contains("multipart/alternative"));
         assert!(eml.contains("Hello Text"));
         assert!(eml.contains("<p>Hello HTML</p>"));
+    }
+
+    #[test]
+    fn prepare_smtp_update_validates_and_normalizes_settings() {
+        let base_account = |auth_method: AuthMethod, receive_only: bool| Account {
+            id: "acc-test".into(),
+            email: "user@example.test".into(),
+            display_name: "User".into(),
+            provider: ProviderKind::CustomImap,
+            auth_method,
+            color: "#0090FF".into(),
+            signature: String::new(),
+            server_config: ServerConfig {
+                imap_host: "imap.example.test".into(),
+                imap_port: 993,
+                imap_tls: true,
+                pop3: None,
+                receive_only,
+                smtp_host: if receive_only { String::new() } else { "smtp.example.test".into() },
+                smtp_port: if receive_only { 0 } else { 587 },
+                smtp_tls: if receive_only { String::new() } else { "starttls".into() },
+                needs_imap_id: false,
+                oauth_client_id: None,
+                login_name: Some("DOMAIN\\user".into()),
+            },
+            capabilities: capabilities_for(&ProviderKind::CustomImap),
+            needs_reauth: false,
+            last_synced_at: None,
+            unread_count: 0,
+            created_at: 0,
+        };
+
+        // Receive-only -> SMTP enabled keeps incoming & login_name.
+        let recv_only = base_account(AuthMethod::Password, true);
+        let enabled = prepare_smtp_update(&recv_only, false, " smtp.example.test ", 465, " tls ").unwrap();
+        assert!(!enabled.receive_only);
+        assert_eq!(enabled.smtp_host, "smtp.example.test");
+        assert_eq!(enabled.smtp_port, 465);
+        assert_eq!(enabled.smtp_tls, "tls");
+        assert_eq!(enabled.imap_host, "imap.example.test");
+        assert_eq!(enabled.login_name.as_deref(), Some("DOMAIN\\user"));
+
+        // SMTP enabled -> receive-only clears outgoing fields.
+        let sending = base_account(AuthMethod::Password, false);
+        let disabled = prepare_smtp_update(&sending, true, "smtp.example.test", 587, "starttls").unwrap();
+        assert!(disabled.receive_only);
+        assert!(disabled.smtp_host.is_empty());
+        assert_eq!(disabled.smtp_port, 0);
+        assert!(disabled.smtp_tls.is_empty());
+
+        // Invalid host, port, or encryption rejected.
+        assert!(prepare_smtp_update(&recv_only, false, "", 587, "starttls").is_err());
+        assert!(prepare_smtp_update(&recv_only, false, "smtp.example.test", 0, "starttls").is_err());
+        assert!(prepare_smtp_update(&recv_only, false, "smtp.example.test", 587, "plain").is_err());
+
+        // OAuth accounts rejected.
+        let oauth = base_account(AuthMethod::Oauth, false);
+        assert_eq!(
+            prepare_smtp_update(&oauth, false, "smtp.example.test", 587, "starttls").unwrap_err(),
+            "这个邮箱通过浏览器授权登录，无需单独配置 SMTP"
+        );
+
+        // @yeah.net defaults resolved when enabling SMTP.
+        let mut yeah = base_account(AuthMethod::Password, true);
+        yeah.email = "user@yeah.net".into();
+        yeah.provider = ProviderKind::Netease126;
+        yeah.server_config.imap_host = "imap.126.com".into();
+        let resolved = prepare_smtp_update(&yeah, false, "smtp.126.com", 465, "tls").unwrap();
+        assert_eq!(resolved.imap_host, "imap.yeah.net");
+        assert_eq!(resolved.smtp_host, "smtp.yeah.net");
     }
 }

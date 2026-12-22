@@ -62,6 +62,68 @@ fn receive_only_profiles_skip_only_the_outgoing_server() {
 }
 
 #[test]
+fn updating_account_server_config_toggles_receive_only_without_losing_mail_or_identity() {
+    let db = Database::open_in_memory().unwrap();
+    let mut initial_profile = profile("inbox@example.test", "Inbox");
+    initial_profile.server = Some(ServerConfig {
+        imap_host: "imap.example.test".into(),
+        imap_port: 993,
+        imap_tls: true,
+        receive_only: true,
+        ..Default::default()
+    });
+    let identity_before = initial_profile.identity();
+    let account = initial_profile.disconnected_account();
+    db.insert_account(&account).unwrap();
+    db.ensure_default_folders(&account.id).unwrap();
+    let folder = db
+        .upsert_folder(&account.id, "INBOX", "收件箱", "inbox", None, 1)
+        .unwrap();
+    let tracked = db.track_sync_changes(&account.id);
+
+    let enabled_cfg = ServerConfig {
+        receive_only: false,
+        smtp_host: "smtp.example.test".into(),
+        smtp_port: 587,
+        smtp_tls: "starttls".into(),
+        ..account.server_config.clone()
+    };
+    tracked
+        .update_account_server_config(&account.id, &enabled_cfg)
+        .unwrap();
+    assert!(tracked.take_sync_changes().is_some_and(|c| c.account_changed));
+    let stored = db.get_account(&account.id).unwrap().unwrap();
+    assert_eq!(stored.server_config, enabled_cfg);
+    assert!(db
+        .list_folders(Some(&account.id))
+        .unwrap()
+        .iter()
+        .any(|f| f.id == folder));
+    let local_after = db.account_sync_local().unwrap();
+    let synced_profile = &local_after[&identity_before].profile;
+    assert_eq!(synced_profile.identity(), identity_before);
+    assert!(synced_profile.validate());
+    assert!(!synced_profile.server.as_ref().unwrap().receive_only);
+
+    let disabled_cfg = ServerConfig {
+        receive_only: true,
+        smtp_host: String::new(),
+        smtp_port: 0,
+        smtp_tls: String::new(),
+        ..enabled_cfg
+    };
+    tracked
+        .update_account_server_config(&account.id, &disabled_cfg)
+        .unwrap();
+    assert!(tracked.take_sync_changes().is_some_and(|c| c.account_changed));
+    let local_disabled = db.account_sync_local().unwrap();
+    let synced_disabled = &local_disabled[&identity_before].profile;
+    assert_eq!(synced_disabled.identity(), identity_before);
+    assert!(synced_disabled.validate());
+    assert!(synced_disabled.server.as_ref().unwrap().receive_only);
+}
+
+#[test]
 fn webdav_local_profile_edit_preserves_other_fields_and_refuses_a_same_field_conflict() {
     let db = Database::open_in_memory().unwrap();
     let before = profile("fixture@example.test", "Original");

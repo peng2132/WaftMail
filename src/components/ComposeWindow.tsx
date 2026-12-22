@@ -756,6 +756,15 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
               </Popover.Content>
             </Popover.Portal>
           </Popover.Root>
+          {receiveOnly && (
+            <button
+              type="button"
+              onClick={() => void requestSettings("accounts")}
+              className="shrink-0 text-[12px] text-[var(--waftmail-accent)] hover:underline cursor-pointer"
+            >
+              {uiText("开启发信")}
+            </button>
+          )}
         </div>
 
         <RecipientField label={uiText("收件人")} addresses={toList} input={toInput}
@@ -1233,16 +1242,43 @@ function ComposeWindow({ draft: compose }: { draft: ComposeDraft }) {
             <span>{savingDraft ? uiText("保存中…") : uiText("存草稿")}</span>
           </PressButton>
 
-          <PressButton
-            variant="primary"
-            size="md"
-            disabled={receiveOnly || readingFiles > 0}
-            onClick={() => void handleSend()}
-            className="rounded-full px-4"
-          >
-            <Send className="w-3.5 h-3.5" />
-            <span>{uiText("发送 ({0})", SEND_SHORTCUT)}</span>
-          </PressButton>
+          {receiveOnly ? (
+            <Tooltip.Root delayDuration={380}>
+              <Tooltip.Trigger asChild>
+                <span className="inline-flex">
+                  <PressButton
+                    variant="primary"
+                    size="md"
+                    disabled
+                    onClick={() => void handleSend()}
+                    className="rounded-full px-4"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>{uiText("发送 ({0})", SEND_SHORTCUT)}</span>
+                  </PressButton>
+                </span>
+              </Tooltip.Trigger>
+              <Tooltip.Portal>
+                <Tooltip.Content
+                  sideOffset={6}
+                  className="waftmail-tooltip-content z-[230] rounded-md border border-[var(--waftmail-border-strong)] bg-[var(--waftmail-surface-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--waftmail-ink)] shadow-[var(--waftmail-shadow-md)]"
+                >
+                  {uiText("当前账号为仅收信模式，可在设置 › 账号中开启 SMTP 发信")}
+                </Tooltip.Content>
+              </Tooltip.Portal>
+            </Tooltip.Root>
+          ) : (
+            <PressButton
+              variant="primary"
+              size="md"
+              disabled={readingFiles > 0}
+              onClick={() => void handleSend()}
+              className="rounded-full px-4"
+            >
+              <Send className="w-3.5 h-3.5" />
+              <span>{uiText("发送 ({0})", SEND_SHORTCUT)}</span>
+            </PressButton>
+          )}
         </div>
       </div>
     </div>

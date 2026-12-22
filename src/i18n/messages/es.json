@@ -1570,5 +1570,11 @@
   "应用锁数据无效": "Los datos del bloqueo no son válidos",
   "无法处理应用锁密码": "No se pudo procesar la contraseña de bloqueo",
   "无法生成应用锁密码的随机盐": "No se pudieron generar datos aleatorios para la contraseña de bloqueo",
-  "在新窗口打开": "Abrir en una ventana nueva"
+  "在新窗口打开": "Abrir en una ventana nueva",
+  "发信服务器 (SMTP)": "Servidor de salida (SMTP)",
+  "开启发信": "Activar envío",
+  "当前账号为仅收信模式，可在设置 › 账号中开启 SMTP 发信": "Esta cuenta es de solo recepción. Activa el envío SMTP en Ajustes › Cuentas.",
+  "这个邮箱通过浏览器授权登录，无需单独配置 SMTP": "Esta cuenta inicia sesión en el navegador y no necesita una configuración SMTP separada",
+  "找不到已保存的密码，请先更新密码": "No se encontró ninguna contraseña guardada. Actualízala primero.",
+  "请填写有效的 SMTP 发信服务器和端口": "Introduce un servidor y un puerto SMTP válidos"
 }

@@ -444,6 +444,14 @@ impl ComposeWindow {
         self.receive_only() || self.reading_files > 0
     }
 
+    /// Replaces the window's known accounts after the main window updates SMTP settings.
+    pub(crate) fn update_accounts(&mut self, accounts: Vec<ComposeAccount>, cx: &mut Context<Self>) {
+        let mut env = (*self.env).clone();
+        env.accounts = accounts;
+        self.env = Rc::new(env);
+        cx.notify();
+    }
+
     fn account(&self, id: &str) -> Option<&ComposeAccount> {
         self.env.accounts.iter().find(|a| a.id == id)
     }
@@ -1112,7 +1120,26 @@ impl ComposeWindow {
                             .min_w_0()
                             .children(active.as_ref().map(|a| account_icon(a, 14., t)))
                             .child(div().min_w_0().truncate().text_color(t.ink).child(name))
-                            .when(receive_only, |d| d.child(div().flex_none().text_color(t.amber).child(self.lang().t("仅收信")))),
+                            .when(receive_only, |d| {
+                                let lang = self.lang();
+                                let open_smtp = self.env.on_open_account_smtp.clone();
+                                let account_id = self.account_id.clone();
+                                d.child(div().flex_none().text_color(t.amber).child(lang.t("仅收信"))).when_some(open_smtp, |d, open| {
+                                    d.child(
+                                        div()
+                                            .id("compose-enable-smtp")
+                                            .flex_none()
+                                            .text_color(t.accent)
+                                            .cursor_pointer()
+                                            .hover(|s| s.underline())
+                                            .child(lang.t("开启发信"))
+                                            .on_click(move |_, _, cx| {
+                                                cx.stop_propagation();
+                                                open(account_id.clone(), cx);
+                                            }),
+                                    )
+                                })
+                            }),
                     )
                     .child(icon("chevron-down", 14., t.ink_3))
                     .on_click(cx.listener(|view, _, window, cx| {
@@ -1586,6 +1613,10 @@ impl ComposeWindow {
                             .shadow(shadows(&t.shadow_sm))
                             // `disabled={receiveOnly || readingFiles > 0}`: `disabled:opacity-45`, no click.
                             .when(send_disabled, |d| d.opacity(0.45))
+                            .when(self.receive_only(), |d| {
+                                d.tooltip(tip(lang.t("当前账号为仅收信模式，可在设置 › 账号中开启 SMTP 发信"), t, dark))
+                                    .tooltip_show_delay(tooltip::DELAY)
+                            })
                             .child(icon("send", 14., gpui::white().into()))
                             .child(exact_text(window, ui_text(lang, "发送 ({0})", &[SEND_SHORTCUT]), 13., FontWeight::MEDIUM))
                             .when(!send_disabled, |d| d.on_click(cx.listener(|view, _, window, cx| view.send(window, cx)))),

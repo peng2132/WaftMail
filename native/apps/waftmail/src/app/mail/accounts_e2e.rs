@@ -334,6 +334,62 @@ impl Run {
             return Err(format!("the account page read {tagged:?}"));
         }
         println!("[accounts-e2e] Settings › 账号 tagged the 仅收信 mailbox and not the other");
+        // Re-enable SMTP on the first mailbox through 编辑邮箱, verifying existing mail remains.
+        probe::click(cx, &format!("account-edit-{first}")).await?;
+        self.wait(cx, "编辑邮箱 opened the 仅收信 mailbox", 10, |app| {
+            app.mail.accounts_page.editor.as_ref().is_some_and(|e| e.account == first && !e.closing)
+        })
+        .await?;
+        cx.background_executor().timer(Duration::from_millis(250)).await;
+        probe::click(cx, "profile-receive-only").await?;
+        probe::bounds(cx, "profile-smtp-host", 10).await?;
+        self.update(cx, |app, _, cx| {
+            if let Some(smtp_editor) = app.mail.accounts_page.editor.as_mut().and_then(|e| e.smtp.as_mut()) {
+                smtp_editor.host.update(cx, |f, cx| f.set_text("127.0.0.1", cx));
+                smtp_editor.port.update(cx, |f, cx| f.set_text(&smtp.to_string(), cx));
+            }
+            cx.notify();
+        })?;
+        probe::click(cx, "profile-smtp-tls-starttls").await?;
+        probe::click(cx, "profile-smtp-tls-tls").await?;
+        probe::click(cx, "profile-save").await?;
+        self.wait(cx, "保存资料 enabled SMTP on the first mailbox", 60, |app| {
+            app.mail.accounts_page.editor.is_none()
+                && app.mail.details.iter().any(|d| d.id == first && !d.receive_only && d.smtp_host == "127.0.0.1" && d.smtp_port == smtp)
+        })
+        .await?;
+        let stored = self.stored(cx, &first)?.server_config;
+        if stored.receive_only || stored.smtp_host != "127.0.0.1" || stored.smtp_port != smtp || stored.smtp_tls != "tls" {
+            return Err(format!("after enabling SMTP the mailbox was stored as {stored:?}"));
+        }
+        if self.drawn(cx, &format!("account-receive-only-{first}")).await {
+            return Err("the 仅收信 tag stayed after enabling SMTP".into());
+        }
+        if !self.update(cx, |app, _, _| thread_by_subject(app, "Quarterly plan").is_some())? {
+            return Err("enabling SMTP lost the synced mail".into());
+        }
+        self.ask(cx, "the 仅收信 mailbox enabled SMTP", "smtp-enabled").await?;
+        println!("[accounts-e2e] enabled SMTP on the 仅收信 mailbox without losing mail");
+        // Switch it back to receive-only and confirm outgoing fields are cleared again.
+        probe::click(cx, &format!("account-edit-{first}")).await?;
+        self.wait(cx, "编辑邮箱 reopened the first mailbox", 10, |app| {
+            app.mail.accounts_page.editor.as_ref().is_some_and(|e| e.account == first && !e.closing)
+        })
+        .await?;
+        cx.background_executor().timer(Duration::from_millis(250)).await;
+        probe::click(cx, "profile-receive-only").await?;
+        probe::click(cx, "profile-save").await?;
+        self.wait(cx, "保存资料 turned receive-only back on", 60, |app| {
+            app.mail.accounts_page.editor.is_none()
+                && app.mail.details.iter().any(|d| d.id == first && d.receive_only && d.smtp_host.is_empty())
+        })
+        .await?;
+        let stored = self.stored(cx, &first)?.server_config;
+        if !stored.receive_only || !stored.smtp_host.is_empty() || stored.smtp_port != 0 || !stored.smtp_tls.is_empty() {
+            return Err(format!("after restoring receive-only the mailbox was stored as {stored:?}"));
+        }
+        probe::bounds(cx, &format!("account-receive-only-{first}"), 10).await?;
+        println!("[accounts-e2e] restored receive-only on the first mailbox");
         Ok(())
     }
 

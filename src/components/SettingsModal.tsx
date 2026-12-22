@@ -864,6 +864,7 @@ export function SettingsModal({ updater }: { updater: DesktopUpdater }) {
     setAiConfig,
     decisionConfig,
     accounts,
+    presets,
     syncNow,
     refreshAll,
     setAddAccountOpen,
@@ -879,6 +880,7 @@ export function SettingsModal({ updater }: { updater: DesktopUpdater }) {
     "setAiConfig",
     "decisionConfig",
     "accounts",
+    "presets",
     "syncNow",
     "refreshAll",
     "setAddAccountOpen",
@@ -951,6 +953,34 @@ export function SettingsModal({ updater }: { updater: DesktopUpdater }) {
   const editOriginal = useRef<AccountProfileFields | null>(null);
   const [profileSaving, setProfileSaving] = useState(false);
   const [editSignature, setEditSignature] = useState("");
+  const [editReceiveOnly, setEditReceiveOnly] = useState(false);
+  const [editSmtpHost, setEditSmtpHost] = useState("");
+  const [editSmtpPort, setEditSmtpPort] = useState("");
+  const [editSmtpTls, setEditSmtpTls] = useState("tls");
+  const [editSmtpError, setEditSmtpError] = useState<string | null>(null);
+  const [editSmtpVerifying, setEditSmtpVerifying] = useState(false);
+  const editSmtpOriginal = useRef<{
+    receiveOnly: boolean;
+    smtpHost: string;
+    smtpPort: number;
+    smtpTls: string;
+  } | null>(null);
+
+  const defaultSmtpForAccount = (account: Account) => {
+    const preset = presets.find((p) => p.id === account.provider);
+    if (preset && preset.smtpHost) {
+      const host =
+        account.provider === "netease126" &&
+        account.email.trim().toLowerCase().endsWith("@yeah.net") &&
+        preset.smtpHost.toLowerCase() === "smtp.126.com"
+          ? "smtp.yeah.net"
+          : preset.smtpHost;
+      const port = preset.smtpPort > 0 ? preset.smtpPort : 465;
+      const tls = preset.smtpTls === "starttls" ? "starttls" : "tls";
+      return { host, port: String(port), tls };
+    }
+    return { host: "", port: "465", tls: "tls" };
+  };
 
   // Compose signature dedicated editor state
   const [sigAccId, setSigAccId] = useState<string>("");
@@ -1975,6 +2005,22 @@ export function SettingsModal({ updater }: { updater: DesktopUpdater }) {
                                             alias: settings.accountOrganization?.[acc.id]?.alias ?? "",
                                             group: group ?? "",
                                           };
+                                          const initialReceiveOnly = Boolean(acc.serverConfig?.receiveOnly);
+                                          const initialHost = acc.serverConfig?.smtpHost ?? "";
+                                          const initialPort = acc.serverConfig?.smtpPort ?? 0;
+                                          const initialTls = acc.serverConfig?.smtpTls ?? "";
+                                          setEditReceiveOnly(initialReceiveOnly);
+                                          setEditSmtpHost(initialHost);
+                                          setEditSmtpPort(initialPort > 0 ? String(initialPort) : "");
+                                          setEditSmtpTls(initialTls === "starttls" ? "starttls" : "tls");
+                                          setEditSmtpError(null);
+                                          setEditSmtpVerifying(false);
+                                          editSmtpOriginal.current = {
+                                            receiveOnly: initialReceiveOnly,
+                                            smtpHost: initialHost,
+                                            smtpPort: initialPort,
+                                            smtpTls: initialTls,
+                                          };
                                         }
                                       }}
                                     >
@@ -2180,6 +2226,91 @@ export function SettingsModal({ updater }: { updater: DesktopUpdater }) {
                                             className="w-full rounded-[8px] border border-[var(--waftmail-border)] bg-[var(--waftmail-settings-bg)] px-2.5 py-1.5 text-[12px] outline-none focus:border-[var(--waftmail-accent)] resize-none"
                                           />
                                         </div>
+                                        {acc.authMethod === "password" && (
+                                          <div className="pt-2.5 border-t border-[var(--waftmail-border-subtle)] space-y-2">
+                                            <div className="text-[11.5px] font-medium text-[var(--waftmail-ink-2)]">
+                                              {uiText("发信服务器 (SMTP)")}
+                                            </div>
+                                            <label className="flex items-center gap-2 text-[12px] text-[var(--waftmail-ink-2)] select-none">
+                                              <input
+                                                type="checkbox"
+                                                checked={editReceiveOnly}
+                                                disabled={profileSaving}
+                                                onChange={(e) => {
+                                                  const checked = e.target.checked;
+                                                  setEditReceiveOnly(checked);
+                                                  setEditSmtpError(null);
+                                                  if (!checked && !editSmtpHost.trim()) {
+                                                    const defaults = defaultSmtpForAccount(acc);
+                                                    setEditSmtpHost(defaults.host);
+                                                    setEditSmtpPort(defaults.port);
+                                                    setEditSmtpTls(defaults.tls);
+                                                  }
+                                                }}
+                                              />
+                                              <span>{uiText("仅收信，不配置 SMTP")}</span>
+                                            </label>
+                                            {!editReceiveOnly && (
+                                              <div className="grid grid-cols-[minmax(0,1fr)_80px_auto] gap-2 items-end">
+                                                <label className="min-w-0 space-y-1 text-[11px] text-[var(--waftmail-ink-3)]">
+                                                  <span>{uiText("SMTP 主机")}</span>
+                                                  <input
+                                                    value={editSmtpHost}
+                                                    disabled={profileSaving}
+                                                    onChange={(e) => {
+                                                      setEditSmtpHost(e.target.value);
+                                                      setEditSmtpError(null);
+                                                    }}
+                                                    placeholder="smtp.example.com"
+                                                    className="h-8 w-full rounded-[8px] border border-[var(--waftmail-border)] bg-[var(--waftmail-settings-bg)] px-2.5 text-[12.5px] text-[var(--waftmail-ink)] outline-none focus:border-[var(--waftmail-accent)]"
+                                                  />
+                                                </label>
+                                                <label className="space-y-1 text-[11px] text-[var(--waftmail-ink-3)]">
+                                                  <span>{uiText("SMTP 端口")}</span>
+                                                  <input
+                                                    value={editSmtpPort}
+                                                    disabled={profileSaving}
+                                                    onChange={(e) => {
+                                                      setEditSmtpPort(e.target.value);
+                                                      setEditSmtpError(null);
+                                                    }}
+                                                    placeholder="465"
+                                                    className="h-8 w-full rounded-[8px] border border-[var(--waftmail-border)] bg-[var(--waftmail-settings-bg)] px-2.5 text-[12.5px] text-[var(--waftmail-ink)] outline-none focus:border-[var(--waftmail-accent)]"
+                                                  />
+                                                </label>
+                                                <div className="space-y-1 text-[11px] text-[var(--waftmail-ink-3)]">
+                                                  <div>{uiText("SMTP 加密")}</div>
+                                                  <div className="flex items-center gap-1">
+                                                    {(["tls", "starttls"] as const).map((value) => (
+                                                      <button
+                                                        key={value}
+                                                        type="button"
+                                                        disabled={profileSaving}
+                                                        onClick={() => {
+                                                          setEditSmtpTls(value);
+                                                          setEditSmtpError(null);
+                                                        }}
+                                                        className={cn(
+                                                          "h-7 rounded-[6px] border px-2 text-[11.5px] transition-colors cursor-default",
+                                                          editSmtpTls === value
+                                                            ? "border-[var(--waftmail-accent)] bg-[var(--waftmail-accent)] text-white"
+                                                            : "border-[var(--waftmail-border)] bg-[var(--waftmail-settings-bg)] text-[var(--waftmail-ink-2)]"
+                                                        )}
+                                                      >
+                                                        {value === "tls" ? "SSL/TLS" : "STARTTLS"}
+                                                      </button>
+                                                    ))}
+                                                  </div>
+                                                </div>
+                                              </div>
+                                            )}
+                                            {editSmtpError && (
+                                              <p className="text-[11.5px] leading-relaxed text-[var(--waftmail-red)]">
+                                                {uiDiagnostic(editSmtpError)}
+                                              </p>
+                                            )}
+                                          </div>
+                                        )}
                                         <div className="flex justify-end gap-1.5">
                                           <PressButton
                                             size="sm"
@@ -2195,25 +2326,82 @@ export function SettingsModal({ updater }: { updater: DesktopUpdater }) {
                                             onClick={async () => {
                                               const original = editOriginal.current;
                                               if (profileSaving || !original) return;
+                                              const updatedProfile: AccountProfileFields = {
+                                                displayName: editDisplayName === original.displayName ? original.displayName : editDisplayName.trim() || acc.email,
+                                                signature: editSignature,
+                                                alias: editAlias === original.alias ? original.alias : editAlias.trim(),
+                                                group: editGroup === original.group ? original.group : editGroup.trim(),
+                                              };
+                                              const profileChanged =
+                                                updatedProfile.displayName !== original.displayName ||
+                                                updatedProfile.signature !== original.signature ||
+                                                updatedProfile.alias !== original.alias ||
+                                                updatedProfile.group !== original.group;
+                                              const smtpOrig = editSmtpOriginal.current;
+                                              const trimmedHost = editSmtpHost.trim();
+                                              const trimmedPort = editSmtpPort.trim();
+                                              const parsedPort = Number(trimmedPort);
+                                              const validSmtpPort =
+                                                trimmedPort !== "" &&
+                                                Number.isInteger(parsedPort) &&
+                                                parsedPort >= 1 &&
+                                                parsedPort <= 65535;
+                                              const smtpChanged =
+                                                acc.authMethod === "password" &&
+                                                smtpOrig !== null &&
+                                                (editReceiveOnly !== smtpOrig.receiveOnly ||
+                                                  (!editReceiveOnly &&
+                                                    (trimmedHost !== smtpOrig.smtpHost ||
+                                                      parsedPort !== smtpOrig.smtpPort ||
+                                                      editSmtpTls !== smtpOrig.smtpTls)));
+                                              if (smtpChanged && !editReceiveOnly && (!trimmedHost || !validSmtpPort)) {
+                                                setEditSmtpError("请填写有效的 SMTP 发信服务器和端口");
+                                                return;
+                                              }
                                               setProfileSaving(true);
+                                              setEditSmtpError(null);
+                                              setEditSmtpVerifying(smtpChanged && !editReceiveOnly);
                                               try {
-                                                await api.editAccountProfile(acc.id, original, {
-                                                  displayName: editDisplayName === original.displayName ? original.displayName : editDisplayName.trim() || acc.email,
-                                                  signature: editSignature,
-                                                  alias: editAlias === original.alias ? original.alias : editAlias.trim(),
-                                                  group: editGroup === original.group ? original.group : editGroup.trim(),
-                                                });
+                                                if (smtpChanged) {
+                                                  const updatedAccount = await api.updateAccountSmtp(
+                                                    acc.id,
+                                                    editReceiveOnly,
+                                                    trimmedHost,
+                                                    editReceiveOnly ? 0 : parsedPort,
+                                                    editReceiveOnly ? "" : editSmtpTls
+                                                  );
+                                                  editSmtpOriginal.current = {
+                                                    receiveOnly: Boolean(updatedAccount.serverConfig?.receiveOnly),
+                                                    smtpHost: updatedAccount.serverConfig?.smtpHost ?? "",
+                                                    smtpPort: updatedAccount.serverConfig?.smtpPort ?? 0,
+                                                    smtpTls: updatedAccount.serverConfig?.smtpTls ?? "",
+                                                  };
+                                                }
+                                                if (profileChanged || !smtpChanged) {
+                                                  await api.editAccountProfile(acc.id, original, updatedProfile);
+                                                }
                                                 await Promise.all([refreshAll(), refreshSyncedAccountSettings()]);
                                                 setEditingAccId(null);
                                                 toast.success(uiText("已保存"));
                                               } catch (error) {
+                                                if (smtpChanged) {
+                                                  const message = error instanceof Error ? error.message : String(error);
+                                                  setEditSmtpError(message);
+                                                }
                                                 toast.error(uiDiagnostic(error));
                                               } finally {
+                                                setEditSmtpVerifying(false);
                                                 setProfileSaving(false);
                                               }
                                             }}
                                           >
-                                            {uiText(profileSaving ? "保存中…" : "保存资料")}
+                                            {uiText(
+                                              editSmtpVerifying
+                                                ? "验证中…"
+                                                : profileSaving
+                                                  ? "保存中…"
+                                                  : "保存资料"
+                                            )}
                                           </PressButton>
                                         </div>
                                       </div>

@@ -1109,9 +1109,9 @@ impl Database {
         Ok(())
     }
 
-    /// The name the account's servers sign it in by, changed after they accepted it
-    /// (`update_account_password`). The servers themselves stay as they were added.
-    pub(crate) fn set_account_login_name(&self, account_id: &str, config: &ServerConfig) -> Result<(), String> {
+    /// Persists a verified change to an account's server configuration (login name or SMTP
+    /// settings) and marks the account for WebDAV profile sync when the JSON actually changed.
+    pub(crate) fn update_account_server_config(&self, account_id: &str, config: &ServerConfig) -> Result<(), String> {
         let json = serde_json::to_string(config).map_err(|e| e.to_string())?;
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let updated = conn
@@ -1124,6 +1124,12 @@ impl Database {
             self.record_sync_change(|changes| changes.account_changed = true);
         }
         Ok(())
+    }
+
+    /// The name the account's servers sign it in by, changed after they accepted it
+    /// (`update_account_password`). The servers themselves stay as they were added.
+    pub(crate) fn set_account_login_name(&self, account_id: &str, config: &ServerConfig) -> Result<(), String> {
+        self.update_account_server_config(account_id, config)
     }
 
     pub fn set_account_reauth(&self, account_id: &str, needs: bool) -> Result<(), String> {

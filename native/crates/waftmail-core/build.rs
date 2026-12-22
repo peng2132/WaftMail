@@ -52,6 +52,8 @@ const EXTRACTS: &[Extract] = &[
             "fn add_password_account",
             "fn start_oauth_account",
             "fn update_account_password",
+            "fn prepare_smtp_update",
+            "fn update_account_smtp",
             "fn password_update_target",
             "fn store_account_password",
             "fn retire_demo_after_real_account",

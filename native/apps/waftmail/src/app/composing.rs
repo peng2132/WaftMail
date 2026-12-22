@@ -110,12 +110,9 @@ impl WaftApp {
         self.pending_compose() == *pending
     }
 
-    fn compose_env(&self, cx: &mut App) -> Rc<ComposeEnv> {
-        if let Some(host) = cx.try_global::<ComposeHost>() {
-            return host.env.clone();
-        }
+    fn build_compose_accounts(&self) -> Vec<ComposeAccount> {
         let core_accounts = self.mailbox.core.as_ref().and_then(|core| core.list_accounts().ok());
-        let accounts: Vec<ComposeAccount> = match core_accounts {
+        match core_accounts {
             Some(list) => list
                 .into_iter()
                 .map(|a| ComposeAccount {
@@ -139,15 +136,33 @@ impl WaftApp {
                     provider: a.provider.clone(),
                     color: a.color.clone(),
                     signature: String::new(),
-                    receive_only: false,
+                    receive_only: self.mail.sample_servers.receive_only.contains(&a.id),
                 })
                 .collect(),
-        };
+        }
+    }
+
+    pub(super) fn refresh_compose_accounts(&self, cx: &mut App) {
+        let accounts = self.build_compose_accounts();
+        if let Some(host) = cx.try_global::<ComposeHost>() {
+            let mut env = (*host.env).clone();
+            env.accounts = accounts.clone();
+            cx.set_global(ComposeHost { env: Rc::new(env) });
+        }
+        compose::refresh_accounts(accounts, cx);
+    }
+
+    fn compose_env(&self, cx: &mut App) -> Rc<ComposeEnv> {
+        if let Some(host) = cx.try_global::<ComposeHost>() {
+            return host.env.clone();
+        }
+        let accounts = self.build_compose_accounts();
         let store = match &self.mailbox.core {
             Some(core) => DraftStore::Core(core.clone()),
             None => DraftStore::Memory(Rc::new(RefCell::new(MemoryDrafts { contacts: sample_contacts(self), ..Default::default() }))),
         };
         let me = self.me.clone();
+        let me_for_smtp = self.me.clone();
         let env = Rc::new(ComposeEnv {
             lang: self.lang,
             theme: self.theme_choice,
@@ -166,6 +181,17 @@ impl WaftApp {
                     async move { asked.await.ok().flatten() }.boxed_local()
                 })
             }),
+            on_open_account_smtp: Some(Rc::new(move |account_id: String, cx: &mut App| {
+                let window = me_for_smtp.read_with(cx, |app, _| app.mail.window).ok().flatten();
+                let me_inner = me_for_smtp.clone();
+                if let Some(window) = window {
+                    let _ = window.update(cx, |_, window, cx| {
+                        let _ = me_inner.update(cx, |app, cx| {
+                            app.open_account_smtp_editor(account_id, window, cx);
+                        });
+                    });
+                }
+            })),
         });
         cx.set_global(ComposeHost { env: env.clone() });
         env

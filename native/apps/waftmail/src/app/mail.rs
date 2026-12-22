@@ -83,6 +83,8 @@ pub(crate) struct AccountDetails {
     /// The incoming server (POP3's when it fetches with POP3) and the SMTP server.
     pub incoming_host: String,
     pub smtp_host: String,
+    pub smtp_port: u16,
+    pub smtp_tls: String,
     pub pop3: bool,
     /// 仅收信 (`serverConfig.receiveOnly`): it has no outgoing server.
     pub receive_only: bool,
@@ -166,7 +168,7 @@ pub(crate) struct MailState {
     queued: Vec<Queued>,
     last_sync: Option<Result<usize, String>>,
     /// The main window, for what compose windows report.
-    window: Option<gpui::AnyWindowHandle>,
+    pub(super) window: Option<gpui::AnyWindowHandle>,
     _events: Option<Task<()>>,
     _activation: Option<gpui::Subscription>,
 }
@@ -266,6 +268,8 @@ fn details_of(a: waftmail_core::models::Account) -> AccountDetails {
         auth_method: serde_json::to_value(&a.auth_method).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default(),
         incoming_host: a.server_config.pop3.as_ref().map_or_else(|| a.server_config.imap_host.clone(), |p| p.host.clone()),
         smtp_host: a.server_config.smtp_host.clone(),
+        smtp_port: a.server_config.smtp_port,
+        smtp_tls: a.server_config.smtp_tls.clone(),
         pop3: a.server_config.pop3.is_some(),
         receive_only: a.server_config.receive_only,
         login_name: a.server_config.login_name.clone().unwrap_or_default(),
@@ -310,6 +314,8 @@ fn account_details(
                     last_synced_at: (!sample_servers.never_synced.contains(&a.id)).then_some(mailbox.now_ms - 60_000),
                     incoming_host: "imap.example.test".into(),
                     smtp_host: if receive_only { String::new() } else { "smtp.example.test".into() },
+                    smtp_port: if receive_only { 0 } else { 465 },
+                    smtp_tls: if receive_only { String::new() } else { "tls".into() },
                     pop3: a.pop3,
                     receive_only,
                     login_name: String::new(),
@@ -457,6 +463,7 @@ impl WaftApp {
                 Ok((list, addresses)) => {
                     app.mail.outlook_addresses = addresses;
                     app.mail.details = list.into_iter().map(details_of).collect();
+                    app.refresh_compose_accounts(cx);
                     cx.notify();
                 }
                 Err(e) => eprintln!("[waftmail-native] could not read the accounts: {e}"),

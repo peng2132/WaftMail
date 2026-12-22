@@ -304,6 +304,34 @@ impl Core {
         })
     }
 
+    /// `update_account_smtp`: updates whether a password account sends via SMTP and, when
+    /// enabled, verifies the outgoing server with the stored password before saving.
+    pub fn update_account_smtp(
+        &self,
+        account_id: &str,
+        receive_only: bool,
+        smtp_host: &str,
+        smtp_port: u16,
+        smtp_tls: &str,
+    ) -> impl Future<Output = Result<Account>> + Send + 'static {
+        let app = self.host().clone();
+        let account_id = account_id.to_owned();
+        let smtp_host = smtp_host.to_owned();
+        let smtp_tls = smtp_tls.to_owned();
+        when_ready(self.mail_ready(), move || async move {
+            commands::update_account_smtp(
+                app.clone(),
+                app.state::<AppState>(),
+                account_id,
+                receive_only,
+                smtp_host,
+                smtp_port,
+                smtp_tls,
+            )
+            .await
+        })
+    }
+
     /// `account_removal_counts`: what removing an account would discard locally, as the
     /// confirmation shows it: `[unsent drafts and queued sends, changes not yet on the
     /// server, conversations]`.

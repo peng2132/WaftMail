@@ -18,10 +18,11 @@ use super::field::{Field, FieldEvent, FieldStyle};
 use super::values::format_bytes;
 use super::view::card;
 use super::WaftApp;
+use crate::app::mail::add_account::valid_port;
 use crate::app::mail::controls::{icon_button, press_button, Reveal, Size, Variant};
 use crate::app::mail::password_form::FormPlace;
 use crate::app::mail::probe::probe;
-use crate::app::mail::{AccountDetails, MailAction};
+use crate::app::mail::{provider_id, AccountDetails, MailAction};
 use crate::app::toast::ToastKind;
 use crate::app::MenuAction;
 use crate::i18n::Lang;
@@ -35,6 +36,20 @@ const GROUP_ROW: f32 = 20.;
 /// and WebKit's 3.75px gap.
 const GROUP_TOP: f32 = 34.75;
 
+/// SMTP settings edited inside 编辑邮箱 for password-authenticated accounts.
+pub(crate) struct SmtpEditor {
+    pub original_receive_only: bool,
+    pub original_host: String,
+    pub original_port: u16,
+    pub original_tls: String,
+    pub receive_only: bool,
+    pub host: Entity<Field>,
+    pub port: Entity<Field>,
+    pub tls: String,
+    pub error: Option<String>,
+    pub verifying: bool,
+}
+
 /// 编辑邮箱's fields and what they held when opened (`editOriginal`).
 pub(crate) struct ProfileEditor {
     pub account: String,
@@ -43,10 +58,37 @@ pub(crate) struct ProfileEditor {
     pub group: Entity<Field>,
     pub name: Entity<Field>,
     pub signature: Entity<Field>,
+    pub smtp: Option<SmtpEditor>,
     pub closing: bool,
     /// 邮箱分组's suggestions while they show.
     pub groups: Option<GroupList>,
     _events: Vec<Subscription>,
+}
+
+fn default_smtp_for_account(provider: &str, email: &str) -> (String, u16, String) {
+    if let Some(preset) = waftmail_core::Core::provider_presets()
+        .into_iter()
+        .find(|p| provider_id(&p.id) == provider)
+    {
+        let host = if provider == "netease126"
+            && email.trim().to_ascii_lowercase().ends_with("@yeah.net")
+            && preset.smtp_host.eq_ignore_ascii_case("smtp.126.com")
+        {
+            "smtp.yeah.net".to_owned()
+        } else {
+            preset.smtp_host
+        };
+        let port = if preset.smtp_port == 0 { 465 } else { preset.smtp_port };
+        let tls = if matches!(preset.smtp_tls.as_str(), "tls" | "starttls") {
+            preset.smtp_tls
+        } else {
+            "tls".to_owned()
+        };
+        if !host.is_empty() {
+            return (host, port, tls);
+        }
+    }
+    (String::new(), 465, "tls".to_owned())
 }
 
 /// 邮箱分组's `<datalist>` (the groups the mailboxes are in, `mailboxGroups`), as WebKit shows
@@ -286,6 +328,22 @@ impl WaftApp {
         .detach();
     }
 
+    /// Opens Settings › 账号 and expands 编辑邮箱 (including SMTP settings) for `account_id`.
+    pub(crate) fn open_account_smtp_editor(&mut self, account_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        window.activate_window();
+        self.open_settings(Some("accounts"), window, cx);
+        let already_open = self
+            .mail
+            .accounts_page
+            .editor
+            .as_ref()
+            .is_some_and(|e| e.account == account_id && !e.closing);
+        if !already_open {
+            self.toggle_profile_editor(account_id, window, cx);
+        }
+        cx.notify();
+    }
+
     /// 编辑邮箱: the editor with the mailbox's profile as stored, or closed.
     fn toggle_profile_editor(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         let page = &mut self.mail.accounts_page;
@@ -328,7 +386,7 @@ impl WaftApp {
                 cx.notify();
             })
         };
-        let events = vec![
+        let mut events = vec![
             limit(&alias, 60, cx),
             limit(&group, 40, cx),
             // Typing shows the matching groups; leaving the field closes them.
@@ -340,12 +398,84 @@ impl WaftApp {
             cx.subscribe(&name, |_, _, _: &FieldEvent, cx| cx.notify()),
             cx.subscribe(&signature, |_, _, _: &FieldEvent, cx| cx.notify()),
         ];
+        let smtp = (account.auth_method == "password").then(|| {
+            let original_port = account.smtp_port;
+            let original_tls = account.smtp_tls.clone();
+            let port_text = if original_port > 0 { original_port.to_string() } else { String::new() };
+            let tls = if matches!(original_tls.as_str(), "tls" | "starttls") {
+                original_tls.clone()
+            } else {
+                "tls".to_owned()
+            };
+            let host = make(&account.smtp_host, "smtp.example.com".to_owned(), false, style, window, cx);
+            let port = make(&port_text, "465".to_owned(), false, style, window, cx);
+            events.push(cx.subscribe(&host, |app, _, event: &FieldEvent, cx| {
+                if matches!(event, FieldEvent::Changed) {
+                    if let Some(smtp) = app.mail.accounts_page.editor.as_mut().and_then(|e| e.smtp.as_mut()) {
+                        smtp.error = None;
+                    }
+                }
+                cx.notify();
+            }));
+            events.push(cx.subscribe(&port, |app, _, event: &FieldEvent, cx| {
+                if matches!(event, FieldEvent::Changed) {
+                    if let Some(smtp) = app.mail.accounts_page.editor.as_mut().and_then(|e| e.smtp.as_mut()) {
+                        smtp.error = None;
+                    }
+                }
+                cx.notify();
+            }));
+            SmtpEditor {
+                original_receive_only: account.receive_only,
+                original_host: account.smtp_host.clone(),
+                original_port,
+                original_tls,
+                receive_only: account.receive_only,
+                host,
+                port,
+                tls,
+                error: None,
+                verifying: false,
+            }
+        });
         let page = &mut self.mail.accounts_page;
-        page.editor = Some(ProfileEditor { account: id, original, alias, group, name, signature, closing: false, groups: None, _events: events });
+        page.editor = Some(ProfileEditor { account: id, original, alias, group, name, signature, smtp, closing: false, groups: None, _events: events });
         let mut reveal = Reveal::new(false);
         reveal.set(true);
         page.editor_reveal = Some(reveal);
         cx.notify();
+    }
+
+    fn toggle_editor_receive_only(&mut self, cx: &mut Context<Self>) {
+        if self.mail.accounts_page.profile_saving {
+            return;
+        }
+        let Some(account_id) = self.mail.accounts_page.editor.as_ref().filter(|e| !e.closing).map(|e| e.account.clone()) else { return };
+        let Some(account) = self.mail.details.iter().find(|a| a.id == account_id).cloned() else { return };
+        let Some(smtp) = self.mail.accounts_page.editor.as_mut().and_then(|e| e.smtp.as_mut()) else { return };
+        let next = !smtp.receive_only;
+        smtp.receive_only = next;
+        smtp.error = None;
+        if !next && smtp.host.read(cx).text().trim().is_empty() {
+            let (default_host, default_port, default_tls) = default_smtp_for_account(&account.provider, &account.email);
+            let host_field = smtp.host.clone();
+            let port_field = smtp.port.clone();
+            smtp.tls = default_tls;
+            host_field.update(cx, |f, cx| f.set_text(&default_host, cx));
+            port_field.update(cx, |f, cx| f.set_text(&default_port.to_string(), cx));
+        }
+        cx.notify();
+    }
+
+    fn set_editor_smtp_tls(&mut self, tls: &'static str, cx: &mut Context<Self>) {
+        if self.mail.accounts_page.profile_saving {
+            return;
+        }
+        if let Some(smtp) = self.mail.accounts_page.editor.as_mut().filter(|e| !e.closing).and_then(|e| e.smtp.as_mut()) {
+            smtp.tls = tls.to_owned();
+            smtp.error = None;
+            cx.notify();
+        }
     }
 
     /// The groups the mailboxes are in, as the datalist lists them (`mailboxGroups`, without
@@ -522,9 +652,41 @@ impl WaftApp {
             alias: if alias == original.alias { original.alias.clone() } else { alias.trim().to_owned() },
             group: if group == original.group { original.group.clone() } else { group.trim().to_owned() },
         };
+        let profile_changed = updated != original;
+        let smtp_update = editor.smtp.as_ref().and_then(|smtp| {
+            let receive_only = smtp.receive_only;
+            let host = smtp.host.read(cx).text().trim().to_owned();
+            let port_text = smtp.port.read(cx).text().trim().to_owned();
+            let tls = smtp.tls.clone();
+            let changed = if receive_only != smtp.original_receive_only {
+                true
+            } else if receive_only {
+                false
+            } else {
+                let port = port_text.parse::<u16>().unwrap_or(0);
+                host != smtp.original_host || port != smtp.original_port || tls != smtp.original_tls
+            };
+            changed.then_some((receive_only, host, port_text, tls))
+        });
+        if let Some((false, ref host, ref port_text, _)) = smtp_update {
+            if host.is_empty() || !valid_port(port_text) {
+                if let Some(smtp) = self.mail.accounts_page.editor.as_mut().and_then(|e| e.smtp.as_mut()) {
+                    smtp.error = Some("请填写有效的 SMTP 发信服务器和端口".to_owned());
+                }
+                cx.notify();
+                return;
+            }
+        }
         let id = account.id.clone();
         let Some(core) = self.mailbox.core.clone() else {
             // Sample mode: kept for the run.
+            if let Some((receive_only, _, _, _)) = smtp_update {
+                if receive_only {
+                    self.mail.sample_servers.receive_only.insert(id.clone());
+                } else {
+                    self.mail.sample_servers.receive_only.remove(&id);
+                }
+            }
             self.settings.sample_profiles.insert(
                 id.clone(),
                 waftmail_core::AccountProfile { display_name: updated.display_name.clone(), signature: updated.signature.clone() },
@@ -540,21 +702,74 @@ impl WaftApp {
                 a.alias = updated.alias.clone();
                 a.group = updated.group.clone();
             }
-            return self.profile_saved(Ok(()), window, cx);
+            self.refresh_compose_accounts(cx);
+            return self.profile_saved(Ok(()), false, window, cx);
         };
+        if let Some((receive_only, host, port_text, tls)) = smtp_update {
+            let port = if receive_only { 0 } else { port_text.parse::<u16>().unwrap_or(0) };
+            self.mail.accounts_page.profile_saving = true;
+            if let Some(smtp) = self.mail.accounts_page.editor.as_mut().and_then(|e| e.smtp.as_mut()) {
+                smtp.error = None;
+                smtp.verifying = !receive_only;
+            }
+            cx.notify();
+            let smtp_task = core.update_account_smtp(&id, receive_only, &host, port, &tls);
+            cx.spawn_in(window, async move |this, cx| {
+                let smtp_result = smtp_task.await;
+                match smtp_result {
+                    Ok(saved_account) => {
+                        let profile_result = if profile_changed {
+                            let core = core.clone();
+                            let id = id.clone();
+                            cx.background_spawn(crate::app::saves::guarded(async move {
+                                core.edit_mailbox_profile(&id, &original, &updated).map_err(|e| e.message().to_owned())
+                            }))
+                            .await
+                        } else {
+                            Ok(())
+                        };
+                        let _ = this.update_in(cx, |app, window, cx| {
+                            if let Some(smtp) = app.mail.accounts_page.editor.as_mut().and_then(|e| e.smtp.as_mut()) {
+                                smtp.verifying = false;
+                                smtp.original_receive_only = saved_account.server_config.receive_only;
+                                smtp.original_host = saved_account.server_config.smtp_host.clone();
+                                smtp.original_port = saved_account.server_config.smtp_port;
+                                smtp.original_tls = saved_account.server_config.smtp_tls.clone();
+                            }
+                            if profile_result.is_err() {
+                                app.load_account_details();
+                                app.refresh_compose_accounts(cx);
+                            }
+                            app.profile_saved(profile_result, false, window, cx);
+                        });
+                    }
+                    Err(err) => {
+                        let message = err.message().to_owned();
+                        let _ = this.update_in(cx, |app, window, cx| {
+                            app.profile_saved(Err(message), true, window, cx);
+                        });
+                    }
+                }
+            })
+            .detach();
+            return;
+        }
         // Saved through the app's own database writer, off the window's thread.
         self.mail.accounts_page.profile_saving = true;
         cx.notify();
         let task = cx.background_spawn(crate::app::saves::guarded(async move { core.edit_mailbox_profile(&id, &original, &updated).map_err(|e| e.message().to_owned()) }));
         cx.spawn_in(window, async move |this, cx| {
             let saved = task.await;
-            let _ = this.update_in(cx, |app, window, cx| app.profile_saved(saved, window, cx));
+            let _ = this.update_in(cx, |app, window, cx| app.profile_saved(saved, false, window, cx));
         })
         .detach();
     }
 
-    fn profile_saved(&mut self, saved: Result<(), String>, window: &mut Window, cx: &mut Context<Self>) {
+    fn profile_saved(&mut self, saved: Result<(), String>, smtp_error: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.mail.accounts_page.profile_saving = false;
+        if let Some(smtp) = self.mail.accounts_page.editor.as_mut().and_then(|e| e.smtp.as_mut()) {
+            smtp.verifying = false;
+        }
         let lang = self.lang;
         match saved {
             Ok(()) => {
@@ -567,10 +782,18 @@ impl WaftApp {
                     self.refresh_mailbox(None, window, cx);
                 }
                 self.load_account_details();
+                self.refresh_compose_accounts(cx);
                 self.close_profile_editor(cx);
                 self.toast(ToastKind::Success, lang.t("已保存"), None, cx);
             }
-            Err(message) => self.toast(ToastKind::Error, lang.diagnostic(&message), None, cx),
+            Err(message) => {
+                if smtp_error {
+                    if let Some(smtp) = self.mail.accounts_page.editor.as_mut().and_then(|e| e.smtp.as_mut()) {
+                        smtp.error = Some(message.clone());
+                    }
+                }
+                self.toast(ToastKind::Error, lang.diagnostic(&message), None, cx);
+            }
         }
         cx.notify();
     }
@@ -968,6 +1191,103 @@ impl WaftApp {
                 .when(!measuring, |d| d.child(div().w_full().child(field.clone())))
         };
         let saving = page.profile_saving;
+        let verifying_smtp = editor.smtp.as_ref().is_some_and(|s| s.verifying);
+        let smtp_section = editor.smtp.as_ref().map(|smtp| {
+            let receive_only = smtp.receive_only;
+            let tls = smtp.tls.as_str();
+            let seg_btn = |id: &'static str, probe_id: &'static str, text: &'static str, value: &'static str, active: bool, cx: &mut Context<Self>| {
+                div()
+                    .id(id)
+                    .h(px(28.))
+                    .px(px(8.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(if active { t.accent } else { t.border })
+                    .bg(if active { t.accent } else { p.bg })
+                    .text_color(if active { gpui::white().into() } else { t.ink_2 })
+                    .text_size(px(11.5))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .when(saving, |d| d.opacity(0.5))
+                    .child(text)
+                    .children(probe(probe_id))
+                    .when(!saving, |d| {
+                        d.on_click(cx.listener(move |app, _, _, cx| app.set_editor_smtp_tls(value, cx)))
+                    })
+            };
+            div()
+                .pt(px(10.))
+                .border_t_1()
+                .border_color(t.border_subtle)
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(div().text_size(px(11.5)).line_height(px(17.)).font_weight(FontWeight::MEDIUM).text_color(t.ink_2).child(lang.t("发信服务器 (SMTP)")))
+                .child(
+                    div()
+                        .id("profile-receive-only")
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_size(px(12.))
+                        .line_height(px(18.))
+                        .text_color(t.ink_2)
+                        .cursor_pointer()
+                        .child(crate::app::ai_ui::check_box(t, receive_only).when(saving, |d| d.opacity(0.5)))
+                        .child(lang.t("仅收信，不配置 SMTP"))
+                        .children(probe("profile-receive-only"))
+                        .when(!saving, |d| d.on_click(cx.listener(|app, _, _, cx| app.toggle_editor_receive_only(cx)))),
+                )
+                .when(!receive_only, |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .child(label(lang.t("SMTP 主机")))
+                                    .child(boxed(&smtp.host, 32., false, cx).children(probe("profile-smtp-host"))),
+                            )
+                            .child(
+                                div()
+                                    .w(px(76.))
+                                    .flex_none()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .child(label(lang.t("SMTP 端口")))
+                                    .child(boxed(&smtp.port, 32., false, cx).children(probe("profile-smtp-port"))),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .child(label(lang.t("SMTP 加密")))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .child(seg_btn("profile-smtp-tls-tls", "profile-smtp-tls-tls", "SSL/TLS", "tls", tls == "tls", cx))
+                                            .child(seg_btn("profile-smtp-tls-starttls", "profile-smtp-tls-starttls", "STARTTLS", "starttls", tls == "starttls", cx)),
+                                    ),
+                            ),
+                    )
+                })
+                .when_some(smtp.error.as_ref(), |d, err| {
+                    d.child(div().text_size(px(11.5)).line_height(px(16.5)).text_color(t.red).child(lang.diagnostic(err)))
+                })
+        });
         let content = div()
             .pt(px(10.))
             .border_t_1()
@@ -1001,6 +1321,7 @@ impl WaftApp {
             // descent below it.
             .child(div().flex().flex_col().child(line_label(lang.t("发件人显示名称"))).child(boxed(&editor.name, 32., false, cx)))
             .child(div().flex().flex_col().pb(px(6.)).child(line_label(lang.t("默认邮件签名"))).child(boxed(&editor.signature, 50., true, cx)))
+            .children(smtp_section)
             .child(
                 div()
                     .flex()
@@ -1011,9 +1332,25 @@ impl WaftApp {
                             .when(!saving, |d| d.on_click(cx.listener(|app, _, _, cx| app.close_profile_editor(cx)))),
                     )
                     .child(
-                        press_button(t, "profile-save", lang.t(if saving { "保存中…" } else { "保存资料" }), None, Variant::Primary, Size::Sm, false, None, saving)
-                            .children(probe("profile-save"))
-                            .when(!saving, |d| d.on_click(cx.listener(|app, _, window, cx| app.save_profile(window, cx)))),
+                        press_button(
+                            t,
+                            "profile-save",
+                            lang.t(if verifying_smtp {
+                                "验证中…"
+                            } else if saving {
+                                "保存中…"
+                            } else {
+                                "保存资料"
+                            }),
+                            None,
+                            Variant::Primary,
+                            Size::Sm,
+                            false,
+                            None,
+                            saving,
+                        )
+                        .children(probe("profile-save"))
+                        .when(!saving, |d| d.on_click(cx.listener(|app, _, window, cx| app.save_profile(window, cx)))),
                     ),
             )
             .into_any_element();

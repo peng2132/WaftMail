@@ -133,6 +133,20 @@ export const api = {
     invoke<void>("edit_account_profile", { accountId, original, updated }),
   updateAccountPassword: (accountId: string, password: string) =>
     invoke<Account>("update_account_password", { accountId, password }),
+  updateAccountSmtp: (
+    accountId: string,
+    receiveOnly: boolean,
+    smtpHost: string,
+    smtpPort: number,
+    smtpTls: string
+  ) =>
+    invoke<Account>("update_account_smtp", {
+      accountId,
+      receiveOnly,
+      smtpHost,
+      smtpPort,
+      smtpTls,
+    }),
   reviewSyncOps: () =>
     invoke<
       Array<{

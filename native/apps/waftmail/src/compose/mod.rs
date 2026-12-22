@@ -263,6 +263,8 @@ pub struct ComposeEnv {
     /// this build has no decision model; Send then goes on with the keyword check alone, as
     /// the app does when the model is off.
     pub decision_check: Option<DecisionCheck>,
+    /// Opens Settings › 账号 with the SMTP editor expanded for a receive-only account.
+    pub on_open_account_smtp: Option<Rc<dyn Fn(String, &mut App)>>,
 }
 
 /// See [`ComposeEnv::decision_check`].
@@ -378,6 +380,14 @@ pub(crate) fn open_windows(cx: &App) -> Vec<WindowHandle<ComposeWindow>> {
     cx.try_global::<ComposeWindows>()
         .map(|w| w.open.iter().map(|(_, h)| *h).filter(|h| live.contains(&h.window_id())).collect())
         .unwrap_or_default()
+}
+
+/// Replaces the accounts known to every open compose window (e.g. after SMTP settings change).
+pub fn refresh_accounts(accounts: Vec<ComposeAccount>, cx: &mut App) {
+    for handle in open_windows(cx) {
+        let accounts = accounts.clone();
+        let _ = handle.update(cx, |view, _, cx| view.update_accounts(accounts, cx));
+    }
 }
 
 /// `closeComposeWindows`: asks every compose window to close the way the user would (each

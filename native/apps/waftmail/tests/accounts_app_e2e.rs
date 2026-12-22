@@ -216,15 +216,28 @@ fn receive_only_is_stored_and_tagged() {
         match what {
             "the 仅收信 mailbox is added" => Some("receive-only"),
             "the mailbox that sends is added" => Some("sending"),
+            "the 仅收信 mailbox enabled SMTP" => Some("smtp-enabled"),
             _ => None,
         }
     });
     let logins = logins.lock().unwrap().clone();
     // 测试收信连接 and adding the 仅收信 mailbox never reached the SMTP server; adding the other
-    // one checked its SMTP sign-in.
+    // one checked its SMTP sign-in, and enabling SMTP on the first verified SMTP again.
     assert_eq!(logins.first(), Some(&("the 仅收信 mailbox is added".to_owned(), 0)), "{logins:?}");
-    assert!(logins.get(1).is_some_and(|(what, n)| what == "the mailbox that sends is added" && *n >= 1), "{logins:?}");
-    for step in ["测试收信连接 passed", "stored without an outgoing server and synced", "kept its SMTP server", "tagged the 仅收信 mailbox and not the other"] {
+    let after_second = logins.get(1).and_then(|(what, n)| (what == "the mailbox that sends is added").then_some(*n));
+    assert!(after_second.is_some_and(|n| n >= 1), "{logins:?}");
+    assert!(
+        logins.get(2).is_some_and(|(what, n)| what == "the 仅收信 mailbox enabled SMTP" && *n > after_second.unwrap()),
+        "{logins:?}"
+    );
+    for step in [
+        "测试收信连接 passed",
+        "stored without an outgoing server and synced",
+        "kept its SMTP server",
+        "tagged the 仅收信 mailbox and not the other",
+        "enabled SMTP on the 仅收信 mailbox without losing mail",
+        "restored receive-only on the first mailbox",
+    ] {
         assert!(lines.iter().any(|l| l.contains(step)), "{step}: {lines:#?}");
     }
     assert!(servers._smtp.state.lock().unwrap().messages.is_empty());
