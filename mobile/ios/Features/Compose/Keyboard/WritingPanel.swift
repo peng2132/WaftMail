@@ -34,7 +34,7 @@ struct WritingPanel: View {
         guard !model.editor.isBlank else { return model.ask() }
         model.keyboard.closePanel { [model] in
             model.keyboard.hide()
-            model.extra = .polish(polish)
+            model.app.router.present(.polish(polish, draftId: model.id))
         }
     }
 

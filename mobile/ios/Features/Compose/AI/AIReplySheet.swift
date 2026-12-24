@@ -29,7 +29,7 @@ struct AIReplySheet: View {
         VStack(spacing: 0) {
             SheetHeader(Text("AI 回复")) {
                 if app.aiEnabled {
-                    GlassIconButton("快捷回复设置", icon: "slider.horizontal.3") { open(.settings(.aiReply)) }
+                    GlassIconButton("快捷回复设置", icon: "slider.horizontal.3") { app.router.visit(.settings(.aiReply)) }
                 }
             }
             if app.aiEnabled { choices } else { setup }
@@ -110,7 +110,7 @@ struct AIReplySheet: View {
         VStack(spacing: 18) {
             Text("先选一个 AI 服务，填好密钥就能用。也可以连自己电脑上的模型。").font(15).lineSpacing(3).foregroundStyle(.ink2)
                 .balanced().padding(.horizontal, 12)
-            Button("去设置") { open(.settings(.ai)) }.buttonStyle(.wide())
+            Button("去设置") { app.router.visit(.settings(.ai)) }.buttonStyle(.wide())
         }
         .padding(EdgeInsets(top: 0, leading: 16, bottom: 16, trailing: 16))
     }
@@ -135,11 +135,6 @@ struct AIReplySheet: View {
         app.router.dismiss()
         app.router.compose(.aiReply(
             threadId: threadId, messageId: messageId, all: toAll && answer.hasOthers, intent: intent, tone: tone, instruction: instruction))
-    }
-
-    private func open(_ route: Route) {
-        app.router.dismissAll()
-        app.router.push(route)
     }
 
     private func load() async {

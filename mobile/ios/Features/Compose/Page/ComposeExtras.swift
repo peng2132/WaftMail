@@ -11,7 +11,6 @@ struct ComposeExtras: ViewModifier {
     func body(content: Content) -> some View {
         content
             .sheet(isPresented: isOpen(.contacts)) { ContactPicker(model: model) }
-            .sheet(item: polish) { PolishSheet(model: model, polish: $0) }
             .sheet(item: $model.doubts) { SendCheckSheet(model: model, doubts: $0) }
             .fullScreenCover(isPresented: isOpen(.camera)) { CameraView { model.attachPhoto($0) }.ignoresSafeArea() }
             .fullScreenCover(isPresented: isOpen(.scanner)) { ScannerView { model.attachScan($0) }.ignoresSafeArea() }
@@ -36,12 +35,6 @@ struct ComposeExtras: ViewModifier {
 
     private func isOpen(_ extra: ComposeModel.Extra) -> Binding<Bool> {
         Binding { model.extra == extra } set: { if !$0, model.extra == extra { model.extra = nil } }
-    }
-
-    private var polish: Binding<Polish?> {
-        Binding {
-            if case .polish(let polish) = model.extra { polish } else { nil }
-        } set: { if $0 == nil, case .polish = model.extra { model.extra = nil } }
     }
 
     private var isChoosingSender: Binding<Bool> { Binding { !model.senderChoices.isEmpty } set: { if !$0 { model.senderChoices = [] } } }

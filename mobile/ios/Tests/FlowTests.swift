@@ -157,6 +157,22 @@ import Testing
         #expect(try await comesTrue(within: 10) { try await isTrue(of: gone, \.inInbox) })
     }
 
+    /// The letter opened from a card lies on the cards, and has buttons of its own.
+    @Test func aCardGoesWithItsLetter() async throws {
+        let pile = FlowPile()
+        await pile.update(in: app)
+        let card = try #require(pile.top), next = pile.queue[1].id
+        app.mail.archive([card.thread], quiet: true)
+        #expect(try await comesTrue(within: 10) {
+            await pile.update(in: app)
+            return pile.top?.id == next
+        })
+        #expect(card.outcome == .archive && pile.done.map(\.id) == [card.id])
+        pile.stepBack(in: app)
+        #expect(pile.top === card)
+        #expect(try await comesTrue(within: 10) { try await app.core.thread(card.id)?.summary.inInbox == true })
+    }
+
     @Test func anAnswerIsOnlyWrittenWhereOneIsWaitedFor() async throws {
         let pile = FlowPile()
         await pile.update(in: app)

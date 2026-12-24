@@ -125,12 +125,5 @@ extension AppModel {
         Binding { self.settings[keyPath: setting] } set: { value in self.updateSettings { $0[keyPath: setting] = value } }
     }
 
-    /// Goes to the page of the AI service: back to it if it is behind this one.
-    func openAISettings() {
-        if let at = router.path.lastIndex(of: .settings(.ai)) {
-            router.path.removeSubrange((at + 1)...)
-        } else {
-            router.push(.settings(.ai))
-        }
-    }
+    func openAISettings() { router.push(.settings(.ai)) }
 }

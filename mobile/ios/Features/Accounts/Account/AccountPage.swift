@@ -205,7 +205,8 @@ private struct RemovalGroup: View {
         app.attempt {
             defer { isRemoving = false }
             try await app.core.removeAccount(account.id)
-            if !isLast { app.router.path.removeAll { $0 == .settings(.account(id: account.id)) } }
+            // The welcome page is below all sheets.
+            if isLast { app.router.dismissAll() } else { app.router.closeAll(.settings(.account(id: account.id))) }
             app.prefs.notifyScopes[account.id] = nil
             if app.prefs.defaultFrom == account.id { app.prefs.defaultFrom = nil }
             await app.reload()

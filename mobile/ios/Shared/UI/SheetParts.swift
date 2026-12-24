@@ -64,12 +64,13 @@ struct SheetFooter<Content: View>: View {
 
 extension View {
     /// The look every sheet shares. Put it on the content of the sheet.
-    func sheetStyle() -> some View {
+    func sheetStyle() -> some View { pageSheetStyle().environment(\.isOnSheet, true).presentationBackground(Color.sheet) }
+
+    /// For a sheet with pages, which look as they do anywhere else.
+    func pageSheetStyle() -> some View {
         frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .modifier(SheetSides())
             .foregroundStyle(.ink)
-            .environment(\.isOnSheet, true)
-            .presentationBackground(Color.sheet)
             .presentationDragIndicator(.visible)
     }
 

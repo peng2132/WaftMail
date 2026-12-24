@@ -5,6 +5,7 @@ import SwiftUI
 /// with them does not.
 struct FlowPage: View {
     @Environment(AppModel.self) private var app
+    @Environment(\.presentedId) private var id
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pile = FlowPile()
     @State private var grabbed: Grab?
@@ -64,10 +65,13 @@ struct FlowPage: View {
         .task(id: Trigger(revision: app.mailRevision, retries: retries)) { await pile.update(in: app) }
         .accessibilityAction(.escape) { app.router.dismiss() }
         .onChange(of: pile.top?.id) {
-            guard let thread = pile.top?.thread else { return }
+            guard isInView, let thread = pile.top?.thread else { return }
             AccessibilityNotification.Announcement("\(thread.participants.last?.displayName ?? ""), \(thread.title)").post()
         }
     }
+
+    /// No letter was opened from it, or that is closed again.
+    private var isInView: Bool { app.router.presented.first { $0.id == id }?.path.isEmpty != false }
 
     // MARK: Header
 
@@ -158,14 +162,8 @@ struct FlowPage: View {
         }
     }
 
-    /// The reader is there when this page has gone.
-    private func open(_ card: FlowCard) {
-        let order = pile.queue.map(\.id)
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) { app.router.push(.thread(ThreadRef(id: card.id, order: order)), from: .list(.inbox)) }
-        app.router.dismiss()
-    }
+    /// What is done with the letter there is done with its card as well.
+    private func open(_ card: FlowCard) { app.router.push(.thread(ThreadRef(id: card.id, order: pile.queue.map(\.id)))) }
 
     // MARK: Buttons
 

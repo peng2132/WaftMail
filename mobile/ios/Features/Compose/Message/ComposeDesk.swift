@@ -61,6 +61,9 @@ final class ComposeDesk {
     /// The message on screen.
     var current: ComposeModel? { open.last }
 
+    /// The message a sheet over its page is about.
+    func openMessage(_ id: String) -> ComposeModel? { open.first { $0.id == id } }
+
     /// Leaves the bottom of the lists.
     private func takeOff(_ model: ComposeModel) {
         waiting.removeAll { $0 === model }
@@ -273,7 +276,7 @@ final class ComposeDesk {
             app.toasts.ask(Question(
                 title: "可能已经发出去了", text: "上次投递结果未知。请先到“已发送”核对，没有的话再继续编辑，重新发送。", confirm: "去核对",
                 other: ("继续编辑", { [app] in app.router.compose(.draft(messageId: draft.id, confirmUncertain: true)) })
-            ) { [app] in app.router.show([.list(MailList(role: .sent))]) })
+            ) { [app] in app.router.visit(.list(MailList(role: .sent))) })
         }
     }
 }

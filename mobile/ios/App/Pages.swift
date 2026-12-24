@@ -8,7 +8,9 @@ enum Pages {
     /// In front of the app until it is open, and as long as there is no mailbox.
     @ViewBuilder static var welcome: some View { WelcomePage() }
 
-    @ViewBuilder static func page(_ route: Route) -> some View {
+    static func page(_ route: Route) -> some View { content(of: route).environment(\.page, route) }
+
+    @ViewBuilder private static func content(of route: Route) -> some View {
         switch route {
         case .list(let list): MailListPage(list: list)
         case .thread(let ref): ReaderPage(ref: ref)
@@ -39,6 +41,9 @@ enum Pages {
         case .addMailbox(let start): AddMailboxSheet(start: start)
         case .fixAccount(let id): FixAccountSheet(accountId: id)
         case .releaseNotes: ReleaseNotesSheet()
+        case .sentence(let text, let messageId, let language): SentenceSheet(text: text, messageId: messageId, language: language)
+        case .polish(let polish, let draftId): PolishSheet(polish: polish, draftId: draftId)
+        case .page(let route): page(route)
         }
     }
 

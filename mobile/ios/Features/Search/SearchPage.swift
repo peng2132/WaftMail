@@ -115,7 +115,7 @@ struct SearchPage: View {
         guard !model.hasStarted else { return }
         model.hasStarted = true
         model.scope = app.scope
-        if case .list(let list)? = app.router.lists.dropLast().last, let folder = app.folder(list.folderId) { model.scope = folder.accountId }
+        if case .list(let list)? = app.router.list(below: route), let folder = app.folder(list.folderId) { model.scope = folder.accountId }
     }
 
     private func close() {

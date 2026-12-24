@@ -37,10 +37,15 @@ extension ComposeModel {
     /// What the mailbox signs with, whether or not this message is signed.
     var offeredSignature: String { body.signature ?? account?.signature.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
 
-    /// Goes to where signatures are written. The message waits at the bottom of the lists meanwhile.
-    func openSignature() {
-        app.router.dismissAll()
-        app.router.push(.settings(.writing))
+    /// Goes to where signatures are written.
+    func openSignature() { visit(.settings(.writing)) }
+
+    /// Opens a page of the app over the message or, where there is room, beside it.
+    func visit(_ page: Route) {
+        guard app.router.showsPages else { return keyboard.goBelow { [app] in app.router.visit(page) } }
+        // The keyboard, or a panel in its place, lies across both pages.
+        keyboard.hide()
+        app.router.visit(page)
     }
 
     // MARK: The original

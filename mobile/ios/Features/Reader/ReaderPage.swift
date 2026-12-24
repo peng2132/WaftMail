@@ -4,8 +4,9 @@ import SwiftUI
 struct ReaderPage: View {
     let ref: ThreadRef
     @Environment(AppModel.self) private var app
+    @Environment(\.presentedId) private var stack
 
-    var body: some View { ReaderScreen(ref: ref, app: app) }
+    var body: some View { ReaderScreen(ref: ref, stack: stack, app: app) }
 }
 
 /// What the reader knows, for as long as it is open.
@@ -30,6 +31,8 @@ private struct ReaderScreen: View {
 
     /// What is to be on show. Beside a list it changes with every letter that is opened there.
     private let ref: ThreadRef
+    /// The sheet or cover it was opened from, if it was one.
+    private let stack: UUID?
     @State private var reading: Reading
     /// Which way the last step went: 1 is on to the next one.
     @State private var direction = 0
@@ -49,12 +52,12 @@ private struct ReaderScreen: View {
     @State private var search = MailSearch()
     @State private var list: MailingList?
     @State private var source: MessageDetail?
-    @State private var sentence: SentenceSheet.Sentence?
 
-    init(ref: ThreadRef, app: AppModel) {
+    init(ref: ThreadRef, stack: UUID?, app: AppModel) {
         self.app = app
         self.ref = ref
-        _reading = State(initialValue: app.router.memory(of: .thread(ref)) { Reading(ref) })
+        self.stack = stack
+        _reading = State(initialValue: app.router.memory(of: .thread(ref), on: stack) { Reading(ref) })
     }
 
     private var conversation: Conversation { reading.conversation }
@@ -86,19 +89,19 @@ private struct ReaderScreen: View {
         .toolbarTitleDisplayMode(.inline)
         .task(id: ref) { await turn(to: ref) }
         .task(id: conversation.id) { await conversation.load(app) }
-        .onChange(of: conversation.id, initial: true) { app.router.reading = conversation.id }
+        .onChange(of: conversation.id) { tellWhatIsRead() }
+        .onAppear(perform: tellWhatIsRead)
         // Folding an iPhone Duo draws the page anew, before the old one is gone.
-        .onDisappear { if app.router.reading == conversation.id, !app.router.path.contains(.thread(ref)) { app.router.reading = nil } }
+        .onDisappear { if stack == nil, app.router.reading == conversation.id, !app.router.path.contains(.thread(ref)) { app.router.reading = nil } }
         .task(id: conversation.phase == .ready ? conversation.id : nil) { await opened() }
         .onChange(of: app.mailRevision) { seen, _ in
             guard app.changedThreads(since: seen)?.contains(conversation.id) != false else { return }
             Task { await refresh() }
         }
-        .onChange(of: app.router.presented) { _, sheets in watch(sheets) }
+        .onChange(of: app.router.above(stack)) { _, sheet in watch(sheet) }
         .sheet(item: $source) { SourceSheet(message: $0) }
-        .sheet(item: $sentence) { SentenceSheet(sentence: $0) }
         .modifier(ReaderCommands(
-            ref: ref, conversation: conversation, actions: actions, isCovered: source != nil || sentence != nil,
+            ref: ref, stack: stack, conversation: conversation, actions: actions, isCovered: source != nil,
             canStep: { neighbour($0) != nil }, step: { way in Task { await step(way) } }
         ))
         .onScene("find") { isFinding = true }
@@ -120,7 +123,10 @@ private struct ReaderScreen: View {
     private var toolPlace: ToolbarItemPlacement? { barEdge != nil ? .bottomBar : width >= 600 ? .topBarTrailing : nil }
 
     /// The answer is being written on the page beside this one.
-    private var isBesideAnswer: Bool { app.router.writing != nil }
+    private var isBesideAnswer: Bool { stack == nil && app.router.writing != nil }
+
+    /// To the list beside it, and to what is asked about it there.
+    private func tellWhatIsRead() { if stack == nil { app.router.reading = conversation.id } }
 
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
         // A bar at the side leaves the whole height to the letter.
@@ -154,8 +160,7 @@ private struct ReaderScreen: View {
                 stopExpecting(after: 4)
             },
             find: { withAnimation(Motion.quick) { isFinding = true } },
-            showSource: { source = $0 },
-            translate: { sentence = $0 }
+            showSource: { source = $0 }
         )
     }
 
@@ -164,7 +169,7 @@ private struct ReaderScreen: View {
     /// Another one was opened from the list beside it. What is on show stays until that one is there.
     private func turn(to ref: ThreadRef) async {
         guard ref != reading.ref else { return }
-        let next = app.router.memory(of: .thread(ref)) { Reading(ref) }
+        let next = app.router.memory(of: .thread(ref), on: stack) { Reading(ref) }
         await next.conversation.load(app)
         guard !Task.isCancelled else { return }
         direction = 0
@@ -228,7 +233,7 @@ private struct ReaderScreen: View {
     /// say, and only then does it move, so that the list shows it go.
     private func leave(_ act: @escaping () -> Void) {
         // The answer of a server may come when the reader has left by hand.
-        guard app.router.isInView(.thread(ref)) else { return act() }
+        guard app.router.isInView(.thread(ref), on: stack) else { return act() }
         guard !isLeaving else { return }
         isLeaving = true
         Task {
@@ -239,7 +244,7 @@ private struct ReaderScreen: View {
             }
             app.router.close(.thread(ref))
             // Beside it, the list is in view all the time.
-            if !app.router.isSideBySide { try? await Task.sleep(for: .milliseconds(reduceMotion ? 50 : 320)) }
+            if stack != nil || !app.router.isSideBySide { try? await Task.sleep(for: .milliseconds(reduceMotion ? 50 : 320)) }
             act()
         }
     }
@@ -259,10 +264,10 @@ private struct ReaderScreen: View {
 
     /// Sheets that can take the conversation elsewhere close before their change arrives; one
     /// that was only closed changes nothing.
-    private func watch(_ sheets: [Router.Presented]) {
-        switch sheets.last?.content {
+    private func watch(_ sheet: Router.Presented?) {
+        switch sheet?.content {
         case .sheet(.snooze), .sheet(.move), .sheet(.security):
-            if app.router.isInView(.thread(ref)) { expectMove() }
+            if app.router.isInView(.thread(ref), on: stack) { expectMove() }
         case nil where leavesWhenMoved:
             stopExpecting(after: 1.5)
         default: break

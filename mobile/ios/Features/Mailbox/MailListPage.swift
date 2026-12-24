@@ -74,6 +74,7 @@ private struct MailListScreen: View {
 private struct ListUpdates: View {
     let page: ListPage
     @Environment(AppModel.self) private var app
+    @Environment(\.presentedId) private var stack
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
@@ -85,7 +86,8 @@ private struct ListUpdates: View {
             }
             .onChange(of: app.folders) {
                 // A folder that is gone has no list.
-                if let id = page.store.list.folderId, app.folder(id) == nil, app.router.isInView(.list(page.store.list)) { app.router.close(.list(page.store.list)) }
+                let route = Route.list(page.store.list)
+                if let id = page.store.list.folderId, app.folder(id) == nil, app.router.isInView(route, on: stack) { app.router.close(route) }
                 page.store.redraw(folders: app.folders)
             }
             .onChange(of: scenePhase) { if scenePhase == .active { page.store.redraw() } }

@@ -40,7 +40,7 @@ struct MailboxesPage: View {
         .toolbar {
             if barEdge == nil { ToolbarItem(placement: .principal) { BoxesTitle(scroll: scroll) } }
             ToolbarItem(placement: .topBarTrailing) {
-                Button("设置", systemImage: "gearshape") { app.router.path = [.settings(.root)] }.tint(.ink)
+                Button("设置", systemImage: "gearshape", action: app.router.openSettings).tint(.ink)
             }
             if barEdge != nil { SideTools {} }
         }
@@ -152,7 +152,7 @@ private struct BoxCell: View {
 
 extension Router {
     /// It is the list in the column beside the mailboxes.
-    func isOnShow(_ list: Route) -> Bool { hasSidebar && lists.first == list }
+    func isOnShow(_ list: Route) -> Bool { hasSidebar && lists.first == list && !lists.contains(.settings(.root)) }
 }
 
 /// How fresh the mail is, and which mailbox needs help.

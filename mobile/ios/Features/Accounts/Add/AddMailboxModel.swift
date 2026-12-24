@@ -3,7 +3,11 @@ import SwiftUI
 /// Adding a mailbox: what was filled in, what is known about its servers, and how far the
 /// connection has come. What was typed stays until the mailbox is connected.
 @Observable final class AddMailboxModel {
-    enum Page: Hashable { case form, connecting, connected, backup }
+    enum Page: Hashable {
+        case form, connecting, connected
+        /// `isFirst`: there was no mailbox yet when it was opened.
+        case backup(isFirst: Bool)
+    }
 
     /// The steps of connecting, in the order they happen.
     enum Step: Int, Comparable {
@@ -62,6 +66,8 @@ import SwiftUI
         self.app = app
         backup = BackupModel(app: app)
     }
+
+    func restore() { path = [.backup(isFirst: app.accounts.isEmpty)] }
 
     var isConnecting: Bool { path.last == .connecting }
     /// A careless swipe would throw away what was typed, or what is on its way.

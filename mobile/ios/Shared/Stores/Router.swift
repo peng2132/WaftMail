@@ -102,6 +102,12 @@ nonisolated enum SheetRoute: Hashable, Sendable {
     case addMailbox(AddMailboxStart)
     case fixAccount(id: String)
     case releaseNotes
+    /// The translation of a passage of a message. Without a language, into the one chosen in the settings.
+    case sentence(String, messageId: String, language: String? = nil)
+    /// Another version of the text of a message that is being written, by the AI.
+    case polish(Polish, draftId: String)
+    /// A page that is looked at for a moment, on top of a sheet that has no pages of its own.
+    case page(Route)
 }
 
 nonisolated enum CoverRoute: Hashable, Sendable {
@@ -113,12 +119,29 @@ nonisolated enum CoverRoute: Hashable, Sendable {
 
 /// Where the user is, and the way anywhere else: pages push on `path`, sheets and covers stack
 /// on top of each other.
+///
+/// The way back leads to the step just left, as it was left. So nothing closes for a page that is
+/// only looked at in between: `visit` opens it on top, whatever is there.
 @Observable final class Router {
     struct Presented: Identifiable, Equatable {
         enum Content: Hashable { case sheet(SheetRoute), cover(CoverRoute) }
 
         let id = UUID()
         var content: Content
+        /// The pages that were opened from it and lie on top of it.
+        var path: [Route] = []
+
+        /// The page it shows itself, if that is all it is there for.
+        var page: Route? { if case .sheet(.page(let page)) = content { page } else { nil } }
+
+        /// Whether pages can lie on it.
+        var holdsPages: Bool { page != nil || content == .cover(.flow) }
+
+        /// Its pages, the lowest first.
+        var pages: [Route] {
+            get { [page].compactMap(\.self) + path }
+            set { path = Array(newValue.dropFirst(page == nil ? 0 : 1)) }
+        }
     }
 
     /// A message put aside at the bottom of the lists while its writer looks something up.
@@ -159,32 +182,112 @@ nonisolated enum CoverRoute: Hashable, Sendable {
     var presented: [Presented] = [] { didSet { forget() } }
     var docked: [Docked] = []
 
-    @ObservationIgnored private var memory: [Route: AnyObject] = [:]
+    /// A page, and the sheet or cover it lies on, if it does.
+    private struct Place: Hashable {
+        var stack: Presented.ID?
+        var page: Route
+    }
+
+    @ObservationIgnored private var memory: [Place: AnyObject] = [:]
     @ObservationIgnored private var sheetMemory: [SheetRoute: AnyObject] = [:]
+
+    // MARK: Pages
+
+    /// Every page that is open, also those on sheets and covers.
+    var pages: [Route] { path + presented.flatMap(\.pages) }
+
+    /// The sheet or cover in front, if it is one that pages can lie on.
+    private var front: Int? { presented.last?.holdsPages == true ? presented.count - 1 : nil }
 
     /// Opens a page, from another one if that is known: what that one had open makes room.
     func push(_ route: Route, from page: Route? = nil) {
+        func open(on pages: inout [Route]) {
+            if let page, let at = pages.lastIndex(of: page) { pages.replaceSubrange((at + 1)..., with: [route]) } else { pages.append(route) }
+        }
+        if let front { return open(on: &presented[front].pages) }
         // Beside a message that is being written.
         if writing != nil { readsOnLeft = true }
-        if let page, let at = path.lastIndex(of: page) { path.replaceSubrange((at + 1)..., with: [route]) } else { path.append(route) }
+        open(on: &path)
     }
 
-    /// Closes a page, wherever it stands.
+    /// Opens a page to look something up, from wherever the user is, a sheet included. Everything
+    /// stays as it is below it, down to what was typed.
+    func visit(_ route: Route) {
+        if showsPages || front != nil { push(route) } else { present(.page(route)) }
+    }
+
+    /// Opens the settings on top of what is there, or goes back to their first page.
+    func openSettings() {
+        if let at = path.lastIndex(of: .settings(.root)) { path.removeSubrange((at + 1)...) } else { push(.settings(.root)) }
+    }
+
+    /// Closes a page, wherever it stands; if it is open twice, the upper one.
     func close(_ page: Route) {
-        guard let at = path.lastIndex(of: page) else { return }
-        if isSideBySide, page.isList { lists = lists.filter { $0 != page } } else { path.remove(at: at) }
+        if let level = presented.lastIndex(where: { $0.pages.contains(page) }) {
+            // The sheet that is only there for this page goes with it.
+            if let at = presented[level].path.lastIndex(of: page) { presented[level].path.remove(at: at) } else { presented.removeSubrange(level...) }
+        } else if let at = path.lastIndex(of: page) {
+            if isSideBySide, page.isList { lists = lists.filter { $0 != page } } else { path.remove(at: at) }
+        }
     }
 
-    /// Whether nothing covers a page that was opened.
-    func isInView(_ page: Route) -> Bool { path.last == page || isSideBySide && (opened.last == page || left.last == page) }
+    /// Closes a page everywhere: what it was about is gone.
+    func closeAll(_ page: Route) { while pages.contains(page) { close(page) } }
+
+    /// Whether no other page covers one that was opened. `stack`: the sheet or cover it lies on.
+    func isInView(_ page: Route, on stack: Presented.ID? = nil) -> Bool {
+        if let stack { return presented.first { $0.id == stack }?.pages.last == page }
+        return path.last == page || isSideBySide && (opened.last == page || left.last == page)
+    }
+
+    /// The list a page was opened from.
+    func list(below page: Route) -> Route? {
+        let pages = presented.last { $0.pages.contains(page) }?.pages ?? path
+        return pages.lastIndex(of: page).flatMap { pages[..<$0].last(where: \.isList) }
+    }
 
     /// What a page knows, for as long as it is open. A window that changes its shape draws its
     /// pages anew, in other places; there they go on with this.
-    func memory<Memory: AnyObject>(of page: Route, _ make: () -> Memory) -> Memory {
-        if let known = memory[page] as? Memory { return known }
+    func memory<Memory: AnyObject>(of page: Route, on stack: Presented.ID?, _ make: () -> Memory) -> Memory {
+        let place = Place(stack: stack, page: page)
+        if let known = memory[place] as? Memory { return known }
         let new = make()
-        if path.contains(page) { memory[page] = new }
+        if isOpen(place) { memory[place] = new }
         return new
+    }
+
+    /// The same for a page that does not know where it lies: the upper one, if it is open twice.
+    func memory<Memory: AnyObject>(of page: Route, _ make: () -> Memory) -> Memory {
+        memory(of: page, on: presented.last { $0.pages.contains(page) }?.id, make)
+    }
+
+    private func isOpen(_ place: Place) -> Bool {
+        guard let stack = place.stack else { return path.contains(place.page) }
+        return presented.contains { $0.id == stack && $0.pages.contains(place.page) }
+    }
+
+    private func forget() {
+        memory = memory.filter { isOpen($0.key) }
+        sheetMemory = sheetMemory.filter { isPresented($0.key) }
+    }
+
+    // MARK: Sheets and covers
+
+    /// No sheet or cover is in front of the pages.
+    var showsPages: Bool { presented.count == (writing == nil ? 0 : 1) }
+
+    /// A page has something of its own in front: a photo, a file, the system's sheet for sharing.
+    var isBehind: Bool {
+        let window = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first
+        let first = window?.rootViewController?.presentedViewController
+        let shown = first.map { Array(sequence(first: $0, next: \.presentedViewController)).count } ?? 0
+        return shown > presented.count - (onPage == nil ? 0 : 1)
+    }
+
+    /// The sheet or cover right above the pages, or above those on another one.
+    func above(_ stack: Presented.ID?) -> Presented? {
+        let level = if let stack { presented.firstIndex { $0.id == stack }.map { $0 + 1 } } else { onPage == nil ? 0 : 1 }
+        return level.flatMap { $0 < presented.count ? presented[$0] : nil }
     }
 
     /// What a sheet knows, which can become a page and a sheet again.
@@ -196,11 +299,6 @@ nonisolated enum CoverRoute: Hashable, Sendable {
     }
 
     func isPresented(_ sheet: SheetRoute) -> Bool { presented.contains { $0.content == .sheet(sheet) } }
-
-    private func forget() {
-        memory = memory.filter { path.contains($0.key) }
-        sheetMemory = sheetMemory.filter { isPresented($0.key) }
-    }
 
     func present(_ sheet: SheetRoute) {
         // Another passage of the letter takes the place of the one before.
@@ -286,10 +384,16 @@ nonisolated enum CoverRoute: Hashable, Sendable {
     var lists: [Route] {
         get { path.filter(\.isList) }
         set {
-            guard newValue != lists else { return }
-            // Going back on the left does not take the letter from the right.
-            let letter: [Route] = if case .thread? = opened.first { opened } else { [] }
-            path = newValue + letter
+            let places = path.indices.filter { path[$0].isList }, now = places.map { path[$0] }
+            guard newValue != now else { return }
+            var pages = newValue
+            // Going back, there is again what was there before, on both sides.
+            if newValue.count < now.count, now.starts(with: newValue) { pages = Array(path[..<places[newValue.count]]) }
+            // Only a letter stays on the right all the while. Beside the settings are their own pages.
+            if case .thread? = opened.first, newValue.last != .settings(.root) {
+                pages = pages[..<(pages.lastIndex(where: \.isList).map { $0 + 1 } ?? 0)] + opened
+            }
+            path = pages
         }
     }
 
@@ -300,8 +404,10 @@ nonisolated enum CoverRoute: Hashable, Sendable {
     }
 
     private var openedRange: Range<Int> {
-        guard let end = path.lastIndex(where: { !$0.isList }) else { return path.endIndex..<path.endIndex }
-        let start = path[..<end].lastIndex(where: \.isList).map { $0 + 1 } ?? 0
+        // A letter that was there before the settings waits below them.
+        let own = path[(path.lastIndex(of: .settings(.root)).map { $0 + 1 } ?? 0)...]
+        guard let end = own.lastIndex(where: { !$0.isList }) else { return path.endIndex..<path.endIndex }
+        let start = own[..<end].lastIndex(where: \.isList).map { $0 + 1 } ?? own.startIndex
         return start..<(end + 1)
     }
 }

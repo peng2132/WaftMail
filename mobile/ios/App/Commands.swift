@@ -14,7 +14,7 @@ struct WaftCommands: Commands {
 
     var body: some Commands {
         CommandGroup(replacing: .appSettings) {
-            item(Text("设置"), icon: "gearshape", .settings) { app.router.path = [.settings(.root)] }
+            item(Text("设置"), icon: "gearshape", .settings, run: app.router.openSettings)
         }
         CommandGroup(replacing: .newItem) {
             item(Text("写新邮件"), icon: "square.and.pencil", .compose) { app.router.compose(.new(from: app.scope)) }
@@ -62,9 +62,14 @@ struct WaftCommands: Commands {
 
     /// Something that can be done as long as nothing is in front of the pages.
     private func item(_ name: Text, icon: String, _ shortcut: Shortcut, run: @escaping () -> Void) -> some View {
-        Button { if isFree, !Self.isBehind { run() } } label: { Label { name } icon: { Image(systemName: icon) } }
+        item(name, icon: icon, shortcut, isPossible: app.router.showsPages, run: run)
+    }
+
+    private func item(_ name: Text, icon: String, _ shortcut: Shortcut, isPossible: Bool, run: @escaping () -> Void) -> some View {
+        let isPossible = isPossible && isFree
+        return Button { if isPossible, !app.router.isBehind { run() } } label: { Label { name } icon: { Image(systemName: icon) } }
             .keyboardShortcut(shortcut.menuKey)
-            .disabled(!isFree)
+            .disabled(!isPossible)
     }
 
     /// One of the places looked at most.
@@ -72,10 +77,10 @@ struct WaftCommands: Commands {
         item(Text(name), icon: icon, shortcut) { app.router.path = [route] }
     }
 
-    /// Something that can be done with the letter on show.
+    /// Something that can be done with the letter on show, wherever that lies.
     private func deed(_ name: LocalizedStringKey, icon: String, _ shortcut: Shortcut) -> some View {
         let own = pages.letter?.deeds[shortcut]
-        return item(Text(own ?? name), icon: icon, shortcut) { pages.letter?.run(shortcut) }.disabled(own == nil)
+        return item(Text(own ?? name), icon: icon, shortcut, isPossible: own != nil) { pages.letter?.run(shortcut) }
     }
 
     private func search() {
@@ -95,15 +100,8 @@ struct WaftCommands: Commands {
     /// The lock or a question is above everything.
     private var isCovered: Bool { AppLock.shared.isCovered || app.toasts.question != nil }
 
-    /// The pages are in front, and no sheet.
     private var isFree: Bool {
-        guard case .ready = app.phase, !app.accounts.isEmpty, !isCovered else { return false }
-        return app.router.presented.count == (app.router.writing == nil ? 0 : 1)
-    }
-
-    /// A page has something of its own in front: a photo, a file, the system's sheet for sharing.
-    private static var isBehind: Bool {
-        let window = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first
-        return window?.rootViewController?.presentedViewController != nil
+        guard case .ready = app.phase else { return false }
+        return !app.accounts.isEmpty && !isCovered
     }
 }

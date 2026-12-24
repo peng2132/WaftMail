@@ -2,7 +2,7 @@ import SwiftUI
 
 /// What the AI can do to a text that is there: first the text as a whole, then length, tone and
 /// language in pairs. The values are the names the mail code uses.
-enum Polish: String, CaseIterable, Identifiable {
+nonisolated enum Polish: String, CaseIterable, Identifiable {
     case polish, grammar, organize
     case shorter, formal, english = "translate_en"
     case longer, friendly, chinese = "translate_zh"

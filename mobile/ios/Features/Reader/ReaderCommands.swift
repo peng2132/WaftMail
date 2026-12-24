@@ -3,6 +3,7 @@ import SwiftUI
 /// Gives the letter on show to the menus of an iPad and the keys of a keyboard.
 struct ReaderCommands: ViewModifier {
     let ref: ThreadRef
+    let stack: UUID?
     let conversation: Conversation
     let actions: ReaderActions
     /// A sheet of the reader's own is in front of it.
@@ -21,9 +22,10 @@ struct ReaderCommands: ViewModifier {
     }
 
     private var letter: OpenLetter? {
-        guard !isCovered, app.router.isInView(.thread(ref)), let deeds = ReaderDeeds(conversation, app: app, actions: actions) else { return desk.clear() }
+        guard !isCovered, app.router.isInView(.thread(ref), on: stack), app.router.above(stack) == nil,
+              let deeds = ReaderDeeds(conversation, app: app, actions: actions) else { return desk.clear() }
         // While it is being answered, the answer is what counts.
-        var all = app.router.writing == nil ? deeds.forMenus : [:]
+        var all = stack != nil || app.router.writing == nil ? deeds.forMenus : [:]
         all[.find] = .init("在邮件里查找", run: actions.find)
         if canStep(-1) { all[.previous] = .init("上一封") { step(-1) } }
         if canStep(1) { all[.next] = .init("下一封") { step(1) } }

@@ -16,13 +16,13 @@ private struct AddMailboxFlow: View {
     init(app: AppModel, start: AddMailboxStart) {
         self.start = start
         let model = AddMailboxModel(app: app)
-        if start == .backup { model.path = [.backup] }
+        if start == .backup { model.restore() }
         _model = State(initialValue: model)
     }
 
     var body: some View {
         NavigationStack(path: $model.path) {
-            ProviderGrid(model: model, restore: restore)
+            ProviderGrid(model: model)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) { Button(role: .close) { dismiss() }.tint(.ink) }
                 }
@@ -31,7 +31,9 @@ private struct AddMailboxFlow: View {
                     case .form: MailboxForm(model: model)
                     case .connecting: ConnectingPage(model: model)
                     case .connected: ConnectedPage(model: model)
-                    case .backup: SheetPage(Text("从备份恢复")) { BackupContent(model: model.backup, isRestoring: true) }
+                    // Once there are mailboxes, all that can be done with the backup.
+                    case .backup(let isFirst):
+                        SheetPage(isFirst ? Text("从备份恢复") : Text("备份与同步")) { BackupContent(model: model.backup, isRestoring: isFirst) }
                     }
                 }
         }
@@ -52,20 +54,11 @@ private struct AddMailboxFlow: View {
             #endif
         }
     }
-
-    /// The settings have a page for this. While there is no mailbox there are no settings to go
-    /// to, so it opens here.
-    private func restore() {
-        guard !model.app.accounts.isEmpty else { return model.path = [.backup] }
-        dismiss()
-        model.app.router.push(.settings(.backup))
-    }
 }
 
 /// The services to choose from.
 private struct ProviderGrid: View {
     var model: AddMailboxModel
-    var restore: () -> Void
 
     var body: some View {
         let iCloud = model.app.iCloud, waiting = iCloud.waiting.count
@@ -97,7 +90,7 @@ private struct ProviderGrid: View {
                 Button { model.pick(.other) } label: {
                     Cell(Text("其他邮箱"), detail: Text("自动查找服务器，支持 IMAP 和 POP3")) { CellIcon("at") } trailing: { CellValue() }
                 }
-                Button(action: restore) {
+                Button(action: model.restore) {
                     Cell(Text("从备份恢复"), detail: Text("用 WebDAV 里的备份一次登录所有邮箱")) {
                         CellIcon("clock.arrow.circlepath")
                     } trailing: {

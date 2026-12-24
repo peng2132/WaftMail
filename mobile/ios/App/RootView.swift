@@ -126,7 +126,8 @@ private struct MainPages: View {
                 NavigationSplitView(columnVisibility: $shown) {
                     Pages.mailboxes.knowsItsBars().navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 360)
                 } content: {
-                    PageStack(path: $router.left.after(first), first: first).navigationSplitViewColumnWidth(min: 320, ideal: 375, max: 430)
+                    PageStack(path: $router.left.after(first)) { Pages.page(first).id(first.place) }
+                        .navigationSplitViewColumnWidth(min: 320, ideal: 375, max: 430)
                 } detail: {
                     RightPage()
                 }
@@ -146,7 +147,7 @@ private struct MainPages: View {
 
     private var lists: some View {
         @Bindable var router = app.router
-        return PageStack(path: $router.left, hidesSidebarButton: true)
+        return PageStack(path: $router.left, hidesSidebarButton: true) { Pages.mailboxes }
     }
 }
 
@@ -178,7 +179,7 @@ private struct RightPage: View {
     @ViewBuilder private var opened: some View {
         @Bindable var router = app.router
         if let first = router.opened.first {
-            PageStack(path: $router.opened.after(first), first: first)
+            PageStack(path: $router.opened.after(first)) { Pages.page(first).id(first.place) }
         } else {
             NavigationStack { Pages.nothingOpen(beside: router.lists.last).knowsItsBars() }
         }
@@ -195,29 +196,22 @@ private extension Route {
     var place: Route { if case .thread = self { .thread(ThreadRef(id: "")) } else { self } }
 }
 
-/// Pages on top of each other. At the bottom are the mailboxes, or the first page given.
-private struct PageStack: View {
+/// Pages on top of each other. The one at the bottom is none of the path.
+private struct PageStack<Bottom: View>: View {
     @Binding var path: [Route]
-    var first: Route?
     /// The mailboxes are one of the pages, and no column of their own that could be hidden.
     var hidesSidebarButton = false
+    @ViewBuilder var bottom: Bottom
 
     var body: some View {
         NavigationStack(path: $path) {
-            Group { if let first { page(first).id(first.place) } else { Pages.mailboxes.modifier(bars) } }
+            withBars(bottom)
                 // A page that takes the place of another, as when a notification opens, starts afresh.
-                .navigationDestination(for: Route.self) { page($0).id($0) }
+                .navigationDestination(for: Route.self) { withBars(Pages.page($0)).id($0) }
         }
     }
 
-    private func page(_ route: Route) -> some View { Pages.page(route).environment(\.page, route).modifier(bars) }
-
-    private var bars: Bars { Bars(hidesSidebarButton: hidesSidebarButton) }
-
-    private struct Bars: ViewModifier {
-        var hidesSidebarButton: Bool
-        func body(content: Content) -> some View { content.toolbar(removing: hidesSidebarButton ? .sidebarToggle : nil).knowsItsBars() }
-    }
+    private func withBars(_ page: some View) -> some View { page.toolbar(removing: hidesSidebarButton ? .sidebarToggle : nil).knowsItsBars() }
 }
 
 /// The sheets and covers of the router, each presented from the one below it.
@@ -230,14 +224,9 @@ private struct PresentedStack: ViewModifier {
     func body(content: Content) -> some View {
         let isPageLeaving = page != nil && !app.router.presented.contains { $0.id == page }
         content.sheets(item, isPageLeaving: isPageLeaving) { if case .cover = $0.content { true } else { false } } page: { presented in
-            Group {
-                switch presented.content {
-                case .sheet(let route): Pages.sheet(route)
-                case .cover(let route): Pages.cover(route)
-                }
-            }
-            .environment(\.presentedId, presented.id)
-            .modifier(PresentedStack(level: level + 1, page: presented.id))
+            PresentedPage(presented: presented)
+                .environment(\.presentedId, presented.id)
+                .modifier(PresentedStack(level: level + 1, page: presented.id))
         }
     }
 
@@ -246,6 +235,36 @@ private struct PresentedStack: ViewModifier {
             if value == nil { app.router.sheetLeft(at: level) }
         }
     }
+}
+
+/// One of them, with the pages that were opened from it on top.
+private struct PresentedPage: View {
+    var presented: Router.Presented
+    @Environment(AppModel.self) private var app
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        switch presented.content {
+        case .sheet(.page(let route)):
+            PageStack(path: path) {
+                Pages.page(route).toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button(role: .close) { dismiss() }.tint(.ink) }
+                }
+            }
+            .pageSheetStyle()
+        case .sheet(let route): Pages.sheet(route)
+        // It has buttons of its own at the top.
+        case .cover(.flow): PageStack(path: path) { Pages.cover(.flow).toolbar(.hidden, for: .navigationBar) }
+        case .cover(let route): Pages.cover(route)
+        }
+    }
+
+    /// On its way out it keeps the pages it had.
+    private var path: Binding<[Route]> {
+        Binding { level.map { app.router.presented[$0].path } ?? presented.path } set: { if let level { app.router.presented[level].path = $0 } }
+    }
+
+    private var level: Int? { app.router.presented.firstIndex { $0.id == presented.id } }
 }
 
 private struct OpeningFailure: View {

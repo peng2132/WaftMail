@@ -130,7 +130,9 @@ private struct NoteRoom: ViewModifier {
     func body(content: Content) -> some View {
         content
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame = $0 }
-            .onChange(of: holds ? frame : nil, initial: true) { _, room in app.toasts.rooms[id] = room }
+            .onChange(of: holds ? frame : nil) { _, room in app.toasts.rooms[id] = room }
+            // Another page may cover this one for a while.
+            .onAppear { app.toasts.rooms[id] = holds ? frame : nil }
             .onDisappear { app.toasts.rooms[id] = nil }
     }
 }

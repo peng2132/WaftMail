@@ -20,6 +20,7 @@ struct ComposeSheet: View {
         .presentationDragIndicator(.visible)
         .onAppear(perform: open)
         .onChange(of: isPresented) { close() }
+        .onChange(of: app.router.above(id) == nil) { if $1, isPresented { model?.keyboard.comeBack() } }
         .onDisappear(perform: close)
     }
 

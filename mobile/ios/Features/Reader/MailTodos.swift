@@ -41,7 +41,7 @@ private struct TodoList: View {
                 Color.hairline.frame(height: 0.5).padding(.vertical, 6)
                 Button {
                     isOpen = false
-                    app.router.push(.todos)
+                    app.router.visit(.todos)
                 } label: {
                     HStack {
                         Text("全部待办").font(16)
@@ -106,7 +106,7 @@ extension AppModel {
     /// Looks for something to do in a message. `known`: something was found in it before.
     func extractTodos(from message: MessageDetail, known: Bool) {
         guard aiEnabled else {
-            return toasts.show("先在设置里开启 AI 助手", icon: "sparkles", undoTitle: "去设置") { self.router.push(.settings(.ai)) }
+            return toasts.show("先在设置里开启 AI 助手", icon: "sparkles", undoTitle: "去设置") { self.router.visit(.settings(.ai)) }
         }
         attempt {
             self.toasts.show("正在提取待办…", icon: "sparkles", seconds: 60)
@@ -117,7 +117,7 @@ extension AppModel {
             }
             if found.added > 0 {
                 Haptic.success()
-                self.toasts.show("提取到 \(found.added) 项待办", icon: "checklist", undoTitle: "查看") { self.router.push(.todos) }
+                self.toasts.show("提取到 \(found.added) 项待办", icon: "checklist", undoTitle: "查看") { self.router.visit(.todos) }
             } else {
                 self.toasts.show(known ? "待办都已经在了" : "这封邮件里没有要做的事", icon: "checklist")
             }

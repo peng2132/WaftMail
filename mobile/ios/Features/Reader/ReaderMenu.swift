@@ -8,7 +8,6 @@ struct ReaderActions {
     var perform: (() -> Void) -> Void
     var find: () -> Void
     var showSource: (MessageDetail) -> Void
-    var translate: (SentenceSheet.Sentence) -> Void
 }
 
 /// Everything that can be done with a conversation, behind the "more" button. What is about
@@ -63,7 +62,7 @@ struct ReaderMenu: View {
         if translation.language == nil {
             let isEnglish = Languages.isSame(translation.target, "en")
             Button(isEnglish ? "翻译" : "翻译成英文", systemImage: "translate") {
-                actions.translate(.init(text: mail.content.text, messageId: latest.id, target: isEnglish ? nil : "en"))
+                app.router.present(.sentence(mail.content.text, messageId: latest.id, language: isEnglish ? nil : "en"))
             }
             .disabled(mail.content.text.isEmpty)
         } else if translation.state == .original {

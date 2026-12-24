@@ -62,7 +62,7 @@ import Testing
             ScrollView {
                 MessageView(
                     conversation: conversation, message: message,
-                    actions: ReaderActions(leave: { $0() }, perform: { $0() }, find: {}, showSource: { _ in }, translate: { _ in })
+                    actions: ReaderActions(leave: { $0() }, perform: { $0() }, find: {}, showSource: { _ in })
                 )
                 .padding(20)
             }

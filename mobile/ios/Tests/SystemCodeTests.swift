@@ -44,6 +44,18 @@ import UIKit
         app.router.show([.list(.inbox)])
     }
 
+    @Test func whatWasThereStaysBelowTheLetter() async throws {
+        for isWriting in [true, false] {
+            let thread = try await arrive()
+            if isWriting { app.router.compose(.new()) } else { app.router.present(.flow) }
+            let before = app.router.presented.map(\.content)
+            codes.open()
+            #expect(app.router.pages == [.list(.inbox), .thread(ThreadRef(id: thread.id))])
+            #expect(app.router.presented.map(\.content).starts(with: before))
+            app.router.show([.list(.inbox)])
+        }
+    }
+
     @Test func aNewerOneTakesThePlaceOfTheOneBefore() async throws {
         let thread = try await arrive()
         codes.use()

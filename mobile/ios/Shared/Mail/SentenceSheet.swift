@@ -3,13 +3,10 @@ import SwiftUI
 
 /// The translation of a few words selected in a mail.
 struct SentenceSheet: View {
-    struct Sentence: Identifiable {
-        let id = UUID()
-        var text: String
-        var messageId: String
-        /// The language to translate into; without one, the language chosen in the settings.
-        var target: String?
-    }
+    let text: String
+    let messageId: String
+    /// The language to translate into; without one, the language chosen in the settings.
+    var language: String?
 
     private enum Answer {
         case waiting
@@ -18,8 +15,8 @@ struct SentenceSheet: View {
     }
 
     @Environment(AppModel.self) private var app
+    @Environment(\.presentedId) private var id
     @Environment(\.dismiss) private var dismiss
-    let sentence: Sentence
     @State private var target = ""
     @State private var answer = Answer.waiting
 
@@ -28,10 +25,10 @@ struct SentenceSheet: View {
             SheetHeader(Text(Words.translation)) { dismiss() }
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    if let language = Languages.name(Languages.of(sentence.text)) {
-                        Text(verbatim: language).font(13).foregroundStyle(.ink3).padding(.bottom, 4)
+                    if let written = Languages.name(Languages.of(text)) {
+                        Text(verbatim: written).font(13).foregroundStyle(.ink3).padding(.bottom, 4)
                     }
-                    Text(verbatim: sentence.text).font(17).lineSpacing(5).foregroundStyle(.ink2)
+                    Text(verbatim: text).font(17).lineSpacing(5).foregroundStyle(.ink2)
                     Rectangle().fill(.hairline).frame(height: 1).padding(.vertical, 16)
                     result
                 }
@@ -54,8 +51,11 @@ struct SentenceSheet: View {
         }
         .sheetStyle()
         .presentationDetents([.medium, .large])
-        .task { await translate() }
+        // Again when the settings that were opened from here are closed: it may work now.
+        .task(id: isInFront) { if isInFront, !isDone { await translate() } }
     }
+
+    private var isInFront: Bool { app.router.above(id) == nil }
 
     private var isDone: Bool { if case .text = answer { true } else { false } }
 
@@ -71,13 +71,7 @@ struct SentenceSheet: View {
             Text(verbatim: reason).font(15).foregroundStyle(.ink2)
             HStack(spacing: 24) {
                 Button("重试") { Task { await translate() } }
-                if !app.isOffline {
-                    Button("翻译设置") {
-                        dismiss()
-                        app.router.dismissAll()
-                        app.router.push(.settings(.translation))
-                    }
-                }
+                if !app.isOffline { Button("翻译设置") { app.router.visit(.settings(.translation)) } }
             }
             .font(15, .semibold)
             .foregroundStyle(.brandText)
@@ -89,12 +83,12 @@ struct SentenceSheet: View {
     private func translate() async {
         answer = .waiting
         do {
-            if let wanted = sentence.target {
-                target = wanted
+            if let language {
+                target = language
             } else {
                 target = Languages.target(try await app.core.translationConfig())
             }
-            let request = TranslateSegmentsRequest(messageId: sentence.messageId, targetLang: target, segments: [sentence.text], forceRefresh: false)
+            let request = TranslateSegmentsRequest(messageId: messageId, targetLang: target, segments: [text], forceRefresh: false)
             let response = try await app.core.translate(request)
             guard let text = response.translations.first?.flatMap(\.self), !text.isEmpty else { throw CoreError(message: String(localized: "翻译失败，请重试")) }
             answer = .text(text, service: CoreText.localized(response.providerLabel))

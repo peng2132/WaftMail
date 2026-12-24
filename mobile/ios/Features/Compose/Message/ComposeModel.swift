@@ -104,10 +104,7 @@ final class ComposeModel {
     // MARK: Its page
 
     /// What is open over the page.
-    enum Extra: Hashable {
-        case contacts, camera, scanner, files, photos, link
-        case polish(Polish)
-    }
+    enum Extra { case contacts, camera, scanner, files, photos, link }
 
     var extra: Extra?
     /// The writer is telling the AI what to write.

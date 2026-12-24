@@ -14,7 +14,6 @@ struct MailBodyView: View {
     var bleed: CGFloat = 0
 
     @State private var own: MailBody?
-    @State private var sentence: SentenceSheet.Sentence?
 
     var body: some View {
         Group {
@@ -26,7 +25,6 @@ struct MailBodyView: View {
             if content == nil { own = mail }
             await mail.load(app)
         }
-        .sheet(item: $sentence) { SentenceSheet(sentence: $0) }
     }
 
     /// What the body on screen is read from.
@@ -69,7 +67,7 @@ struct MailBodyView: View {
     private var actions: MailWebActions {
         MailWebActions(
             open: { MailLinks.open($0, words: $1, in: message, app: app) },
-            translate: { sentence = .init(text: $0, messageId: message.id) },
+            translate: { app.router.present(.sentence($0, messageId: message.id)) },
             ask: app.aiEnabled ? { app.router.present(.ask(threadId: message.threadId, messageId: message.id, quote: $0)) } : nil
         )
     }

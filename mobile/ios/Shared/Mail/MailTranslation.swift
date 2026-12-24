@@ -52,8 +52,7 @@ final class MailTranslation {
                 guard !app.isOffline else { return app.toasts.show(error: error) }
                 Haptic.warning()
                 app.toasts.show("\(error.localizedDescription)", icon: "exclamationmark.circle", seconds: 7, undoTitle: "翻译设置") {
-                    app.router.dismissAll()
-                    app.router.push(.settings(.translation))
+                    app.router.visit(.settings(.translation))
                 }
             }
         }

@@ -79,11 +79,10 @@ final class Drafting {
         accept()
     }
 
-    /// The message waits at the bottom of the lists meanwhile.
+    /// Back from there, it can be tried again.
     func openSettings() {
-        accept()
-        model.app.router.dismissAll()
-        model.app.router.push(.settings(.ai))
+        problem?.needsSettings = false
+        model.visit(.settings(.ai))
     }
 
     /// The bar goes; the version on screen is the message's text.

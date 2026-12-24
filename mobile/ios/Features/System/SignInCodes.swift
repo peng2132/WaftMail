@@ -23,7 +23,7 @@ import SwiftUI
     /// Came while the app was locked or not in front.
     @ObservationIgnored private(set) var held: Arrival?
     /// Where the user was when the last one came.
-    @ObservationIgnored private var pathAtArrival: [Route] = []
+    @ObservationIgnored private var pagesAtArrival: [Route] = []
     @ObservationIgnored private let app = AppModel.shared
     @ObservationIgnored private var timer: Task<Void, Never>?
 
@@ -37,14 +37,14 @@ import SwiftUI
         #endif
         // A code has served its purpose once its letter was opened or read, wherever that was.
         Task {
-            for await _ in Observations({ (self.app.mailRevision, self.app.router.path) }) { await self.closeIfDone() }
+            for await _ in Observations({ (self.app.mailRevision, self.app.router.pages) }) { await self.closeIfDone() }
         }
     }
 
     // MARK: Arriving
 
     func receive(_ notch: SignInNotch) async {
-        pathAtArrival = app.router.path
+        pagesAtArrival = app.router.pages
         let arrival = Arrival(notch: notch, letter: await letter(of: notch))
         if UIApplication.shared.applicationState == .active, !AppLock.shared.isCovered { return show(arrival) }
         held = arrival
@@ -115,12 +115,21 @@ import SwiftUI
         }
     }
 
-    /// The rest of the capsule: opens the letter.
+    /// The rest of the capsule: opens the letter, on top of what is there.
     func open() {
         guard let arrival, isOpen else { return }
+        // Nothing can be opened above a page of the system, such as the one that waits for this code.
+        let isBehind = app.router.isBehind
+        if isBehind, !arrival.notch.opensLink { return use() }
         close()
         CodeActivity.end()
-        app.open(thread: arrival.letter?.id, message: arrival.notch.messageId, of: arrival.letter?.accountId)
+        if isBehind {
+            app.open(thread: arrival.letter?.id, message: arrival.notch.messageId, of: arrival.letter?.accountId)
+        } else if let letter = arrival.letter {
+            app.router.visit(.thread(ThreadRef(id: letter.id, messageId: arrival.notch.messageId)))
+        } else if !app.router.showsPages || !app.router.isInView(.list(.inbox)) {
+            app.router.visit(.list(.inbox))
+        }
     }
 
     /// A tap on it outside the app.
@@ -200,9 +209,9 @@ import SwiftUI
     /// on the screen already when the code came, a letter counts as read by itself: that says nothing.
     private func isDone(_ thread: String?) async -> Bool {
         guard let thread else { return false }
-        let path = app.router.path
-        let isOnScreen = path.contains { if case .thread(let ref) = $0 { ref.id == thread } else { false } }
-        if isOnScreen { return path != pathAtArrival }
+        let pages = app.router.pages
+        let isOnScreen = pages.contains { if case .thread(let ref) = $0 { ref.id == thread } else { false } }
+        if isOnScreen { return pages != pagesAtArrival }
         let query = ThreadQuery(folderRole: FolderRole.inbox.rawValue, onlyUnread: true, threadIds: [thread])
         return (try? await app.core.threads(query).isEmpty) == true
     }

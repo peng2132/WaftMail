@@ -3,6 +3,18 @@ import SwiftUI
 /// The AI's version of the text next to the writer's own. Nothing changes in the message until it
 /// is taken over.
 struct PolishSheet: View {
+    var polish: Polish
+    @State private var model: ComposeModel?
+
+    init(polish: Polish, draftId: String) {
+        self.polish = polish
+        _model = State(initialValue: ComposeDesk.shared.openMessage(draftId))
+    }
+
+    var body: some View { if let model { PolishPage(model: model, polish: polish) } }
+}
+
+private struct PolishPage: View {
     var model: ComposeModel
     var polish: Polish
     @State private var version = PolishedText()
@@ -40,7 +52,7 @@ struct PolishSheet: View {
             VStack(alignment: .leading, spacing: 12) {
                 Text(verbatim: problem.text).font(15).foregroundStyle(.ink2)
                 Button(problem.needsSettings ? "去设置" : "重试") {
-                    if problem.needsSettings { model.drafting.openSettings() } else { version.start(polish, model) }
+                    if problem.needsSettings { version.openSettings(app) } else { version.start(polish, model) }
                 }
                 .font(15, .semibold)
                 .foregroundStyle(.brandText)
@@ -127,6 +139,12 @@ private final class PolishedText {
             }
             (requestId, isWriting) = (nil, false)
         }
+    }
+
+    /// Back from there, it can be tried again.
+    func openSettings(_ app: AppModel) {
+        problem?.needsSettings = false
+        app.router.visit(.settings(.ai))
     }
 
     func stop(_ model: ComposeModel) {

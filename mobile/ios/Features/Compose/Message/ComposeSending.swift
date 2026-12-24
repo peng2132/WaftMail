@@ -45,11 +45,7 @@ extension ComposeModel {
                 withAnimation(Motion.standard) { self.showsAllFields = true }
                 if others.count == 1 { self.setAccount(others[0].id) } else { self.senderChoices = others }
             })
-        ) { [app] in
-            // The message waits at the bottom of the lists meanwhile.
-            app.router.dismissAll()
-            app.router.push(.settings(.account(id: account.id)))
-        })
+        ) { [weak self] in self?.visit(.settings(.account(id: account.id))) })
     }
 
     // MARK: The look before sending

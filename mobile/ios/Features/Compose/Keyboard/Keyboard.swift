@@ -31,6 +31,8 @@ final class Keyboard {
     @ObservationIgnored var isInEditor: () -> Bool = { false }
     @ObservationIgnored private weak var field: UIResponder?
     @ObservationIgnored private var isShownByPanel = false
+    /// A page lies over the message, and the panel stays open below it.
+    @ObservationIgnored private var isBelow = false
     @ObservationIgnored private var host: PanelHost?
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
 
@@ -63,7 +65,10 @@ final class Keyboard {
     }
 
     /// Lets go of the panels once the page is gone.
-    func dropPanels() { host = nil }
+    func dropPanels() {
+        host = nil
+        forgetPanel()
+    }
 
     func didFocus(_ field: UIResponder) { self.field = field }
 
@@ -92,10 +97,25 @@ final class Keyboard {
         if isShownByPanel, !Self.floats { hide() } else { showKeyboard() }
     }
 
+    /// Opens a page over the message. A panel in the keyboard's place is still there afterwards.
+    func goBelow(_ open: @escaping () -> Void) {
+        guard !Self.floats else { return closePanel(then: open) }
+        isBelow = panel != nil
+        open()
+    }
+
+    /// The page over the message has closed. After typing on it, the panel has no field any more.
+    func comeBack() {
+        guard isBelow else { return }
+        isBelow = false
+        if panel != nil, field?.isFirstResponder != true { focusEditor() }
+    }
+
     /// Closes the panel for something else that opens over the page.
     func closePanel(then open: @escaping () -> Void) {
+        let isLeaving = Self.floats && panel != nil
         closePanel()
-        guard Self.floats else { return open() }
+        guard isLeaving else { return open() }
         Task {
             // Nothing can come up while a panel beside its button is still leaving.
             try? await Task.sleep(for: .milliseconds(400))
@@ -105,8 +125,7 @@ final class Keyboard {
 
     func showKeyboard() {
         guard panel != nil else { return }
-        panel = nil
-        isShownByPanel = false
+        forgetPanel()
         guard !Self.floats else { return }
         guard let field else { return focusEditor() }
         field.reloadInputViews()
@@ -119,13 +138,12 @@ final class Keyboard {
     /// The next field that is typed in gets the keyboard.
     func forgetPanel() {
         panel = nil
-        isShownByPanel = false
+        (isShownByPanel, isBelow) = (false, false)
     }
 
     func hide() {
         field?.resignFirstResponder()
-        panel = nil
-        isShownByPanel = false
+        forgetPanel()
     }
 
     // MARK: Height
@@ -155,9 +173,7 @@ final class Keyboard {
 
     private func willHide() {
         isUp = false
-        guard !Self.floats else { return }
-        panel = nil
-        isShownByPanel = false
+        if !Self.floats, !isBelow { forgetPanel() }
     }
 }
 
