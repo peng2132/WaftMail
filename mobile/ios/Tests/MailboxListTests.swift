@@ -42,6 +42,18 @@ import Testing
         #expect(store.lines.first?.id == "day:" + days[0])
     }
 
+    /// Until the first mail of a mailbox is here, an empty list must not say that all is done.
+    @Test func theFirstMailOfAMailboxIsStillToCome() throws {
+        let known = try #require(app.accounts.first)
+        var new = known
+        (new.id, new.lastSyncedAt) = ("new", nil)
+        #expect(SyncState.last([known]) != nil)
+        #expect(SyncState.last([known, new]) == nil)
+        // One that cannot get any leaves the word to the others.
+        #expect(SyncState.last([known, new], failing: ["new"]) == SyncState.last([known]))
+        #expect(SyncState.last([new], failing: ["new"]) == nil)
+    }
+
     /// A page that is told once must not miss what the earlier of two changes was to.
     @Test func changesCloseTogetherAreAllSeen() {
         let seen = app.mailRevision

@@ -217,12 +217,35 @@ private struct ListEnd: View {
             if store.isFiltered {
                 BlankState(Text("这里没有邮件"), detail: store.filter == .unread ? Text("都读过了") : Text("换个分类看看"))
             } else {
-                BlankState(Text(store.list.role.empty.title), detail: store.list.role.empty.detail.map { Text($0) })
+                EmptyList(store: store)
             }
         case .ready where store.hasMore:
             ProgressView().frame(maxWidth: .infinity, minHeight: 64).task(id: store.lines.count) { store.loadMore() }
         case .ready:
             Color.clear.frame(height: 0)
+        }
+    }
+}
+
+/// Nothing is listed: all is done, or the first mail of a mailbox is on its way.
+private struct EmptyList: View {
+    let store: MailListStore
+    @State private var isComing = false
+
+    var body: some View {
+        let state = SyncState(app: store.app)
+        let role = store.list.role
+        Group {
+            if state.isFirst || isComing {
+                BlankState(state.isFirst ? state.text : Text("正在收信…"))
+            } else {
+                BlankState(Text(role.empty.title), detail: role.empty.detail.map { Text($0) })
+            }
+        }
+        .task(id: state.isFirst) {
+            // The mail is here a moment before the list has read it.
+            if !state.isFirst { try? await Task.sleep(for: .seconds(1)) }
+            isComing = state.isFirst
         }
     }
 }

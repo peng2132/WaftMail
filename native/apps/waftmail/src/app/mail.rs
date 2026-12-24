@@ -709,7 +709,7 @@ impl WaftApp {
     // ------------------------------------------------------------------ what the list shows
 
     /// The statuses of the mailboxes shown (`visibleSyncs`).
-    fn visible_syncs(&self) -> impl Iterator<Item = &SyncStatusPayload> {
+    pub(super) fn visible_syncs(&self) -> impl Iterator<Item = &SyncStatusPayload> {
         let active = self.sidebar.active_account.clone();
         self.mail.statuses.iter().filter(move |s| active.as_ref().is_none_or(|a| &s.account_id == a))
     }

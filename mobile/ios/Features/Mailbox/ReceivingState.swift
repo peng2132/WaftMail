@@ -13,6 +13,13 @@ struct SyncState {
 
     private var accounts: [Account] { app.accounts.filter { app.scope == nil || $0.id == app.scope } }
 
+    private var last: Date? {
+        Self.last(accounts, failing: Set(accounts.filter { app.isLockedOut($0) || app.syncStatuses[$0.id]?.state == "error" }.map(\.id)))
+    }
+
+    /// The first mail of a mailbox is still to come: an empty list does not mean that all is done.
+    var isFirst: Bool { last == nil }
+
     var text: Text {
         if pull?.phase == .fetching { return Text("正在收信…") }
         switch pull?.outcome {
@@ -29,9 +36,16 @@ struct SyncState {
             guard let long = running.compactMap(\.progress).first(where: { $0.total - $0.completed >= 100 }) else { return Text("正在收信…") }
             return Text("正在收信 \(long.completed) / \(long.total)")
         }
-        let healthy = accounts.filter { !app.isLockedOut($0) && app.syncStatuses[$0.id]?.state != "error" }
-        guard let oldest = (healthy.isEmpty ? accounts : healthy).map({ $0.lastSyncedAt ?? 0 }).min(), oldest > 0 else { return Text("还没有收过信") }
-        return Self.ago(Date(ms: oldest), now: now)
+        guard let last else { return Text("还没有收过信") }
+        return Self.ago(last, now: now)
+    }
+
+    /// When the mailbox that has waited the longest was up to date; `nil` if one has never been.
+    /// The `failing` ones count only where there is no other.
+    static func last(_ accounts: [Account], failing: Set<String> = []) -> Date? {
+        let healthy = accounts.filter { !failing.contains($0.id) }
+        let last = (healthy.isEmpty ? accounts : healthy).map { $0.lastSyncedAt ?? 0 }.min() ?? 0
+        return last > 0 ? Date(ms: last) : nil
     }
 
     static func ago(_ date: Date, now: Date) -> Text {
