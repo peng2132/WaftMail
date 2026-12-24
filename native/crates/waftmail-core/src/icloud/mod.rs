@@ -51,6 +51,17 @@ const AT_THE_LATEST: Duration = Duration::from_secs(15);
 /// When something waits for a letter, this long after mail came.
 const MAIL_SETTLED: Duration = Duration::from_secs(20);
 const EVERY: Duration = Duration::from_secs(300);
+/// iCloud Keychain brings a key without a word. While one is awaited, look this often,
+const KEY_EVERY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 15 });
+/// but only so many times: a keychain that is off never brings it.
+const KEY_LOOKS: u32 = 40;
+/// For so long after sync was turned on, this device may not be told of what is new in iCloud
+/// ([`Cloud::fetch`]). While Waft is in front, it then asks,
+const NEW_FOR: Duration = Duration::from_secs(15 * 60);
+/// this often.
+const ASK_EVERY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
+/// Later it asks when Waft comes to the front, but not again within this time.
+const ASK_AGAIN: Duration = Duration::from_secs(300);
 /// How long turning sync on waits for what may be in iCloud already.
 const FIRST_DOWNLOAD: Duration = Duration::from_secs(6);
 
@@ -122,6 +133,13 @@ fn platform() -> Option<Platform> {
     None
 }
 
+/// What the reader's other devices call this one, and its kind: `mac`, `iphone` or `ipad`.
+#[derive(Clone)]
+struct ThisDevice {
+    name: String,
+    kind: String,
+}
+
 #[derive(Clone, Default, PartialEq)]
 struct Live {
     on: bool,
@@ -133,10 +151,15 @@ struct Live {
 
 pub(crate) struct ICloud {
     platform: Option<Platform>,
-    /// The name and kind of this device.
-    device: Mutex<(String, String)>,
+    device: ThisDevice,
     live: Mutex<Live>,
     changed: Notify,
+    /// Something of another device came.
+    arrived: Notify,
+    /// Until when this device may not be told of what is new, and when it asked last.
+    new_until: Mutex<Option<Instant>>,
+    asked: Mutex<Option<Instant>>,
+    joined: Notify,
     /// Something waits for a letter this device doesn't have yet, and mail came.
     waiting: AtomicBool,
     mail_came: Notify,
@@ -170,11 +193,16 @@ pub(crate) fn start(core: &Core) {
 }
 
 fn start_with(core: &Core, platform: Option<Platform>) {
+    let told = core.host().try_state::<ThisDevice>().map(|device| device.inner().clone());
     let icloud = Arc::new(ICloud {
         platform,
-        device: Mutex::new((default_name(), if cfg!(target_os = "ios") { "iphone" } else { round::MAC }.into())),
+        device: told.unwrap_or_else(|| ThisDevice { name: default_name(), kind: round::MAC.into() }),
         live: Mutex::default(),
         changed: Notify::new(),
+        arrived: Notify::new(),
+        new_until: Mutex::default(),
+        asked: Mutex::default(),
+        joined: Notify::new(),
         waiting: AtomicBool::new(false),
         mail_came: Notify::new(),
         account_changed: AtomicBool::new(false),
@@ -184,7 +212,12 @@ fn start_with(core: &Core, platform: Option<Platform>) {
         return;
     }
     let Some(platform) = &icloud.platform else { return };
-    lock(&icloud.live).on = Memory::read(core.database()).is_ok_and(|memory| memory.on);
+    if let Ok(memory) = Memory::read(core.database()) {
+        lock(&icloud.live).on = memory.on;
+        if memory.on {
+            icloud.has_joined(Duration::from_millis(now().saturating_sub(memory.joined_at).try_into().unwrap_or(0)));
+        }
+    }
     let here = icloud.clone();
     let watching = core.database().watch_synced_tables(move || {
         if !IN_ROUND.get() {
@@ -197,7 +230,7 @@ fn start_with(core: &Core, platform: Option<Platform>) {
     let elsewhere = icloud.clone();
     platform.cloud.watch(Box::new(move |account_changed| {
         elsewhere.account_changed.fetch_or(account_changed, Ordering::SeqCst);
-        elsewhere.changed.notify_one();
+        elsewhere.arrived.notify_one();
     }));
     let mail = icloud.clone();
     core.host().listen_any(move |name, _| {
@@ -205,6 +238,7 @@ fn start_with(core: &Core, platform: Option<Platform>) {
             mail.mail_came.notify_one();
         }
     });
+    tauri::async_runtime::spawn(ask_at_first(core.clone(), icloud.clone()));
     tauri::async_runtime::spawn(run(core.clone(), icloud));
 }
 
@@ -216,16 +250,21 @@ fn default_name() -> String {
 }
 
 async fn run(core: Core, icloud: Arc<ICloud>) {
+    let mut looks = 0;
     loop {
         let (core, now) = (core.clone(), icloud.clone());
         let done = tauri::async_runtime::spawn_blocking(move || now.round(&core, false)).await;
         if let Ok(Err(e)) = done {
             tracing::warn!("iCloud sync: {e}");
         }
+        let locked = lock(&icloud.live).hold == Some(ICloudHold::Key);
+        looks = if locked { looks + 1 } else { 0 };
+        let pause = if (1..=KEY_LOOKS).contains(&looks) { KEY_EVERY } else { EVERY };
         let changed = tokio::select! {
+            () = icloud.arrived.notified() => false,
             () = icloud.changed.notified() => true,
             () = icloud.mail_came.notified() => timeout(MAIL_SETTLED, icloud.changed.notified()).await.is_ok(),
-            () = tokio::time::sleep(EVERY) => false,
+            () = tokio::time::sleep(pause) => false,
         };
         if changed {
             // More may come at once; but not for ever.
@@ -235,7 +274,43 @@ async fn run(core: Core, icloud: Arc<ICloud>) {
     }
 }
 
+/// While this device may not be told of what is new, it asks for it as long as Waft is in front.
+async fn ask_at_first(core: Core, icloud: Arc<ICloud>) {
+    loop {
+        icloud.joined.notified().await;
+        while icloud.may_miss_something() {
+            tokio::time::sleep(ASK_EVERY).await;
+            if lock(&icloud.live).on && crate::mail_notifications::in_use(core.host()) {
+                icloud.ask();
+            }
+        }
+    }
+}
+
 impl ICloud {
+    /// Sync was turned on this long ago.
+    fn has_joined(&self, ago: Duration) {
+        *lock(&self.new_until) = NEW_FOR.checked_sub(ago).map(|left| Instant::now() + left);
+        self.joined.notify_one();
+    }
+
+    /// Whether this device may not be told of what is new in iCloud.
+    fn may_miss_something(&self) -> bool {
+        lock(&self.new_until).is_some_and(|until| Instant::now() < until)
+    }
+
+    /// Has what is new brought here, unless that was asked for not long ago.
+    fn ask(&self) {
+        let Some(platform) = self.platform.as_ref().filter(|platform| platform.cloud.signed_in()) else { return };
+        // While sync is off, someone looks at what there is to turn it on for.
+        let pause = if self.may_miss_something() || !lock(&self.live).on { ASK_EVERY } else { ASK_AGAIN };
+        let mut asked = lock(&self.asked);
+        if asked.is_none_or(|last| last.elapsed() >= pause) {
+            *asked = Some(Instant::now());
+            platform.cloud.fetch();
+        }
+    }
+
     fn platform(&self) -> std::result::Result<&Platform, String> {
         self.platform.as_ref().ok_or_else(|| "这个版本的 Waft 不能使用 iCloud".into())
     }
@@ -252,14 +327,13 @@ impl ICloud {
     fn work<T>(&self, core: &Core, work: impl FnOnce(Device) -> std::result::Result<T, String>) -> std::result::Result<T, String> {
         let platform = self.platform()?;
         let _one = lock(&self.one_at_a_time);
-        let (name, kind) = lock(&self.device).clone();
         let device = Device {
             db: core.database(),
             cloud: &*platform.cloud,
             ring: &*platform.ring,
             secrets: &AppSecrets,
-            name: &name,
-            kind: &kind,
+            name: &self.device.name,
+            kind: &self.device.kind,
             now: now(),
         };
         IN_ROUND.set(true);
@@ -413,12 +487,10 @@ impl Core {
         }
     }
 
-    /// What the reader's other devices call this one, and its kind: `mac`, `iphone` or `ipad`.
+    /// What the reader's other devices call this one, and its kind: `iphone` or `ipad`. The app says
+    /// so before [`Core::start_mail`]; a Mac's name is known.
     pub fn set_icloud_device(&self, name: &str, kind: &str) {
-        if let Some(icloud) = self.icloud() {
-            *lock(&icloud.device) = (name.to_owned(), kind.to_owned());
-            icloud.changed.notify_one();
-        }
+        self.host().manage(ThisDevice { name: name.to_owned(), kind: kind.to_owned() });
     }
 
     /// Turns sync on: this device takes over what is in iCloud and adds what it has. What the
@@ -432,11 +504,12 @@ impl Core {
             // would do no harm, but it would look as if there were nothing.
             let platform = icloud.platform()?;
             let first = Instant::now();
-            platform.cloud.exchange();
+            platform.cloud.fetch();
             while !icloud.has_something() && first.elapsed() < FIRST_DOWNLOAD {
                 std::thread::sleep(Duration::from_millis(250));
             }
             icloud.work(core, round::turn_on)?;
+            icloud.has_joined(Duration::ZERO);
             icloud.round(core, false)
         })
     }
@@ -456,9 +529,13 @@ impl Core {
         self.with_icloud(|core, icloud| icloud.round(core, true))
     }
 
-    /// Syncs now, without waiting for the next round.
+    /// Syncs now, without waiting for the next round: Waft came to the front, or shows a page
+    /// about iCloud.
     pub fn sync_icloud(&self) -> impl Future<Output = Result<ICloudStatus>> + Send + 'static {
-        self.with_icloud(|core, icloud| icloud.round(core, false))
+        self.with_icloud(|core, icloud| {
+            icloud.ask();
+            icloud.round(core, false)
+        })
     }
 
     fn with_icloud(

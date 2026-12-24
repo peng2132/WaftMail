@@ -20,6 +20,9 @@ pub(crate) trait Cloud: Send + Sync {
     fn write(&self, name: &str, value: Option<&[u8]>) -> Result<(), String>;
     /// Hands what was written to the system and takes in what it has received.
     fn exchange(&self);
+    /// Has what other devices wrote brought here now. The system does so by itself, within seconds;
+    /// but not in the first minutes on a device that has only just begun to use this store.
+    fn fetch(&self);
     /// Calls `changed` whenever something of another device arrived, for the rest of the process;
     /// with `true` if this device is signed in to another Apple account now.
     fn watch(&self, changed: Box<dyn Fn(bool) + Send + Sync>);
@@ -150,6 +153,8 @@ impl Cloud for Folder {
     }
 
     fn exchange(&self) {}
+
+    fn fetch(&self) {}
 
     fn watch(&self, changed: Box<dyn Fn(bool) + Send + Sync>) {
         let folder = self.clone();

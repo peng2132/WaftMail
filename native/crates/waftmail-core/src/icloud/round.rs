@@ -69,7 +69,7 @@ pub(crate) struct Device<'a> {
 pub(crate) struct Memory {
     pub on: bool,
     device: String,
-    joined_at: i64,
+    pub joined_at: i64,
     pub last_synced_at: Option<i64>,
     /// iCloud has had our data for a while. If there is none now, it was deleted, or this is
     /// another Apple account.

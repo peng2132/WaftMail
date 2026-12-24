@@ -13,7 +13,7 @@ use super::round::{self, Applied, Device, Look, Memory, Outcome, Synced};
 use super::seal;
 use super::shelf::{Entry, Shelf};
 use super::store::{Cloud, Folder, KeyRing, Secrets, Service};
-use super::{ICloudAccess, ICLOUD_CHANGED, TEMPLATES_CHANGED};
+use super::{lock, start_with, ICloudAccess, Platform, ICLOUD_CHANGED, TEMPLATES_CHANGED};
 use crate::credentials::AccountSecret;
 use crate::db::icloud::{self as store, MailTodo};
 use crate::db::{Database, UpsertMessageInput};
@@ -127,7 +127,51 @@ impl Cloud for Store {
 
     fn exchange(&self) {}
 
+    fn fetch(&self) {}
+
     fn watch(&self, _: Box<dyn Fn(bool) + Send + Sync>) {}
+}
+
+/// iCloud's store on a device that has only just begun to use it: nothing comes unless asked for.
+struct Untold {
+    folder: Folder,
+    here: Mutex<BTreeMap<String, Vec<u8>>>,
+    asked: Arc<AtomicUsize>,
+    changed: Mutex<Option<Box<dyn Fn(bool) + Send + Sync>>>,
+}
+
+impl Cloud for Untold {
+    fn signed_in(&self) -> bool {
+        true
+    }
+
+    fn read(&self) -> Result<BTreeMap<String, Vec<u8>>, String> {
+        Ok(self.here.lock().unwrap().clone())
+    }
+
+    fn write(&self, name: &str, value: Option<&[u8]>) -> Result<(), String> {
+        let mut here = self.here.lock().unwrap();
+        match value {
+            Some(value) => _ = here.insert(name.into(), value.into()),
+            None => _ = here.remove(name),
+        }
+        self.folder.write(name, value)
+    }
+
+    fn exchange(&self) {}
+
+    fn fetch(&self) {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let there = self.folder.read().unwrap();
+        let before = std::mem::replace(&mut *self.here.lock().unwrap(), there.clone());
+        if let (true, Some(changed)) = (before != there, &*self.changed.lock().unwrap()) {
+            changed(false);
+        }
+    }
+
+    fn watch(&self, changed: Box<dyn Fn(bool) + Send + Sync>) {
+        *self.changed.lock().unwrap() = Some(changed);
+    }
 }
 
 struct Computer {
@@ -1136,6 +1180,9 @@ fn two_running_apps_keep_each_other_up_to_date() {
     let icloud = Dir::new();
     let open = |name: &str| {
         let core = Core::open(icloud.0.join(name)).unwrap();
+        if name == "phone" {
+            core.set_icloud_device("Anna's iPhone", "iphone");
+        }
         core.start_icloud_in(&icloud.0).unwrap();
         let heard = Arc::new(Mutex::new(Vec::new()));
         let sink = heard.clone();
@@ -1156,7 +1203,6 @@ fn two_running_apps_keep_each_other_up_to_date() {
     };
     use tauri::async_runtime::block_on as run;
     let ((mac, _), (phone, heard)) = (open("mac"), open("phone"));
-    phone.set_icloud_device("Anna's iPhone", "iphone");
     assert_eq!(mac.icloud_status().access, ICloudAccess::Ready);
     assert!(!mac.icloud_status().on);
 
@@ -1184,4 +1230,49 @@ fn two_running_apps_keep_each_other_up_to_date() {
     wait("the phone stayed on", &|| !phone.icloud_status().on);
     wait("the interface was not told", &|| heard.lock().unwrap().iter().any(|name| name == ICLOUD_CHANGED));
     assert!(phone.settings().unwrap().block_remote_images);
+}
+
+#[test]
+fn a_new_device_asks_for_what_is_new_while_waft_is_in_front() {
+    use tauri::async_runtime::block_on as run;
+    let icloud = Dir::new();
+    let mac = Core::open(icloud.0.join("mac")).unwrap();
+    mac.start_icloud_in(&icloud.0).unwrap();
+    let phone = Core::open(icloud.0.join("phone")).unwrap();
+    let (folder, asked) = (Folder::new(&icloud.0).unwrap(), Arc::new(AtomicUsize::new(0)));
+    let cloud = Untold { folder: folder.clone(), here: Mutex::default(), asked: asked.clone(), changed: Mutex::default() };
+    start_with(&phone, Some(Platform { cloud: Box::new(cloud), ring: Box::new(folder) }));
+    let wait = |what: &str, done: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(20), "{what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+
+    // The Mac begins while the phone already shows its first page.
+    run(mac.turn_on_icloud()).unwrap();
+    assert!(phone.icloud_status().devices.is_empty());
+    run(phone.sync_icloud()).unwrap();
+    wait("the page did not find the Mac", &|| phone.icloud_status().devices.len() == 1);
+    assert_eq!(run(phone.turn_on_icloud()).unwrap().devices.len(), 2);
+
+    // Nobody looks at the phone: no need to ask.
+    let before = asked.load(Ordering::SeqCst);
+    mac.update_settings(|settings| settings.block_remote_images = true).unwrap();
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(asked.load(Ordering::SeqCst), before);
+    assert!(!phone.settings().unwrap().block_remote_images);
+    phone.set_window_in_use(true);
+    wait("the phone did not ask", &|| phone.settings().unwrap().block_remote_images);
+
+    // Once it is told of what is new, it hardly has to.
+    let state = phone.icloud().unwrap();
+    *lock(&state.new_until) = None;
+    std::thread::sleep(Duration::from_millis(1100));
+    let before = asked.load(Ordering::SeqCst);
+    for _ in 0..3 {
+        run(phone.sync_icloud()).unwrap();
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), before);
 }

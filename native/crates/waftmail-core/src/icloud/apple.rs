@@ -18,8 +18,8 @@ use core_foundation::dictionary::CFDictionary;
 use core_foundation::string::{CFString, CFStringRef};
 use objc2::rc::autoreleasepool;
 use objc2_foundation::{
-    NSData, NSFileManager, NSNotification, NSNotificationCenter, NSNumber, NSString, NSUbiquitousKeyValueStore,
-    NSUbiquitousKeyValueStoreAccountChange, NSUbiquitousKeyValueStoreChangeReasonKey,
+    NSArray, NSData, NSFileManager, NSNotification, NSNotificationCenter, NSNumber, NSString, NSUbiquitousKeyValueStore,
+    NSUbiquitousKeyValueStoreAccountChange, NSUbiquitousKeyValueStoreChangeReasonKey, NSUbiquitousKeyValueStoreChangedKeysKey,
     NSUbiquitousKeyValueStoreDidChangeExternallyNotification,
 };
 use security_framework_sys::access_control::{
@@ -81,12 +81,15 @@ pub(super) fn device_name() -> String {
         let name = unsafe { SCDynamicStoreCopyComputerName(std::ptr::null(), std::ptr::null_mut()) };
         if name.is_null() { "Mac".into() } else { unsafe { CFString::wrap_under_create_rule(name) }.to_string() }
     }
-    // The iPhone app says it itself (`Core::set_icloud_device`).
+    // The phone app says it itself (`Core::set_icloud_device`).
     #[cfg(not(target_os = "macos"))]
     "iPhone".into()
 }
 
 struct KeyValueStore;
+
+/// When a device last asked for what is new.
+const ASKED: &str = "v1.asked";
 
 fn store() -> objc2::rc::Retained<NSUbiquitousKeyValueStore> {
     NSUbiquitousKeyValueStore::defaultStore()
@@ -121,12 +124,26 @@ impl Cloud for KeyValueStore {
         autoreleasepool(|_| store().synchronize());
     }
 
+    fn fetch(&self) {
+        // Only to deliver something new does the system turn to iCloud at once, and then it also
+        // brings what is new there. `synchronize` alone, or an old value, doesn't make it.
+        let _ = self.write(ASKED, Some(super::now().to_string().as_bytes()));
+        self.exchange();
+    }
+
     fn watch(&self, changed: Box<dyn Fn(bool) + Send + Sync>) {
         let block = RcBlock::new(move |notification: NonNull<NSNotification>| {
-            let reason = unsafe { notification.as_ref() }.userInfo().and_then(|info| {
-                info.objectForKey(unsafe { NSUbiquitousKeyValueStoreChangeReasonKey }.as_ref())?.downcast::<NSNumber>().ok()
+            let info = unsafe { notification.as_ref() }.userInfo();
+            let about = |key: &NSString| info.as_ref()?.objectForKey(key.as_ref());
+            let reason = about(unsafe { NSUbiquitousKeyValueStoreChangeReasonKey }).and_then(|reason| reason.downcast::<NSNumber>().ok());
+            let another_account = reason.is_some_and(|reason| reason.integerValue() == NSUbiquitousKeyValueStoreAccountChange as isize);
+            let names = about(unsafe { NSUbiquitousKeyValueStoreChangedKeysKey }).and_then(|names| names.downcast::<NSArray>().ok());
+            let only_asked = names.is_some_and(|names| {
+                names.len() == 1 && names.iter().all(|name| name.downcast::<NSString>().is_ok_and(|name| name.to_string() == ASKED))
             });
-            changed(reason.is_some_and(|reason| reason.integerValue() == NSUbiquitousKeyValueStoreAccountChange as isize));
+            if another_account || !only_asked {
+                changed(another_account);
+            }
         });
         let center = NSNotificationCenter::defaultCenter();
         let name = unsafe { NSUbiquitousKeyValueStoreDidChangeExternallyNotification };
