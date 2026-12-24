@@ -34,7 +34,7 @@ mod tests;
 
 pub use reply::{QuotedReply, ReplyMode};
 pub use window::ComposeWindow;
-pub(crate) use window::{demo_partial, domain_icon, mailbox_icon};
+pub(crate) use window::{demo_partial, domain_icon, forget_templates, mailbox_icon, template_names};
 
 // The main window's shortcuts that open a compose window (useHotkeys.ts): ⌘N and C write a new
 // message; R, ⇧R and F reply, reply to all and forward the open conversation.

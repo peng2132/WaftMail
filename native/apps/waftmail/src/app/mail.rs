@@ -389,8 +389,11 @@ impl WaftApp {
         // No 添加邮箱账号 here when there is no mailbox: the app opens it by itself only as
         // its welcome ends (FirstRunTour's `askForAccount`, app/tour.rs `sync_tour`).
         let watched = core.clone();
-        self.mail._activation = Some(cx.observe_window_activation(window, move |_, window, cx| {
+        self.mail._activation = Some(cx.observe_window_activation(window, move |app, window, cx| {
             watched.set_window_in_use(window.is_window_active() && !crate::system::window::main_hidden(cx));
+            if window.is_window_active() {
+                app.icloud_window_back(window, cx);
+            }
         }));
     }
 
