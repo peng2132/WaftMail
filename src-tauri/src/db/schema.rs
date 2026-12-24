@@ -440,8 +440,10 @@ fn ensure_perf_aux_schema(conn: &Connection) -> rusqlite::Result<()> {
          ) WITHOUT ROWID;
          CREATE INDEX IF NOT EXISTS idx_trash_origins_expiry ON trash_origins(trashed_at);
          CREATE INDEX IF NOT EXISTS idx_trash_origins_thread ON trash_origins(thread_id);
-         -- Where an IMAP conversation just archived was, so 撤销 still finds it once the
+         -- Where an IMAP conversation was before its last move, so 撤销 still finds it once the
          -- server has moved it: the move replaces the rows, and the conversation with them.
+         -- `moved_to` is where it went: the role of one of the mailbox's own folders, or the
+         -- id of a folder of the user's.
          CREATE TABLE IF NOT EXISTS archive_origins (
              thread_id TEXT NOT NULL,
              folder_id TEXT NOT NULL,
@@ -450,6 +452,7 @@ fn ensure_perf_aux_schema(conn: &Connection) -> rusqlite::Result<()> {
              account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
              rfc_message_id TEXT NOT NULL,
              archived_at INTEGER NOT NULL,
+             moved_to TEXT NOT NULL DEFAULT 'archive',
              PRIMARY KEY (thread_id, folder_id, remote_uid)
          ) WITHOUT ROWID;
          CREATE INDEX IF NOT EXISTS idx_archive_origins_expiry ON archive_origins(archived_at);
@@ -457,6 +460,15 @@ fn ensure_perf_aux_schema(conn: &Connection) -> rusqlite::Result<()> {
     )?;
 
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    // At first the table was only about the archive.
+    let knows_place: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('archive_origins') WHERE name='moved_to')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !knows_place {
+        tx.execute_batch("ALTER TABLE archive_origins ADD COLUMN moved_to TEXT NOT NULL DEFAULT 'archive';")?;
+    }
     let marked = tx.execute(
         "INSERT OR IGNORE INTO kv_settings (key, value_json) VALUES ('perf_aux_tables_v1', '1')",
         [],

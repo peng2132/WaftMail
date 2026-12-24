@@ -103,6 +103,9 @@ test-support = []
 # and `updater::testing` signs packages with a key made in the test. Without this feature (any
 # `cargo build`) none of those variables is read.
 test-updater = ["dep:ring", "dep:blake2"]
+# Debug builds of the iPhone app only (mobile/ios/Bridge, feature `demo`): stores a fictional
+# mailbox and plays its server (src/sample_mail.rs). Never in a shipped build.
+sample-mail = []
 # The packaging build of the shipped app only: the desktop's identifier, data directory and keychain
 # service (src/identity.rs). Refuses to compile with any of the test features above.
 production-identity = []

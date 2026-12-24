@@ -12,8 +12,11 @@ pub(crate) fn present(app: &AppHandle, db: &Database) {
     if mails.is_empty() {
         return;
     }
+    // The iPhone app shows the code itself, also while it is open.
     let settings = db.get_settings().ok().filter(|settings| {
-        cfg!(target_os = "macos") && settings.sign_in_notch && !crate::mail_notifications::in_use(app)
+        settings.sign_in_notch
+            && (cfg!(target_os = "ios")
+                || cfg!(target_os = "macos") && !crate::mail_notifications::in_use(app))
     });
     let (chosen, rest) = match settings {
         Some(_) => crate::sign_in::newest_fresh(mails, chrono::Utc::now().timestamp_millis()),
@@ -23,11 +26,11 @@ pub(crate) fn present(app: &AppHandle, db: &Database) {
     for mail in rest.iter().filter(|mail| mail.code.is_some()) {
         db.announce_as_new_mail(mail);
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     if let (Some(mail), Some(settings)) = (chosen, settings) {
         show(app, db, mail, &settings.language, None);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     let _ = (chosen, settings);
 }
 
@@ -55,6 +58,9 @@ fn words(language: &str) -> Words {
 /// What one notch shows: who sent it, what it is, and the button.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Notch {
+    /// The letter it came in, which the iPhone app can open.
+    #[allow(dead_code)]
+    pub message_id: String,
     pub sender: String,
     pub caption: &'static str,
     /// The code in groups, or the site the link opens.
@@ -70,6 +76,7 @@ pub(crate) fn notch(mail: &SignInMail, language: &str) -> Option<Notch> {
     let words = words(language);
     if let Some(code) = &mail.code {
         return Some(Notch {
+            message_id: mail.message_id.clone(),
             sender: mail.sender.clone(),
             caption: words.code,
             value: crate::sign_in::readable_code(code),
@@ -82,6 +89,7 @@ pub(crate) fn notch(mail: &SignInMail, language: &str) -> Option<Notch> {
     let link = mail.link.as_deref()?;
     let host = reqwest::Url::parse(link).ok()?.host_str()?.trim_start_matches("www.").to_owned();
     Some(Notch {
+        message_id: mail.message_id.clone(),
         sender: mail.sender.clone(),
         caption: words.link,
         value: host,
@@ -93,7 +101,7 @@ pub(crate) fn notch(mail: &SignInMail, language: &str) -> Option<Notch> {
 }
 
 /// `vouched` replaces the signature check, for letters Waft's own tests drop in.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn show(app: &AppHandle, db: &Database, mail: SignInMail, language: &str, vouched: Option<bool>) {
     let Some(notch) = notch(&mail, language) else { return };
     if !notch.opens_link {
@@ -122,7 +130,7 @@ fn show(app: &AppHandle, db: &Database, mail: SignInMail, language: &str, vouche
 }
 
 /// What the reader's provider, or the sender's own signature, says about the sender.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 async fn sender_auth(db: &Database, mail: &SignInMail) -> Result<crate::models::SenderDomainAuth, String> {
     use crate::models::{AuthMethod, ProviderKind, SenderDomainAuth};
     let account = db.get_account(&mail.account_id)?.ok_or("找不到所属账号")?;

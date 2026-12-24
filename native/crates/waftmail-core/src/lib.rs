@@ -14,13 +14,15 @@
 #[allow(dead_code, unused_imports, deprecated, clippy::all)]
 mod app {
     pub mod credentials;
-    // `db/mod.rs` as it is, plus one child module of ours: the app's write connection for the
-    // native client's own writes (see db_writer.rs). Its `mod schema;` and the rest still load
-    // from `src-tauri/src/db/`.
+    // `db/mod.rs` as it is, plus two child modules of ours: the app's write connection for the
+    // native client's own writes (see db_writer.rs), and what only the iPhone app asks for (see
+    // db_phone.rs). Its `mod schema;` and the rest still load from `src-tauri/src/db/`.
     pub mod db {
         include!("../../../../src-tauri/src/db/mod.rs");
         #[path = "../../../native/crates/waftmail-core/src/db_writer.rs"]
         pub(crate) mod native_writer;
+        #[path = "../../../native/crates/waftmail-core/src/db_phone.rs"]
+        pub mod phone;
     }
     pub mod http;
     // The AI assistant and mail translation, whole (src/translation.rs, src/assistant.rs).
@@ -92,6 +94,7 @@ use app::{ai, translate};
 use shim::http;
 
 pub use app::models;
+pub use app::db::phone::{FindRequest, FoundAttachment};
 pub use app::security::LinkPreview;
 
 /// Keep new Gmail sign-ins off until Google approves the requested scopes.
@@ -103,6 +106,9 @@ mod api;
 pub mod app_lock;
 mod events;
 pub mod sample;
+// A fictional mailbox without a server, for the iPhone app's Debug builds (sample_mail.rs).
+#[cfg(feature = "sample-mail")]
+pub mod sample_mail;
 mod service;
 // The reader's attachment, export and unsubscribe actions (reader_files.rs).
 mod reader_files;

@@ -24,7 +24,9 @@ use std::ffi::OsString;
 #[cfg(target_os = "macos")]
 use std::sync::Arc;
 
-use crate::api::{AgentAccess, Core, Result};
+#[cfg(target_os = "macos")]
+use crate::api::Result;
+use crate::api::{AgentAccess, Core};
 
 /// `AgentAccessStatus`: the access, whether the socket is listening, and the command an agent
 /// runs (this program with its data directory, quoted for a shell, then `agent`).

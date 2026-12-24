@@ -158,6 +158,11 @@ impl Core {
         Ok(self.database().list_allowed_image_senders()?)
     }
 
+    /// `allow_image_sender`: always loads this sender's pictures.
+    pub fn allow_image_sender(&self, email: &str) -> Result<()> {
+        Ok(self.database().allow_image_sender(email)?)
+    }
+
     /// `revoke_image_sender`.
     pub fn revoke_image_sender(&self, email: &str) -> Result<()> {
         Ok(self.database().revoke_image_sender(email)?)

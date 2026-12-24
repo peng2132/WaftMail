@@ -134,6 +134,21 @@ pub(crate) async fn edit_label_at(
     }
 }
 
+pub(crate) async fn create_label(db: &Database, account_id: &str, token: &str, name: &str) -> Result<String, String> {
+    create_label_at(db, account_id, token, name, GMAIL_BASE).await
+}
+
+pub(crate) async fn create_label_at(
+    db: &Database, account_id: &str, token: &str, name: &str, base: &str,
+) -> Result<String, String> {
+    super::folders::check_leaf_name(name, Some("/"))?;
+    let answer = crate::http::mail_api()?.post(format!("{base}/labels")).bearer_auth(token)
+        .json(&serde_json::json!({ "name": name })).send().await;
+    let label = super::folders::created_folder(answer).await?;
+    let id = label["id"].as_str().ok_or("Gmail 标签缺少编号")?;
+    db.add_label(account_id, label["name"].as_str().ok_or("Gmail 标签缺少名称")?, id, None)
+}
+
 pub(crate) async fn sync_gmail_at(
     db: &Database,
     account_id: &str,

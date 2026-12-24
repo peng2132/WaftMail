@@ -25,6 +25,9 @@ use std::sync::{Mutex, RwLock};
 
 use zeroize::Zeroizing;
 
+#[cfg(target_os = "ios")]
+mod ios;
+
 /// The service name the desktop app stores its credentials under.
 pub const DESKTOP_SERVICE: &str = "app.waftmail.desktop";
 
@@ -166,6 +169,10 @@ impl Entry {
     }
 
     pub fn set_secret(&self, secret: &[u8]) -> Result<()> {
+        #[cfg(target_os = "ios")]
+        if let CredentialStore::Keychain { service } = current() {
+            return ios::save(&service, &self.user, secret);
+        }
         match self.target()? {
             Target::Memory(key) => {
                 CONFIG.write().unwrap_or_else(|e| e.into_inner()).memory_written = true;

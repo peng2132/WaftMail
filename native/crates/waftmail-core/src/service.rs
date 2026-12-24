@@ -177,12 +177,32 @@ impl Core {
         Ok(())
     }
 
+    /// Removes files nothing refers to any more, as the desktop does after its start: cached
+    /// attachments of mail that is gone, and files picked for a message nobody kept (once they
+    /// are a day old). For an app with no other process on this data directory and no message
+    /// being written, so soon after the start (the iPhone app).
+    pub fn sweep_files(&self) -> impl Future<Output = Result<()>> + Send + 'static {
+        let (db, attachments) = (self.database().clone(), self.data_dir().join("attachments"));
+        on_mail_runtime(async move {
+            crate::mail::cache::sweep_all_orphan_attachments(&db, &attachments, std::time::Duration::from_secs(900)).await?;
+            let staged = tauri::async_runtime::spawn_blocking(move || {
+                crate::mail::files::sweep_staged(&db.referenced_staged_ids()?);
+                Ok(())
+            });
+            staged.await.map_err(|e| e.to_string())?
+        })
+    }
+
     /// Whether [`Core::start_mail`] ran for this data directory.
     pub fn mail_started(&self) -> bool {
         self.host().try_state::<MailRunning>().is_some()
     }
 
     fn mail_ready(&self) -> Result<()> {
+        #[cfg(feature = "sample-mail")]
+        if self.has_sample_mail() {
+            return Ok(());
+        }
         if self.mail_started() {
             Ok(())
         } else {
@@ -383,6 +403,16 @@ impl Core {
             }),
             span,
         )
+    }
+
+    /// `create_folder`: makes a folder (or Gmail label) that is in no other one, on the server,
+    /// then locally, then syncs the account. Returns its id.
+    pub fn create_folder(&self, account_id: &str, name: &str) -> impl Future<Output = Result<String>> + Send + 'static {
+        let app = self.host().clone();
+        let (account_id, name) = (account_id.to_owned(), name.to_owned());
+        when_ready(self.mail_ready(), move || async move {
+            commands::create_folder(app.clone(), app.state::<AppState>(), account_id, name).await
+        })
     }
 
     /// `rename_folder`: renames a folder (or Gmail label) on the server, then locally, then

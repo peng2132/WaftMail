@@ -20,6 +20,11 @@ pub const SIGN_IN_NOTCH: &str = "waftmail://sign-in-notch";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignInNotch {
+    /// The letter it came in and its conversation, for the iPhone app, which can open them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
     pub sender: String,
     /// "Sign-in code" / "Sign-in link".
     pub caption: String,
@@ -37,6 +42,8 @@ pub struct SignInNotch {
 impl From<crate::shim::sign_in_notch::Notch> for SignInNotch {
     fn from(notch: crate::shim::sign_in_notch::Notch) -> Self {
         SignInNotch {
+            thread_id: None,
+            message_id: Some(notch.message_id).filter(|id| !id.is_empty()),
             sender: notch.sender,
             caption: notch.caption.to_owned(),
             value: notch.value,
@@ -148,8 +155,8 @@ pub mod autostart {
 
 impl Core {
     /// Unread conversations in the inboxes of the user's own mailboxes (`unread_inbox_count`):
-    /// the count beside the menu bar glyph.
-    #[cfg(target_os = "macos")]
+    /// the count beside the menu bar glyph, and on the iPhone app's icon.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub fn unread_inbox_count(&self) -> Result<u64> {
         Ok(self.database().unread_inbox_count()?)
     }
