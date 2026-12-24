@@ -9142,6 +9142,7 @@ name = "waftmail-mail-html"
 version = "0.1.0"
 dependencies = [
  "anyrender",
+ "anyrender_svg",
  "blitz-dom",
  "blitz-html",
  "blitz-paint",

@@ -237,6 +237,7 @@ private struct ZoomingPhoto: UIViewRepresentable {
         func show(_ image: UIImage) {
             guard picture.image !== image else { return }
             picture.image = image
+            picture.backgroundColor = image.mayHaveHoles ? UIColor(.behindPicture) : nil
             setNeedsLayout()
         }
 

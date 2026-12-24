@@ -61,6 +61,7 @@ struct PhotoGrid: View {
 /// One photo in its square, small enough to scroll past.
 struct PhotoTile: View {
     @Environment(AppModel.self) private var app
+    @Environment(\.colorScheme) private var colorScheme
     let photo: AttachmentInfo
     var size: PhotoStore.Size
     @State private var image: UIImage?
@@ -71,7 +72,9 @@ struct PhotoTile: View {
         Color.wash2
             .overlay {
                 if let image {
-                    Image(uiImage: image).resizable().scaledToFill().transition(.opacity)
+                    Image(uiImage: image).resizable().scaledToFill()
+                        .background(colorScheme == .dark && image.mayHaveHoles ? Color.behindPicture : .clear)
+                        .transition(.opacity)
                 } else {
                     Image(systemName: isWaiting ? "arrow.down.circle" : "photo").font(.system(size: 22)).foregroundStyle(.ink4)
                 }
@@ -83,6 +86,22 @@ struct PhotoTile: View {
                 let loaded = await PhotoStore.shared.image(of: photo, size, in: app)
                 withAnimation(.easeOut(duration: 0.2)) { (image, isWaiting) = (loaded, loaded == nil) }
             }
+    }
+}
+
+extension Color {
+    /// Behind a picture on a dark ground. It only shows through the holes of one that has any, such
+    /// as a logo drawn for light paper: both black and white can be seen on it.
+    static let behindPicture = Color(red: 0.557, green: 0.557, blue: 0.576)
+}
+
+extension UIImage {
+    /// Whether what lies behind it may be seen in places.
+    var mayHaveHoles: Bool {
+        switch cgImage?.alphaInfo {
+        case nil, .some(.none), .noneSkipFirst, .noneSkipLast: false
+        default: true
+        }
     }
 }
 
