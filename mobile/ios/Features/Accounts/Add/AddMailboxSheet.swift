@@ -1,0 +1,109 @@
+import SwiftUI
+
+/// Adding a mailbox: pick the service, sign in, and mail starts coming in.
+struct AddMailboxSheet: View {
+    var start: AddMailboxStart
+    @Environment(AppModel.self) private var app
+
+    var body: some View { AddMailboxFlow(app: app, start: start) }
+}
+
+private struct AddMailboxFlow: View {
+    var start: AddMailboxStart
+    @State private var model: AddMailboxModel
+    @Environment(\.dismiss) private var dismiss
+
+    init(app: AppModel, start: AddMailboxStart) {
+        self.start = start
+        let model = AddMailboxModel(app: app)
+        if start == .backup { model.path = [.backup] }
+        _model = State(initialValue: model)
+    }
+
+    var body: some View {
+        NavigationStack(path: $model.path) {
+            ProviderGrid(model: model, restore: restore)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button(role: .close) { dismiss() }.tint(.ink) }
+                }
+                .navigationDestination(for: AddMailboxModel.Page.self) { page in
+                    switch page {
+                    case .form: MailboxForm(model: model)
+                    case .connecting: ConnectingPage(model: model)
+                    case .connected: ConnectedPage(model: model)
+                    case .backup: SheetPage(Text("从备份恢复")) { BackupContent(model: model.backup, isRestoring: true) }
+                    }
+                }
+        }
+        .webSignInPage(while: model.isConnecting)
+        .interactiveDismissDisabled(model.holdsSheet)
+        .sheetStyle()
+        .task {
+            if case .provider(let kind) = start { model.pick(.of(kind)) }
+            await model.load()
+            #if DEBUG
+            if let scene = Launch.scene { model.show(scene) }
+            #endif
+        }
+    }
+
+    /// The settings have a page for this. While there is no mailbox there are no settings to go
+    /// to, so it opens here.
+    private func restore() {
+        guard !model.app.accounts.isEmpty else { return model.path = [.backup] }
+        dismiss()
+        model.app.router.push(.settings(.backup))
+    }
+}
+
+/// The services to choose from.
+private struct ProviderGrid: View {
+    var model: AddMailboxModel
+    var restore: () -> Void
+
+    var body: some View {
+        SheetPage(Text("添加邮箱")) {
+            Text("选一个邮箱服务。密码和令牌只存在这台手机的钥匙串里。")
+                .font(15).foregroundStyle(.ink2).lineSpacing(3)
+                .balanced()
+                .padding(.horizontal, 24)
+                .padding(.bottom, 14)
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3), spacing: 10) {
+                ForEach(model.services) { service in
+                    Button { model.pick(service) } label: { ServiceCard(service: service) }.buttonStyle(.pressable)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 20)
+            CellGroup {
+                Button { model.pick(.other) } label: {
+                    Cell(Text("其他邮箱"), detail: Text("自动查找服务器，支持 IMAP 和 POP3")) { CellIcon("at") } trailing: { CellValue() }
+                }
+                Button(action: restore) {
+                    Cell(Text("从备份恢复"), detail: Text("用 WebDAV 里的备份一次登录所有邮箱")) {
+                        CellIcon("icloud.and.arrow.down")
+                    } trailing: {
+                        CellValue()
+                    }
+                }
+            }
+            .buttonStyle(.cell)
+        }
+    }
+}
+
+private struct ServiceCard: View {
+    var service: MailService
+
+    var body: some View {
+        VStack(spacing: 9) {
+            ProviderIcon(provider: service.kind, size: 40, radius: 13)
+            Text(service.name).font(14).lineLimit(1).minimumScaleFactor(0.8)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, minHeight: 96)
+        .background(.sheetCard, in: .rect(cornerRadius: 24, style: .continuous))
+        .accessibilityElement(children: .combine)
+    }
+}
