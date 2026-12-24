@@ -12,7 +12,7 @@ pub const METHODS: Methods = &[
     ("list_accounts", Now(|core, _| json(core.list_accounts()?))),
     ("outlook_addresses", Now(|core, _| json(core.outlook_addresses()?))),
     ("provider_presets", Now(|_, _| json(Core::provider_presets()))),
-    ("discover_autoconfig", Later(|core, p| later(core.discover_autoconfig(&p.text("email")?)))),
+    ("discover_autoconfig", Later(|core, p| later(core.discover_autoconfig("", &p.text("email")?)))),
     (
         "test_connection",
         Later(|core, p| {
@@ -23,7 +23,7 @@ pub const METHODS: Methods = &[
     ("add_password_account", Later(|core, p| later(core.add_password_account(p.get("req")?)))),
     (
         "start_oauth_account",
-        Later(|core, p| later(core.start_oauth_account(p.get("provider")?, p.maybe("color")?, p.maybe("reauthorizeId")?))),
+        Later(|core, p| later(core.start_oauth_account(p.get("provider")?, p.maybe("color")?, p.maybe("reauthorizeId")?, ""))),
     ),
     (
         "update_account_password",

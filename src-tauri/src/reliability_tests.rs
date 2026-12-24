@@ -4,6 +4,7 @@ use crate::{
     mail::{files, gmail, graph, smtp},
     models::*,
 };
+use crate::net_proxy::Via;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -1353,9 +1354,9 @@ async fn gmail_labels_use_stable_ids_and_refresh_removes_the_label_without_mail(
     mail.labels = vec!["Label_child".into()];
     let thread = db.upsert_message(mail).unwrap();
     assert_eq!(db.get_thread_detail(&thread).unwrap().unwrap().summary.labels, ["Label_child"]);
-    assert!(gmail::edit_label_at("fixture-token", "INBOX", None, &base).await.is_err());
+    assert!(gmail::edit_label_at(Via::General, "fixture-token", "INBOX", None, &base).await.is_err());
     assert_eq!(
-        gmail::edit_label_at("fixture-token", "Label_child", Some("New"), &base).await.unwrap(),
+        gmail::edit_label_at(Via::General, "fixture-token", "Label_child", Some("New"), &base).await.unwrap(),
         Some("Parent/New".into()),
     );
     sync().await.unwrap();
@@ -1363,7 +1364,7 @@ async fn gmail_labels_use_stable_ids_and_refresh_removes_the_label_without_mail(
     *listed.lock().unwrap() = Some("Parent/Web".into());
     sync().await.unwrap();
     assert_eq!(labels()[0].name, "Parent/Web");
-    assert!(gmail::edit_label_at("fixture-token", "Label_child", None, &base).await.unwrap().is_none());
+    assert!(gmail::edit_label_at(Via::General, "fixture-token", "Label_child", None, &base).await.unwrap().is_none());
     sync().await.unwrap();
     assert!(labels().is_empty());
     assert!(db.get_message_for_security(&message_id).unwrap().is_some());
@@ -1386,8 +1387,8 @@ async fn new_provider_folders_are_kept_under_the_id_the_server_gave() {
     }).await;
     let db = Database::open_in_memory().unwrap();
     let a = account(&db);
-    let gmail = |name| gmail::create_label_at(&db, &a, "fixture-token", name, &base);
-    let graph = |name| graph::create_folder_at(&db, &a, "fixture-token", name, &base);
+    let gmail = |name| gmail::create_label_at(Via::General, &db, &a, "fixture-token", name, &base);
+    let graph = |name| graph::create_folder_at(Via::General, &db, &a, "fixture-token", name, &base);
     let (label, folder) = (gmail("Travel").await.unwrap(), graph("Travel").await.unwrap());
     assert_eq!(gmail("Taken").await.unwrap_err(), "已有同名的文件夹");
     assert_eq!(graph("Taken").await.unwrap_err(), "已有同名的文件夹");
@@ -1415,12 +1416,12 @@ async fn graph_folder_edits_check_the_server_ids_of_system_folders() {
         ("DELETE", "/me/mailFolders/custom") => (200, json!({})),
         _ => panic!("unexpected request {method} {path}"),
     }).await;
-    assert!(graph::edit_folder_at("fixture-token", "protected", None, &base).await.is_err());
+    assert!(graph::edit_folder_at(Via::General, "fixture-token", "protected", None, &base).await.is_err());
     assert_eq!(
-        graph::edit_folder_at("fixture-token", "custom", Some("Project"), &base).await.unwrap(),
+        graph::edit_folder_at(Via::General, "fixture-token", "custom", Some("Project"), &base).await.unwrap(),
         Some("Project".into()),
     );
-    assert!(graph::edit_folder_at("fixture-token", "custom", None, &base).await.unwrap().is_none());
+    assert!(graph::edit_folder_at(Via::General, "fixture-token", "custom", None, &base).await.unwrap().is_none());
     task.abort();
 }
 
@@ -1553,7 +1554,7 @@ async fn graph_reply_sends_only_after_confirmed_addresses_match_the_remote_draft
     }).await;
     let mut q = req("fixture");
     q.html_body = "<p>synthetic reply body</p>".repeat(512);
-    let send = || graph::send_graph_reply_at(&base, "fixture-token", "original", "Sender", "sender@example.invalid", &q);
+    let send = || graph::send_graph_reply_at(Via::General, &base, "fixture-token", "original", "Sender", "sender@example.invalid", &q);
     let accepted = send().await;
     assert_eq!(accepted.outcome, SendOutcome::Sent, "{}", accepted.detail);
     matching.store(false, Ordering::SeqCst);
@@ -1813,6 +1814,7 @@ async fn oauth_send_requests_preserve_blind_only_delivery_and_unknown_outcomes()
     q.cc.clear();
     assert_eq!(
         gmail::send_gmail_at(
+            Via::General,
             &base,
             "fixture-token",
             "Sender",
@@ -1825,13 +1827,13 @@ async fn oauth_send_requests_preserve_blind_only_delivery_and_unknown_outcomes()
         SendOutcome::Sent
     );
     assert_eq!(
-        graph::send_graph_at(&base, "fixture-token", &q)
+        graph::send_graph_at(Via::General, &base, "fixture-token", &q)
             .await
             .outcome,
         SendOutcome::Sent
     );
     assert_eq!(
-        graph::send_graph_at(&base, "fixture-token", &q)
+        graph::send_graph_at(Via::General, &base, "fixture-token", &q)
             .await
             .outcome,
         SendOutcome::Uncertain

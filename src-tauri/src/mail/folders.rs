@@ -1,6 +1,7 @@
 use crate::credentials::{load_secret, AccountSecret};
 use crate::db::Database;
 use crate::models::{Account, AuthMethod, ProviderKind};
+use crate::net_proxy::Via;
 use super::{gmail, graph, imap, oauth};
 
 pub(crate) const NAME_TAKEN: &str = "已有同名的文件夹";
@@ -37,18 +38,19 @@ pub(crate) async fn edit_label(db: &Database, folder_id: &str, name: Option<&str
     }
     let account = managed_account(db, &folder.account_id)?;
     let mut secret = load_secret(&account.id)?;
+    let via = crate::net_proxy::via(&account.id);
     match (&account.provider, &account.auth_method) {
         (ProviderKind::Gmail | ProviderKind::Outlook, AuthMethod::Oauth) => {
             let token = oauth::ensure_fresh_access_token(db, &account.id, &account.provider, &mut secret).await?;
             let server_name = if account.provider == ProviderKind::Gmail {
-                gmail::edit_label(&token, &folder.remote_name, name).await?
+                gmail::edit_label(via, &token, &folder.remote_name, name).await?
             } else {
-                graph::edit_folder(&token, &folder.remote_name, name).await?
+                graph::edit_folder(via, &token, &folder.remote_name, name).await?
             };
             db.update_catalog_label(&account.id, &folder.remote_name, server_name.as_deref())
         }
         _ => {
-            let mut session = open_imap(&account, &secret).await?;
+            let mut session = open_imap(via, &account, &secret).await?;
             let result = imap::edit_folder(
                 &mut session, db, &account.id, &folder.remote_name, name, imap::is_gmail_host(&account.server_config),
             ).await;
@@ -67,17 +69,18 @@ pub(crate) async fn create_label(db: &Database, account_id: &str, name: &str) ->
     check_leaf_name(name, None)?;
     let account = managed_account(db, account_id)?;
     let mut secret = load_secret(&account.id)?;
+    let via = crate::net_proxy::via(&account.id);
     match (&account.provider, &account.auth_method) {
         (ProviderKind::Gmail | ProviderKind::Outlook, AuthMethod::Oauth) => {
             let token = oauth::ensure_fresh_access_token(db, &account.id, &account.provider, &mut secret).await?;
             if account.provider == ProviderKind::Gmail {
-                gmail::create_label(db, &account.id, &token, name).await
+                gmail::create_label(via, db, &account.id, &token, name).await
             } else {
-                graph::create_folder(db, &account.id, &token, name).await
+                graph::create_folder(via, db, &account.id, &token, name).await
             }
         }
         _ => {
-            let mut session = open_imap(&account, &secret).await?;
+            let mut session = open_imap(via, &account, &secret).await?;
             let result = imap::create_folder(&mut session, db, &account.id, name).await;
             if result.is_ok() {
                 imap::close(Some(session)).await;
@@ -96,13 +99,13 @@ fn managed_account(db: &Database, id: &str) -> Result<Account, String> {
     Ok(account)
 }
 
-async fn open_imap(account: &Account, secret: &AccountSecret) -> Result<imap::ImapSession, String> {
+async fn open_imap(via: Via, account: &Account, secret: &AccountSecret) -> Result<imap::ImapSession, String> {
     let (credential, use_oauth) = if let Some(password) = secret.password.as_deref() {
         (password, false)
     } else {
         (secret.access_token.as_deref().ok_or("钥匙串中未找到密码或授权令牌")?, true)
     };
-    imap::connect_imap(&account.server_config, &account.email, credential, use_oauth).await
+    imap::connect_imap(via, &account.server_config, &account.email, credential, use_oauth).await
 }
 
 /// The folder a mail service says it made.
