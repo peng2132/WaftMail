@@ -4100,7 +4100,7 @@ fn an_archive_noted_before_an_upgrade_is_still_undone() {
     db.complete_pending_op(&op.op_id).unwrap();
     drop(db);
     let raw = rusqlite::Connection::open(&path).unwrap();
-    raw.execute_batch("ALTER TABLE archive_origins DROP COLUMN moved_to;").unwrap();
+    raw.execute_batch("ALTER TABLE archive_origins DROP COLUMN moved_to; ALTER TABLE archive_origins DROP COLUMN came_from;").unwrap();
     drop(raw);
 
     let db = Database::open(&path).unwrap();
@@ -4392,6 +4392,50 @@ async fn a_second_action_before_the_next_sync_finds_the_mail_where_the_first_one
             drop(session);
             let commands = server.await.unwrap();
             assert_eq!(commands.last().unwrap(), &format!("ends in {end}: {}", MovedMail::ID), "{case}: {commands:?}");
+        }
+    }
+}
+
+/// Moved, taken back, moved again and taken back again within seconds. The sync has only read the
+/// folder the mail went to, once or twice, and never the one it came from.
+#[tokio::test]
+async fn a_move_made_again_is_undone_again() {
+    for (start, change, went, back) in [
+        ("INBOX", "move:Travel", "Travel", "unarchive"),
+        ("INBOX", "archive", "Archive", "unarchive"),
+        ("INBOX", "spam", "Junk", "notSpam"),
+        ("Work", "move:Travel", "Travel", "move:Work"),
+        ("Archive", "unarchive", "INBOX", "archive"),
+    ] {
+        for read_twice in [false, true] {
+            let case = format!("{start}, {change}, read twice: {read_twice}");
+            let mail = MovedMail::new("undo-again");
+            let first = mail.read(start, 7);
+            let (stream, server) = moving_server_with(&[(start, 7, MovedMail::ID)]);
+            let mut session = Some(archive_session(stream).await);
+            mail.act(&first, change);
+            mail.send(&mut session).await;
+            mail.db.finish_imap_folder(&mail.folders[start], 10, 8, &[7], &[], &[]).unwrap();
+            let second = mail.read(went, 41);
+            mail.act(&first, back);
+            mail.send(&mut session).await;
+            assert_eq!(mail.listed_in(), [start], "{case}");
+
+            mail.act(&second, change);
+            mail.send(&mut session).await;
+            assert_eq!(mail.listed_in(), [went], "{case}");
+            if read_twice {
+                mail.db.finish_imap_folder(&mail.folders[went], 10, 44, &[41], &[], &[]).unwrap();
+                assert_ne!(mail.read(went, 43), second, "{case}");
+                assert!(mail.db.get_thread_detail(&second).unwrap().is_none(), "{case}");
+            }
+            mail.act(&second, back);
+            assert_eq!(mail.listed_in(), [start], "{case}: taken back again");
+            mail.send(&mut session).await;
+            assert!(mail.db.sync_review_items().unwrap().is_empty(), "{case}");
+            drop(session);
+            let commands = server.await.unwrap();
+            assert_eq!(commands.last().unwrap(), &format!("ends in {start}: {}", MovedMail::ID), "{case}: {commands:?}");
         }
     }
 }

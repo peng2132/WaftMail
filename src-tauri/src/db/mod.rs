@@ -4677,11 +4677,11 @@ fn place_of<'a>(action: &'a str, target: Option<&'a str>) -> Option<&'a str> {
 }
 
 /// Notes (at `?1`) that IMAP messages are on their way to `?2`, for [`take_back`] and
-/// [`moves_not_read_yet`]. Gmail and Outlook keep their identifiers when mail moves. The
-/// condition says which messages.
+/// [`moves_not_read_yet`]: from the folder they are listed in, or from `?3`. Gmail and Outlook
+/// keep their identifiers when mail moves. The condition says which messages.
 const NOTE_MOVES: &str = "INSERT OR REPLACE INTO archive_origins
-        (thread_id, folder_id, remote_uid, uid_validity, account_id, rfc_message_id, archived_at, moved_to)
-     SELECT m.thread_id, m.folder_id, m.remote_uid, m.uid_validity, m.account_id, m.rfc_message_id, ?1, ?2
+        (thread_id, folder_id, remote_uid, uid_validity, account_id, rfc_message_id, archived_at, moved_to, came_from)
+     SELECT m.thread_id, m.folder_id, m.remote_uid, m.uid_validity, m.account_id, m.rfc_message_id, ?1, ?2, ?3
      FROM messages m JOIN folders f ON f.id=m.folder_id JOIN accounts a ON a.id=m.account_id
      WHERE f.is_present IS NOT 0
        AND m.remote_uid IS NOT NULL AND COALESCE(m.uid_validity,0)>0 AND trim(m.rfc_message_id)<>''
@@ -4696,17 +4696,17 @@ fn note_moves(conn: &Connection, thread_id: &str, spam: Option<bool>, place: &st
         .and_then(|mut stmt| stmt.execute([now - KEPT_FOR]))
         .map_err(|e| e.to_string())?;
     conn.prepare_cached(&format!(
-        "{NOTE_MOVES} AND m.thread_id=?3 AND (?4 IS NULL OR m.is_spam=?4) AND f.role<>?2 AND f.id<>?2"
+        "{NOTE_MOVES} AND m.thread_id=?4 AND (?5 IS NULL OR m.is_spam=?5) AND f.role<>?2 AND f.id<>?2"
     ))
-    .and_then(|mut stmt| stmt.execute(params![now, place, thread_id, spam]))
+    .and_then(|mut stmt| stmt.execute(params![now, place, None::<String>, thread_id, spam]))
     .map(|_| ())
     .map_err(|e| e.to_string())
 }
 
-/// The same for one stored message, whose row still names the place it leaves.
-fn note_move(conn: &Connection, message_id: &str, place: &str, now: i64) -> Result<(), String> {
-    conn.prepare_cached(&format!("{NOTE_MOVES} AND m.id=?3"))
-        .and_then(|mut stmt| stmt.execute(params![now, place, message_id]))
+/// The same for one stored message. `from` is the place it leaves, if its row names another.
+fn note_move(conn: &Connection, message_id: &str, from: Option<&str>, place: &str, now: i64) -> Result<(), String> {
+    conn.prepare_cached(&format!("{NOTE_MOVES} AND m.id=?4"))
+        .and_then(|mut stmt| stmt.execute(params![now, place, from, message_id]))
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
@@ -4740,9 +4740,12 @@ fn moves_not_read_yet(conn: &Connection, thread_id: &str) -> Result<Vec<(String,
 fn take_back(conn: &Connection, thread_id: &str, action: &str, place: &str, now: i64) -> Result<Vec<PendingOp>, String> {
     struct Origin {
         account: String,
+        /// The folder it goes back to.
         folder: String,
         remote_name: String,
         role: String,
+        /// Where it was listed then, and under which number.
+        listed_in: String,
         uid: i64,
         epoch: i64,
         message_id: String,
@@ -4761,14 +4764,20 @@ fn take_back(conn: &Connection, thread_id: &str, action: &str, place: &str, now:
     };
     let origins: Vec<Origin> = {
         let mut stmt = conn.prepare_cached(
-            "SELECT o.account_id, o.folder_id, f.remote_name, f.role, o.remote_uid, o.uid_validity, o.rfc_message_id, o.moved_to
-             FROM archive_origins o JOIN folders f ON f.id=o.folder_id AND f.account_id=o.account_id
+            "SELECT o.account_id, f.id, f.remote_name, f.role, listed.remote_name, o.remote_uid, o.uid_validity,
+                    o.rfc_message_id, o.moved_to
+             FROM archive_origins o
+             JOIN folders listed ON listed.id=o.folder_id AND listed.account_id=o.account_id
+             JOIN folders f ON f.id=COALESCE(
+                 (SELECT id FROM folders WHERE account_id=o.account_id AND (id=o.came_from OR role=o.came_from)
+                    AND is_present IS NOT 0 ORDER BY id LIMIT 1),
+                 o.folder_id)
              WHERE o.thread_id=?1 AND f.is_present IS NOT 0
-             ORDER BY f.role='inbox' DESC, o.folder_id, o.remote_uid",
+             ORDER BY f.role='inbox' DESC, f.id, o.remote_uid",
         ).map_err(|e| e.to_string())?;
         let rows = stmt.query_map([thread_id], |row| Ok(Origin {
             account: row.get(0)?, folder: row.get(1)?, remote_name: row.get(2)?, role: row.get(3)?,
-            uid: row.get(4)?, epoch: row.get(5)?, message_id: row.get(6)?, moved_to: row.get(7)?,
+            listed_in: row.get(4)?, uid: row.get(5)?, epoch: row.get(6)?, message_id: row.get(7)?, moved_to: row.get(8)?,
         })).map_err(|e| e.to_string())?;
         rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())?
     };
@@ -4783,9 +4792,10 @@ fn take_back(conn: &Connection, thread_id: &str, action: &str, place: &str, now:
     // One operation per folder the mail goes back to, the Inbox first.
     let mut ops: Vec<(&str, MutationOpPayload)> = Vec::new();
     let mut threads = BTreeSet::new();
-    let mut returned: Vec<(String, &Origin)> = Vec::new();
+    // The rows that go back, and the place each leaves, if its row names another.
+    let mut returned: Vec<(String, &Origin, Option<&str>)> = Vec::new();
     for origin in &origins {
-        let free = |row: &Stored| !returned.iter().any(|(id, _)| *id == row.id);
+        let free = |row: &Stored| !returned.iter().any(|(id, ..)| *id == row.id);
         // Still listed where it was, or read there again under another number.
         let here: Vec<Stored> = {
             let mut stmt = conn.prepare_cached(
@@ -4808,7 +4818,7 @@ fn take_back(conn: &Connection, thread_id: &str, action: &str, place: &str, now:
                  FROM messages m JOIN folders f ON f.id=m.folder_id
                  WHERE m.account_id=?1 AND m.rfc_message_id=?2 AND (f.role=?3 OR f.id=?3) AND f.is_present IS NOT 0
                    AND m.remote_uid IS NOT NULL AND COALESCE(m.uid_validity,0)>0
-                   AND m.is_trash=(?3='trash') AND m.is_spam=(?3='spam')
+                   AND m.is_trash=(f.role='trash') AND m.is_spam=(f.role='spam')
                  ORDER BY m.remote_uid DESC",
             ).map_err(|e| e.to_string())?;
             let rows = stmt.query_map(params![origin.account, origin.message_id, origin.moved_to], stored)
@@ -4832,20 +4842,22 @@ fn take_back(conn: &Connection, thread_id: &str, action: &str, place: &str, now:
         let payload = &mut ops[position].1;
         let (remote_name, uid, epoch) = match here.as_ref().or(there.as_ref()) {
             Some(row) => (row.remote_name.clone(), row.uid, row.epoch),
-            None => (origin.remote_name.clone(), origin.uid, origin.epoch),
+            None => (origin.listed_in.clone(), origin.uid, origin.epoch),
         };
-        payload.uid_validities.insert(remote_name.clone(), epoch);
-        payload.remote_uids.push((remote_name, uid));
-        if there.is_none() {
+        // Its number where it went is only known once that folder was read after the move.
+        if there.is_none() || (&remote_name, uid, epoch) == (&origin.listed_in, origin.uid, origin.epoch) {
             payload.moved.push((origin.moved_to.clone(), origin.message_id.clone()));
         }
+        payload.uid_validities.insert(remote_name.clone(), epoch);
+        payload.remote_uids.push((remote_name, uid));
+        let from = here.is_some().then_some(origin.moved_to.as_str());
         if let Some(row) = here.or(there) {
             conn.execute(
                 "UPDATE messages SET in_inbox=?2, is_trash=?3, is_spam=?4 WHERE id=?1",
                 params![row.id, origin.role == "inbox", origin.role == "trash", origin.role == "spam"],
             ).map_err(|e| e.to_string())?;
             threads.insert(row.thread);
-            returned.push((row.id, origin));
+            returned.push((row.id, origin, from));
         }
     }
     let mut created = Vec::with_capacity(ops.len());
@@ -4859,7 +4871,7 @@ fn take_back(conn: &Connection, thread_id: &str, action: &str, place: &str, now:
         let last: Option<String> = conn.query_row(
             "SELECT id FROM messages WHERE thread_id=?1 ORDER BY date DESC, rowid DESC LIMIT 1", [&thread], |row| row.get(0),
         ).optional().map_err(|e| e.to_string())?;
-        if let Some((_, origin)) = returned.iter().find(|(id, _)| Some(id) == last.as_ref()) {
+        if let Some((_, origin, _)) = returned.iter().find(|(id, ..)| Some(id) == last.as_ref()) {
             conn.execute(
                 "UPDATE threads SET folder_id=?2, is_archived=(in_inbox=0 AND ?3) WHERE id=?1",
                 params![thread, origin.folder, origin.role == "archive"],
@@ -4867,8 +4879,8 @@ fn take_back(conn: &Connection, thread_id: &str, action: &str, place: &str, now:
         }
     }
     forget_moves(conn, thread_id)?;
-    for (id, origin) in &returned {
-        note_move(conn, id, &origin.folder, now)?;
+    for (id, origin, from) in &returned {
+        note_move(conn, id, *from, &origin.folder, now)?;
     }
     Ok(created)
 }
@@ -5035,7 +5047,7 @@ fn restore_from_trash(
                 ids,
             )?);
             for id in ids {
-                note_move(conn, id, target.as_deref().unwrap_or("inbox"), now)?;
+                note_move(conn, id, None, target.as_deref().unwrap_or("inbox"), now)?;
             }
         }
     }
