@@ -172,6 +172,8 @@ impl Core {
             // The automatic to-do scan and, 8 s after the start, the decision model's first
             // pass, which `run()` starts next to the sync (decision_model.rs).
             crate::decision_model::start_background(&app, &db);
+            // iCloud sync, where there is iCloud.
+            crate::icloud::start(self);
             tauri::async_runtime::spawn(crate::mail::sync::background_sync(app, db));
         }
         Ok(())
@@ -334,7 +336,10 @@ impl Core {
         let app = self.host().clone();
         let network = network.to_owned();
         when_ready(self.mail_ready(), move || async move {
-            commands::start_oauth_account(app.clone(), app.state::<AppState>(), provider, color, reauthorize_id, Some(network)).await
+            let account =
+                commands::start_oauth_account(app.clone(), app.state::<AppState>(), provider, color, reauthorize_id, Some(network)).await;
+            crate::icloud::touched(&app);
+            account
         })
     }
 
@@ -350,7 +355,9 @@ impl Core {
         let app = self.host().clone();
         let (account_id, password, login_name) = (account_id.to_owned(), password.to_owned(), login_name.map(str::to_owned));
         when_ready(self.mail_ready(), move || async move {
-            commands::update_account_password(app.clone(), app.state::<AppState>(), account_id, password, login_name).await
+            let account = commands::update_account_password(app.clone(), app.state::<AppState>(), account_id, password, login_name).await;
+            crate::icloud::touched(&app);
+            account
         })
     }
 
@@ -364,7 +371,9 @@ impl Core {
         let app = self.host().clone();
         let account_id = account_id.to_owned();
         when_ready(self.mail_ready(), move || async move {
-            commands::update_account_outgoing(app.clone(), app.state::<AppState>(), account_id, outgoing).await
+            let account = commands::update_account_outgoing(app.clone(), app.state::<AppState>(), account_id, outgoing).await;
+            crate::icloud::touched(&app);
+            account
         })
     }
 

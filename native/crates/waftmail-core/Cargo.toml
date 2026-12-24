@@ -19,7 +19,7 @@ build = "build.rs"
 tauri = { package = "waftmail-host", path = "../waftmail-host" }
 keyring = { package = "waftmail-keychain", path = "../waftmail-keychain" }
 webpki-roots = { package = "waftmail-tls-roots", path = "../waftmail-tls-roots" }
-rusqlite = { version = "0.41", features = ["bundled", "functions"] }
+rusqlite = { version = "0.41", features = ["bundled", "functions", "hooks"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", features = ["serde"] }
@@ -79,6 +79,17 @@ flate2 = "1"
 libc = "0.2"
 tempfile = "3"
 
+# iCloud sync (src/icloud/apple.rs): the key-value store, and the keychain its keys travel through.
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+block2 = "0.6"
+core-foundation = "0.10"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std", "block2", "NSArray", "NSBundle", "NSData", "NSDictionary", "NSEnumerator", "NSFileManager",
+    "NSNotification", "NSObject", "NSOperation", "NSString", "NSUbiquitousKeyValueStore", "NSValue",
+] }
+security-framework-sys = { version = "2", features = ["OSX_10_15"] }
+
 # As src-tauri/Cargo.toml: the Windows credential store (credentials/windows_store.rs) and the
 # platform certificate verifier for mail TLS. `dirs` is a stand-in whose data_local_dir() is
 # where the native client's credential store keeps those files, never the desktop's directory
@@ -107,6 +118,9 @@ test-support = []
 # and `updater::testing` signs packages with a key made in the test. Without this feature (any
 # `cargo build`) none of those variables is read.
 test-updater = ["dep:ring", "dep:blake2"]
+# Test builds only: iCloud sync uses the folder named by WAFT_TEST_ICLOUD_DIR in the place of
+# iCloud (src/icloud/store.rs), so that two copies of the app on one computer can sync.
+test-icloud = []
 # Debug builds of the iPhone app only (mobile/ios/Bridge, feature `demo`): stores a fictional
 # mailbox and plays its server (src/sample_mail.rs). Never in a shipped build.
 sample-mail = []

@@ -14,15 +14,18 @@
 #[allow(dead_code, unused_imports, deprecated, clippy::all)]
 mod app {
     pub mod credentials;
-    // `db/mod.rs` as it is, plus two child modules of ours: the app's write connection for the
-    // native client's own writes (see db_writer.rs), and what only the iPhone app asks for (see
-    // db_phone.rs). Its `mod schema;` and the rest still load from `src-tauri/src/db/`.
+    // `db/mod.rs` as it is, plus three child modules of ours: the app's write connection for the
+    // native client's own writes (see db_writer.rs), what only the iPhone app asks for (see
+    // db_phone.rs), and what iCloud sync reads and writes (see db_icloud.rs). Its `mod schema;`
+    // and the rest still load from `src-tauri/src/db/`.
     pub mod db {
         include!("../../../../src-tauri/src/db/mod.rs");
         #[path = "../../../native/crates/waftmail-core/src/db_writer.rs"]
         pub(crate) mod native_writer;
         #[path = "../../../native/crates/waftmail-core/src/db_phone.rs"]
         pub mod phone;
+        #[path = "../../../native/crates/waftmail-core/src/db_icloud.rs"]
+        pub(crate) mod icloud;
     }
     pub mod http;
     // Which connections go through a proxy, and how (`src/network.rs` for the settings page).
@@ -128,6 +131,8 @@ mod translation;
 pub use translation::provider_display_name;
 // WebDAV account sync and the mail credential backup (webdav.rs).
 pub mod webdav;
+// Mailboxes, settings and to-dos on the reader's Mac, iPhone and iPad through iCloud (icloud/).
+pub mod icloud;
 // The tray, menu bar, notch and autostart words and rules, for the native app's (system.rs).
 pub mod system;
 // The decision model (待回复, categories, 发送前检查附件) and to-dos (decision_model.rs,

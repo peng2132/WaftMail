@@ -405,6 +405,9 @@ impl Core {
         let ops = self.db.mutate_thread_scope_checked(&request, Some(spam_scope), None)?;
         let moved_mail = !matches!(action, "read" | "unread" | "star" | "unstar");
         self.push_to_server(&ops, moved_mail);
+        if matches!(action, "snooze" | "unsnooze") {
+            crate::icloud::touched(self.host());
+        }
         Ok(ops)
     }
 
