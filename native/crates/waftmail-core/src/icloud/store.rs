@@ -50,7 +50,7 @@ pub(crate) trait Secrets: Send + Sync {
     /// `Ok(None)`: there is none. An error: it can't be read now.
     fn login(&self, account_id: &str) -> Result<Option<AccountSecret>, String>;
     fn save_login(&self, account_id: &str, secret: &AccountSecret) -> Result<(), String>;
-    fn service_key(&self, service: Service, provider: &str, base_url: &str) -> Option<String>;
+    fn service_key(&self, service: Service, provider: &str, base_url: &str) -> Result<Option<String>, String>;
     fn save_service_key(&self, service: Service, provider: &str, base_url: &str, key: &str) -> Result<(), String>;
 }
 
@@ -72,11 +72,11 @@ impl Secrets for AppSecrets {
         credentials::save_secret(account_id, secret)
     }
 
-    fn service_key(&self, service: Service, provider: &str, base_url: &str) -> Option<String> {
+    fn service_key(&self, service: Service, provider: &str, base_url: &str) -> Result<Option<String>, String> {
         match service {
-            Service::Assistant => credentials::load_ai_api_key(provider, base_url),
-            Service::Translation => credentials::load_translation_api_key(provider),
-            Service::Decision => credentials::load_decision_api_key(provider, base_url),
+            Service::Assistant => credentials::read_ai_api_key(provider, base_url),
+            Service::Translation => credentials::read_translation_api_key(provider),
+            Service::Decision => credentials::read_decision_api_key(provider, base_url),
         }
     }
 

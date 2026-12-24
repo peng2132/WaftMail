@@ -257,6 +257,8 @@ pub(crate) struct Mailboxes<'a> {
     pub now: i64,
     /// The sign-ins of this device, by account id.
     pub secrets: &'a BTreeMap<String, AccountSecret>,
+    /// The accounts whose sign-in can't be read now.
+    pub unreadable: &'a BTreeSet<String>,
     /// The mailboxes the reader removed from this device. They are not added again.
     pub left: &'a mut BTreeSet<String>,
     /// The mailboxes of the other devices.
@@ -271,8 +273,12 @@ impl Mailboxes<'_> {
         if account.needs_reauth {
             return None;
         }
-        let own = serde_json::to_value(Login::of(account, self.secrets.get(&account.id)?)?).ok()?;
         let key = login_key(address);
+        if self.unreadable.contains(&account.id) {
+            // As it was at the last round.
+            return kept.seen.get(&key).cloned();
+        }
+        let own = serde_json::to_value(Login::of(account, self.secrets.get(&account.id)?)?).ok()?;
         let shared = kept.shelf.get(&key).filter(|entry| self.now - entry.at.abs() < TOKEN_KEPT_MS);
         let token = |login: &Value| (login["kind"] == "oauth").then(|| login["client"].clone());
         match shared.and_then(|entry| entry.value.as_ref()) {
@@ -736,6 +742,8 @@ struct Setup {
     /// It runs on this computer (Ollama, …), so it is of no use elsewhere.
     local: bool,
     in_use: bool,
+    /// It was saved with a key of its own.
+    keyed: bool,
 }
 
 /// Each device finds out by itself whether it has the key.
@@ -749,24 +757,27 @@ fn without_has_key(mut config: Value) -> Value {
 impl Services<'_> {
     /// `None`: not a configuration this version can read.
     fn setup(service: Service, config: &Value) -> Option<Setup> {
+        let has_key = config[HAS_KEY] == true;
         let mut config = config.clone();
         config.as_object_mut()?.insert(HAS_KEY.into(), json!(false));
-        let (provider, base_url, in_use) = match service {
+        let (provider, base_url, in_use, keyed) = match service {
             Service::Assistant => {
                 let config: AiConfig = serde_json::from_value(config).ok()?;
-                (config.provider_preset, config.base_url, config.enabled)
+                (config.provider_preset, config.base_url, config.enabled, has_key)
             }
             Service::Translation => {
                 let config: TranslationConfig = serde_json::from_value(config).ok()?;
                 let base_url = if config.provider == "custom_llm" { config.custom_base_url } else { String::new() };
-                (config.provider, base_url, true)
+                // The free ones and the assistant count as having a key, but have none here.
+                let keyed = has_key && !matches!(config.provider.as_str(), "google" | "bing" | "ai");
+                (config.provider, base_url, true, keyed)
             }
             Service::Decision => {
                 let config: crate::decision::DecisionConfig = serde_json::from_value(config).ok()?;
-                (config.provider, config.base_url, config.enabled)
+                (config.provider, config.base_url, config.enabled, has_key)
             }
         };
-        Some(Setup { local: !base_url.trim().is_empty() && local_ai(&base_url), provider, base_url, in_use })
+        Some(Setup { local: !base_url.trim().is_empty() && local_ai(&base_url), provider, base_url, in_use, keyed })
     }
 
     fn stored(&self, name: &str, service: Service) -> Result<Option<(Value, Setup)>, String> {
@@ -782,10 +793,19 @@ impl Services<'_> {
         Ok(self.stored(name, service)?.is_some_and(|(_, setup)| setup.local && setup.in_use))
     }
 
+    /// The key a value from the last round has for the service that is set up now.
+    fn key_before(before: Option<&Value>, service: Service, now: &Setup) -> Option<String> {
+        let before = before?;
+        let then = Self::setup(service, &before["config"])?;
+        let same = (&then.provider, &then.base_url) == (&now.provider, &now.base_url);
+        before["key"].as_str().filter(|_| same).map(str::to_owned)
+    }
+
     /// Whether there was anything to save. A key that is missing there is kept here.
     fn save(&self, name: &str, service: Service, wanted: &Value) -> Result<bool, String> {
         let Some(setup) = Self::setup(service, &wanted["config"]).filter(|setup| !setup.local) else { return Ok(false) };
-        let own_key = self.secrets.service_key(service, &setup.provider, &setup.base_url);
+        // While the key of this device can't be read, everything stays as it is.
+        let Ok(own_key) = self.secrets.service_key(service, &setup.provider, &setup.base_url) else { return Ok(false) };
         let key = wanted["key"].as_str().filter(|key| !key.trim().is_empty() && own_key.as_deref() != Some(*key));
         let own_config = self.stored(name, service)?.map(|(config, _)| without_has_key(config));
         if key.is_none() && own_config.as_ref() == Some(&wanted["config"]) {
@@ -807,7 +827,7 @@ impl Services<'_> {
 }
 
 impl Part for Services<'_> {
-    fn collect(&mut self, _kept: &Kept) -> Result<Values, String> {
+    fn collect(&mut self, kept: &Kept) -> Result<Values, String> {
         let mut values = Values::new();
         for (name, _, service) in SERVICES {
             let Some((config, setup)) = self.stored(name, service)? else { continue };
@@ -818,8 +838,16 @@ impl Part for Services<'_> {
             if setup.local || through_local {
                 continue;
             }
+            let key = match self.secrets.service_key(service, &setup.provider, &setup.base_url) {
+                // Nobody took it away: a device that was restored from a backup may not have its
+                // keys. Then what is in iCloud is wanted here.
+                Ok(None) if setup.keyed => continue,
+                Ok(key) => key,
+                // It can't be read now: as it was at the last round.
+                Err(_) => Self::key_before(kept.seen.get(name), service, &setup),
+            };
             let mut value = json!({ "config": without_has_key(config) });
-            if let Some(key) = self.secrets.service_key(service, &setup.provider, &setup.base_url) {
+            if let Some(key) = key {
                 value["key"] = json!(key);
             }
             values.insert(name.to_owned(), value);

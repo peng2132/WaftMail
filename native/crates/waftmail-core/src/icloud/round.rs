@@ -344,7 +344,7 @@ pub(crate) fn round(device: Device, start_over: bool) -> Result<Outcome, String>
 
     let mut synced = Synced::default();
     let accounts = device.db.in_transaction(|conn| {
-        let accounts = take_over(conn, device, &pen, &found, &logins, &mut held, &mut synced)?;
+        let accounts = take_over(conn, device, &pen, &found, &logins, &unreadable, &mut held, &mut synced)?;
         if remembered.as_ref() != Some(&held) {
             memory.hold(&held, &key)?;
             memory.save(conn)?;
@@ -389,6 +389,7 @@ fn take_over(
     pen: &Pen,
     found: &Found,
     logins: &BTreeMap<String, AccountSecret>,
+    unreadable: &BTreeSet<String>,
     held: &mut Held,
     synced: &mut Synced,
 ) -> Result<BTreeMap<String, Account>, String> {
@@ -405,7 +406,7 @@ fn take_over(
 
     let others = found.shelf(DEVICES).into_iter().flat_map(parts::devices).filter(|(id, _)| *id != pen.device);
     let elsewhere = others.flat_map(|(_, entry)| entry.mailboxes).collect();
-    let mut mailboxes = Mailboxes { conn, now, secrets: logins, left, elsewhere, here: BTreeMap::new() };
+    let mut mailboxes = Mailboxes { conn, now, secrets: logins, unreadable, left, elsewhere, here: BTreeMap::new() };
     applied.mailboxes = take(MAILBOXES, &mut mailboxes)?;
     let accounts = mailboxes.here;
 
@@ -423,7 +424,9 @@ fn take_over(
 }
 
 /// Gives the mailboxes that have no working sign-in the one from iCloud, each one once: whether
-/// it is any good, the next mail check finds out. Returns the accounts that got one.
+/// it is any good, the next mail check finds out. A mailbox that has none at all gets it again:
+/// a device that was restored from a backup has the mailboxes, and may not have the passwords.
+/// Returns the accounts that got one.
 fn sign_in(
     device: Device,
     accounts: &BTreeMap<String, Account>,
@@ -440,7 +443,8 @@ fn sign_in(
         let Ok(login) = serde_json::from_value::<Login>(value.clone()) else { continue };
         let own = logins.get(&account.id).and_then(|secret| Login::of(account, secret));
         let works = !account.needs_reauth && own.is_some();
-        if works || unreadable.contains(&account.id) || tried.get(address) == Some(&at) || !login.fits(account) {
+        let refused = own.is_some() && tried.get(address) == Some(&at);
+        if works || refused || unreadable.contains(&account.id) || !login.fits(account) {
             continue;
         }
         tried.insert(address.clone(), at);

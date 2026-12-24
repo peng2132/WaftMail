@@ -81,24 +81,31 @@ struct Vault {
     locked: AtomicBool,
 }
 
+impl Vault {
+    fn open(&self) -> Result<(), String> {
+        if self.locked.load(Ordering::SeqCst) { Err("the credential store is locked".into()) } else { Ok(()) }
+    }
+}
+
 impl Secrets for Vault {
     fn login(&self, account_id: &str) -> Result<Option<AccountSecret>, String> {
-        if self.locked.load(Ordering::SeqCst) {
-            return Err("the credential store is locked".into());
-        }
+        self.open()?;
         Ok(self.logins.lock().unwrap().get(account_id).cloned())
     }
 
     fn save_login(&self, account_id: &str, secret: &AccountSecret) -> Result<(), String> {
+        self.open()?;
         self.logins.lock().unwrap().insert(account_id.into(), secret.clone());
         Ok(())
     }
 
-    fn service_key(&self, service: Service, provider: &str, base_url: &str) -> Option<String> {
-        self.keys.lock().unwrap().get(&(service, provider.into(), base_url.into())).cloned()
+    fn service_key(&self, service: Service, provider: &str, base_url: &str) -> Result<Option<String>, String> {
+        self.open()?;
+        Ok(self.keys.lock().unwrap().get(&(service, provider.into(), base_url.into())).cloned())
     }
 
     fn save_service_key(&self, service: Service, provider: &str, base_url: &str, key: &str) -> Result<(), String> {
+        self.open()?;
         self.keys.lock().unwrap().insert((service, provider.into(), base_url.into()), key.into());
         Ok(())
     }
@@ -442,6 +449,11 @@ impl Computer {
         };
         self.db.save_ai_config(&config).unwrap();
     }
+
+    /// The key of DeepSeek.
+    fn key(&self) -> Option<String> {
+        self.vault.service_key(Service::Assistant, "deepseek", DEEPSEEK).unwrap()
+    }
 }
 
 /// Another round of each changes nothing, neither on the device nor in iCloud.
@@ -507,7 +519,7 @@ fn a_new_phone_gets_what_the_mac_has() {
     assert_eq!(phone.templates(), ["Thanks"]);
     let assistant = phone.db.read_ai_config().unwrap();
     assert!(assistant.enabled && assistant.has_api_key);
-    assert_eq!(phone.vault.service_key(Service::Assistant, "deepseek", DEEPSEEK).as_deref(), Some("sk-1"));
+    assert_eq!(phone.key().as_deref(), Some("sk-1"));
     assert_eq!(phone.todos(), BTreeMap::from([("Buy a desk".into(), false)]));
 
     // What belongs to a letter comes once the letter is there.
@@ -712,16 +724,56 @@ fn a_new_password_reaches_the_devices_that_need_it() {
 }
 
 #[test]
+fn a_device_restored_without_its_passwords_gets_them_again() {
+    let icloud = Dir::new();
+    let (mac, phone) = (Computer::new("mac", &icloud), Computer::new("iphone", &icloud));
+    mac.add_mailbox("anna@work.test", "p");
+    mac.use_assistant(DEEPSEEK, "deepseek-flash", Some("sk-1"));
+    mac.join();
+    phone.join();
+    let before = icloud.files("store");
+
+    // A backup of a phone has everything but what was in its credential store.
+    phone.vault.logins.lock().unwrap().clear();
+    phone.vault.keys.lock().unwrap().clear();
+    let applied = phone.after(HOUR).sync().applied;
+    assert_eq!(applied.signed_in, [phone.account("anna@work.test").id]);
+    assert_eq!(applied.services, [Service::Assistant]);
+    assert_eq!((phone.password("anna@work.test").as_deref(), phone.key().as_deref()), (Some("p"), Some("sk-1")));
+    assert!(icloud.files("store") == before, "what is missing here was taken from iCloud too");
+    assert_settled(&icloud, &[&mac, &phone]);
+
+    // A key the reader takes away goes from iCloud, and stays on the devices that have it.
+    phone.vault.keys.lock().unwrap().clear();
+    phone.after(HOUR).use_assistant(DEEPSEEK, "deepseek-flash", None);
+    phone.sync();
+    assert_eq!(icloud.shelf("ai")["assistant"].value.as_ref().unwrap().get("key"), None);
+    mac.sync();
+    assert_eq!((mac.key().as_deref(), phone.key()), (Some("sk-1"), None));
+    assert_settled(&icloud, &[&mac, &phone]);
+}
+
+#[test]
 fn a_credential_store_that_is_locked_takes_nothing_away() {
     let icloud = Dir::new();
     let (mac, phone) = (Computer::new("mac", &icloud), Computer::new("iphone", &icloud));
     mac.add_mailbox("anna@work.test", "p");
+    mac.use_assistant(DEEPSEEK, "deepseek-flash", Some("sk-1"));
     mac.join();
     mac.vault.locked.store(true, Ordering::SeqCst);
     mac.after(HOUR).sync();
     phone.join();
-    assert_eq!(phone.password("anna@work.test").as_deref(), Some("p"));
+    assert_eq!((phone.password("anna@work.test").as_deref(), phone.key().as_deref()), (Some("p"), Some("sk-1")));
+
+    // What changed elsewhere in the meantime is newer than what can be read here again.
+    phone.after(2 * HOUR).set_password(&phone.account("anna@work.test").id, "new");
+    phone.use_assistant(DEEPSEEK, "deepseek-pro", Some("sk-2"));
+    phone.sync();
+    assert_eq!(mac.after(HOUR).sync().applied, Applied::default());
     mac.vault.locked.store(false, Ordering::SeqCst);
+    assert_eq!(mac.after(HOUR).sync().applied.services, [Service::Assistant]);
+    assert_eq!((mac.key().as_deref(), mac.db.read_ai_config().unwrap().model.as_str()), (Some("sk-2"), "deepseek-pro"));
+    assert_eq!(icloud.shelf("mailboxes")["anna@work.test login"].value.as_ref().unwrap()["password"], "new");
     assert_settled(&icloud, &[&mac, &phone]);
 }
 
