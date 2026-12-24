@@ -12,8 +12,8 @@ use support::{call, call_every_method, given_folder, in_its_own_process, options
 fn every_method_answers() {
     let folder = tempfile::tempdir().unwrap();
     assert_eq!(start(&options(folder.path(), false).to_string()), None);
-    // The fictional mailbox alone receives mail and pictures on demand.
-    assert_eq!(call_every_method(), ["demo_picture", "demo_receive"]);
+    // The fictional mailbox alone receives mail and pictures on demand and has a made-up iCloud.
+    assert_eq!(call_every_method(), ["demo_icloud", "demo_picture", "demo_receive"]);
 
     // What a method was given wrongly is named.
     assert_eq!(refused("get_thread_detail", json!({ "threadId": null })), "missing parameter: threadId");

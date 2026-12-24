@@ -275,7 +275,7 @@ private struct LoginBackupChoice: View {
         offer?.token = nil
         do {
             try await model.app.core.confirmWebDavPasswords(token: token)
-            model.app.toasts.show("邮箱登录已加密备份", icon: "icloud.and.arrow.up")
+            model.app.toasts.show("邮箱登录已加密备份", icon: "lock")
         } catch {
             // The page goes on from here: it knows whether the backup may have arrived after all.
             model.loginIssue = model.explain(error)

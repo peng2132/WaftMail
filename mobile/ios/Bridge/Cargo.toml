@@ -15,9 +15,10 @@ name = "waft_core"
 crate-type = ["staticlib", "rlib"]
 
 [features]
-# The fictional mailbox `waft_start` opens with `demo: true` (src/demo.rs, ../Fixtures). Debug
-# builds of the app only: without it neither the code nor its texts are in the library.
-demo = ["waftmail-core/sample-mail", "dep:chrono"]
+# The fictional mailbox `waft_start` opens with `demo: true` (src/demo.rs, ../Fixtures), and a
+# folder instead of iCloud (WAFT_TEST_ICLOUD_DIR). Debug builds of the app only: without it
+# neither the code nor its texts are in the library.
+demo = ["waftmail-core/sample-mail", "waftmail-core/test-icloud", "dep:chrono"]
 
 [dependencies]
 waftmail-core = { path = "../../../native/crates/waftmail-core" }

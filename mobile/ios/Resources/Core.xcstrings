@@ -1086,6 +1086,41 @@
         }
       }
     },
+    "TLS 验证失败: {0}" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "TLS 驗證失敗: {0}"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "TLS validation failed: {0}"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "TLS の検証に失敗しました: {0}"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Échec de la validation TLS : {0}"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Falló la validación TLS: {0}"
+          }
+        }
+      }
+    },
     "Waft 正在安装更新。" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -2027,6 +2062,181 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Método de pago"
+          }
+        }
+      }
+    },
+    "代理 {0} 不是 {1} 代理，请检查代理类型和端口" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "代理 {0} 不是 {1} 代理，請檢查代理類型和連接埠"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "{0} isn’t an {1} proxy. Check its type and port"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "{0} は {1} プロキシではありません。種類とポートを確認してください"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "{0} n’est pas un proxy {1}. Vérifiez son type et son port"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "{0} no es un proxy {1}. Comprueba el tipo y el puerto"
+          }
+        }
+      }
+    },
+    "代理 {0} 断开了连接，请检查代理类型是否选对" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "代理 {0} 中斷了連線，請檢查代理類型是否選對"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The proxy {0} hung up. Check that its type is right"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "プロキシ {0} が接続を切りました。種類が正しいか確認してください"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le proxy {0} a coupé la connexion. Vérifiez son type"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El proxy {0} cortó la conexión. Comprueba que el tipo es correcto"
+          }
+        }
+      }
+    },
+    "代理 {0} 没有及时连上 {1}" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "代理 {0} 沒有及時連上 {1}"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The proxy {0} didn’t reach {1} in time"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "プロキシ {0} は時間内に {1} へ接続できませんでした"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le proxy {0} n’a pas joint {1} à temps"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El proxy {0} no conectó a tiempo con {1}"
+          }
+        }
+      }
+    },
+    "代理 {0} 没有连上 {1}（{2}）" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "代理 {0} 沒有連上 {1}（{2}）"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The proxy {0} couldn’t reach {1} ({2})"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "プロキシ {0} は {1} に接続できませんでした（{2}）"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le proxy {0} n’a pas pu joindre {1} ({2})"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El proxy {0} no pudo conectar con {1} ({2})"
+          }
+        }
+      }
+    },
+    "代理 {0} 要求用户名和密码，或者拒绝了它们" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "代理 {0} 要求使用者名稱和密碼，或者拒絕了它們"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The proxy {0} wants a user name and password, or refused them"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "プロキシ {0} はユーザー名とパスワードを求めているか、それらを拒否しました"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le proxy {0} demande un identifiant et un mot de passe, ou les a refusés"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El proxy {0} pide usuario y contraseña, o los ha rechazado"
           }
         }
       }
@@ -5566,6 +5776,41 @@
         }
       }
     },
+    "收发邮件不支持 https:// 方式的代理 {0}，请改用 HTTP 或 SOCKS5 代理" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "收發郵件不支援 https:// 方式的代理 {0}，請改用 HTTP 或 SOCKS5 代理"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mail can’t use {0}, an https:// proxy. Use an HTTP or SOCKS5 proxy"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "メールの送受信では https:// のプロキシ {0} を使えません。HTTP か SOCKS5 のプロキシを使ってください"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le courrier ne peut pas utiliser le proxy https:// {0}. Utilisez un proxy HTTP ou SOCKS5"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El correo no admite el proxy https:// {0}. Usa un proxy HTTP o SOCKS5"
+          }
+        }
+      }
+    },
     "收发验证均通过（{0} · {1}）" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -6266,6 +6511,41 @@
         }
       }
     },
+    "无法使用 iCloud 钥匙串（{0}）" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法使用 iCloud 鑰匙圈（{0}）"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Can’t use iCloud Keychain ({0})"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iCloud キーチェーンを使えません（{0}）"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Impossible d’utiliser le trousseau iCloud ({0})"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se puede usar el llavero de iCloud ({0})"
+          }
+        }
+      }
+    },
     "无法保存 WebDAV 同步文件" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -6367,6 +6647,41 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "No se pudieron guardar los ajustes de sincronización de credenciales."
+          }
+        }
+      }
+    },
+    "无法加密要放进 iCloud 的内容" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法加密要放進 iCloud 的內容"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Can’t encrypt what goes to iCloud"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iCloud に保存する内容を暗号化できません"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Impossible de chiffrer le contenu destiné à iCloud"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se puede cifrar el contenido para iCloud"
           }
         }
       }
@@ -6721,6 +7036,41 @@
         }
       }
     },
+    "无法生成 iCloud 加密密钥" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法產生 iCloud 加密金鑰"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Can’t create the encryption key for iCloud"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iCloud 用の暗号化キーを作成できません"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Impossible de créer la clé de chiffrement pour iCloud"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se puede crear la clave de cifrado para iCloud"
+          }
+        }
+      }
+    },
     "无法生成应用锁密码的随机盐" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -7036,6 +7386,41 @@
         }
       }
     },
+    "无法连接 IMAP 服务器 {0}: {1}" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法連線 IMAP 伺服器 {0}: {1}"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unable to connect to the IMAP server {0}: {1}"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "IMAP サーバー {0} に接続できません: {1}"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connexion au serveur IMAP {0} impossible : {1}"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se pudo conectar con el servidor IMAP {0}: {1}"
+          }
+        }
+      }
+    },
     "无法连接 POP3 服务器" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -7071,6 +7456,76 @@
         }
       }
     },
+    "无法连接 POP3 服务器: {0}" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法連線 POP3 伺服器: {0}"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unable to connect to the POP3 server: {0}"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "POP3 サーバーに接続できません: {0}"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connexion au serveur POP3 impossible : {0}"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se pudo conectar con el servidor POP3: {0}"
+          }
+        }
+      }
+    },
+    "无法连接 SMTP 服务器: {0}" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法連線 SMTP 伺服器: {0}"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unable to connect to the SMTP server: {0}"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "SMTP サーバーに接続できません: {0}"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connexion au serveur SMTP impossible : {0}"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se pudo conectar con el servidor SMTP: {0}"
+          }
+        }
+      }
+    },
     "无法连接 WebDAV，请检查地址和网络" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -7102,6 +7557,41 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "No se pudo conectar a WebDAV. Comprueba la URL y la red."
+          }
+        }
+      }
+    },
+    "无法连接代理 {0}，请确认代理软件正在运行，地址和端口正确" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法連線代理 {0}，請確認代理軟體正在執行，位址和連接埠正確"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Couldn’t reach the proxy {0}. Check that it is running and that its address and port are right"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "プロキシ {0} に接続できません。プロキシが動作しているか、アドレスとポートが正しいか確認してください"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Impossible de joindre le proxy {0}. Vérifiez qu’il fonctionne et que son adresse et son port sont corrects"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se pudo conectar con el proxy {0}. Comprueba que está en marcha y que la dirección y el puerto son correctos"
           }
         }
       }
@@ -7872,6 +8362,76 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "No se pudo guardar una copia en Enviados"
+          }
+        }
+      }
+    },
+    "服务器地址无效" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "伺服器位址無效"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The server’s address isn’t valid"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "サーバーのアドレスが正しくありません"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "L’adresse du serveur n’est pas valide"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La dirección del servidor no es válida"
+          }
+        }
+      }
+    },
+    "服务器没有回应" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "伺服器沒有回應"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The server didn’t answer"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "サーバーが応答しません"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le serveur n’a pas répondu"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El servidor no respondió"
           }
         }
       }
@@ -11376,6 +11936,41 @@
         }
       }
     },
+    "还没有填写代理地址和端口" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "還沒有填寫代理位址和連接埠"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The proxy’s address and port aren’t filled in"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "プロキシのアドレスとポートが入力されていません"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "L’adresse et le port du proxy ne sont pas renseignés"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Faltan la dirección y el puerto del proxy"
+          }
+        }
+      }
+    },
     "还没有设置 AI 服务" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -11652,6 +12247,41 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Este archivo puede ejecutar programas, instalar software o cambiar la configuración del sistema."
+          }
+        }
+      }
+    },
+    "这个版本的 Waft 不能使用 iCloud" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "這個版本的 Waft 不能使用 iCloud"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This version of Waft can’t use iCloud"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このバージョンの Waft では iCloud を使えません"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cette version de Waft ne peut pas utiliser iCloud"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Esta versión de Waft no puede usar iCloud"
           }
         }
       }
@@ -12072,6 +12702,41 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Este dispositivo usa un certificado creado por él mismo. Confírmalo antes de conectarte."
+          }
+        }
+      }
+    },
+    "这台设备还没有登录 iCloud" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "這台裝置還沒有登入 iCloud"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This device isn’t signed in to iCloud"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このデバイスは iCloud にサインインしていません"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cet appareil n’est pas connecté à iCloud"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Este dispositivo no ha iniciado sesión en iCloud"
           }
         }
       }

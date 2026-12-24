@@ -63,12 +63,13 @@ struct WritingSettings: View {
     }
 
     private func save(_ entry: SettingsEntry) {
-        let template = Prefs.Template(id: entry.id, name: entry.name, text: entry.text)
         withAnimation(Motion.standard) {
             if let at = app.prefs.templates.firstIndex(where: { $0.id == entry.id }) {
+                var template = app.prefs.templates[at]
+                (template.name, template.text) = (entry.name, entry.text)
                 app.prefs.templates[at] = template
             } else {
-                app.prefs.templates.append(template)
+                app.prefs.templates.append(Prefs.Template(id: entry.id, name: entry.name, text: entry.text))
             }
         }
     }

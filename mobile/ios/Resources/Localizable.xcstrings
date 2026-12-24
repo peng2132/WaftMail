@@ -1201,6 +1201,46 @@
         }
       }
     },
+    "%@ 的签名" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 的签名"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 的簽名"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "signature of %@"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ の署名"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "signature de %@"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "firma de %@"
+          }
+        }
+      }
+    },
     "%@ 的证书可能是自己签发的，或者已经过期，所以 Waft 不会把密码发给它。请联系邮箱管理员更换证书。" : {
       "localizations" : {
         "en" : {
@@ -4707,6 +4747,86 @@
     "Yahoo" : {},
     "Zoho" : {},
     "iCloud" : {},
+    "iCloud 里现有的内容会被换掉。" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iCloud 里现有的内容会被换掉。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iCloud 裡現有的內容會被換掉。"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "What is in iCloud now will be replaced."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iCloud にある今の内容は置き換えられます。"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le contenu actuel d’iCloud sera remplacé."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El contenido actual de iCloud se sustituirá."
+          }
+        }
+      }
+    },
+    "iCloud 里的数据不见了" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iCloud 里的数据不见了"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iCloud 裡的資料不見了"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The data in iCloud is gone"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iCloud のデータが見つかりません"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Les données d’iCloud ont disparu"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Los datos de iCloud ya no están"
+          }
+        }
+      }
+    },
     "iOS 没有允许访问本地网络" : {
       "localizations" : {
         "en" : {
@@ -5993,93 +6113,39 @@
         }
       }
     },
-    "下载的邮件、草稿和密钥只存在这台手机上。Waft 没有自己的服务器，也不收集使用数据。更新通过 App Store 进行。\n你开启的 AI、翻译和自动分拣，会把要处理的内容发给你选的那家服务。" : {
+    "下载的邮件和草稿只存在这台手机上。密码和密钥也一样，打开 iCloud 同步后，它们会加密存进你自己的 iCloud。Waft 没有自己的服务器，也不收集使用数据。更新通过 App Store 进行。\n你开启的 AI、翻译和自动分拣，会把要处理的内容发给你选的那家服务。" : {
       "localizations" : {
-        "en" : {
-          "variations" : {
-            "device" : {
-              "ipad" : {
-                "stringUnit" : {
-                  "state" : "translated",
-                  "value" : "Downloaded mail, drafts and keys stay on this iPad. Waft has no servers and collects no usage data. Updates come through the App Store.\nIf you turn on AI, translation or automatic sorting, the content they need is sent to the service you choose."
-                }
-              },
-              "other" : {
-                "stringUnit" : {
-                  "state" : "translated",
-                  "value" : "Downloaded mail, drafts and keys stay on this iPhone. Waft has no servers and collects no usage data. Updates come through the App Store.\nIf you turn on AI, translation or automatic sorting, the content they need is sent to the service you choose."
-                }
-              }
-            }
-          }
-        },
-        "es" : {
-          "variations" : {
-            "device" : {
-              "ipad" : {
-                "stringUnit" : {
-                  "state" : "translated",
-                  "value" : "Los mensajes descargados, los borradores y las claves se guardan solo en este iPad. Waft no tiene servidor ni recopila datos de uso. Las actualizaciones llegan por el App Store.\nSi activas la IA, la traducción o la clasificación automática, el contenido necesario se envía al servicio que hayas elegido."
-                }
-              },
-              "other" : {
-                "stringUnit" : {
-                  "state" : "translated",
-                  "value" : "Los mensajes descargados, los borradores y las claves se guardan solo en este iPhone. Waft no tiene servidor ni recopila datos de uso. Las actualizaciones llegan por el App Store.\nSi activas la IA, la traducción o la clasificación automática, el contenido necesario se envía al servicio que hayas elegido."
-                }
-              }
-            }
-          }
-        },
-        "fr" : {
-          "variations" : {
-            "device" : {
-              "ipad" : {
-                "stringUnit" : {
-                  "state" : "translated",
-                  "value" : "Les messages téléchargés, les brouillons et les clés restent sur cet iPad. Waft n’a pas de serveur et ne collecte aucune donnée d’utilisation. Les mises à jour passent par l’App Store.\nSi vous activez l’IA, la traduction ou le tri automatique, le contenu à traiter est envoyé au service que vous avez choisi."
-                }
-              },
-              "other" : {
-                "stringUnit" : {
-                  "state" : "translated",
-                  "value" : "Les messages téléchargés, les brouillons et les clés restent sur cet iPhone. Waft n’a pas de serveur et ne collecte aucune donnée d’utilisation. Les mises à jour passent par l’App Store.\nSi vous activez l’IA, la traduction ou le tri automatique, le contenu à traiter est envoyé au service que vous avez choisi."
-                }
-              }
-            }
-          }
-        },
-        "ja" : {
-          "variations" : {
-            "device" : {
-              "ipad" : {
-                "stringUnit" : {
-                  "state" : "translated",
-                  "value" : "ダウンロードしたメール、下書き、キーはこの iPad にのみ保存されます。Waft には独自のサーバーがなく、利用データも収集しません。アップデートは App Store から行います。\nAI、翻訳、自動仕分けをオンにすると、処理する内容が、選んだサービスに送信されます。"
-                }
-              },
-              "other" : {
-                "stringUnit" : {
-                  "state" : "translated",
-                  "value" : "ダウンロードしたメール、下書き、キーはこの iPhone にのみ保存されます。Waft には独自のサーバーがなく、利用データも収集しません。アップデートは App Store から行います。\nAI、翻訳、自動仕分けをオンにすると、処理する内容が、選んだサービスに送信されます。"
-                }
-              }
-            }
-          }
-        },
         "zh-Hans" : {
           "variations" : {
             "device" : {
               "ipad" : {
                 "stringUnit" : {
                   "state" : "translated",
-                  "value" : "下载的邮件、草稿和密钥只存在这台 iPad 上。Waft 没有自己的服务器，也不收集使用数据。更新通过 App Store 进行。\n你开启的 AI、翻译和自动分拣，会把要处理的内容发给你选的那家服务。"
+                  "value" : "下载的邮件和草稿只存在这台 iPad 上。密码和密钥也一样，打开 iCloud 同步后，它们会加密存进你自己的 iCloud。Waft 没有自己的服务器，也不收集使用数据。更新通过 App Store 进行。\n你开启的 AI、翻译和自动分拣，会把要处理的内容发给你选的那家服务。"
                 }
               },
               "other" : {
                 "stringUnit" : {
                   "state" : "translated",
-                  "value" : "下载的邮件、草稿和密钥只存在这台手机上。Waft 没有自己的服务器，也不收集使用数据。更新通过 App Store 进行。\n你开启的 AI、翻译和自动分拣，会把要处理的内容发给你选的那家服务。"
+                  "value" : "下载的邮件和草稿只存在这台手机上。密码和密钥也一样，打开 iCloud 同步后，它们会加密存进你自己的 iCloud。Waft 没有自己的服务器，也不收集使用数据。更新通过 App Store 进行。\n你开启的 AI、翻译和自动分拣，会把要处理的内容发给你选的那家服务。"
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Downloaded mail and drafts stay on this iPad. So do passwords and keys: only if you turn on iCloud sync are they also stored in your own iCloud, encrypted. Waft has no servers and collects no usage data. Updates come through the App Store.\nIf you turn on AI, translation or automatic sorting, the content they need is sent to the service you choose."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Downloaded mail and drafts stay on this iPhone. So do passwords and keys: only if you turn on iCloud sync are they also stored in your own iCloud, encrypted. Waft has no servers and collects no usage data. Updates come through the App Store.\nIf you turn on AI, translation or automatic sorting, the content they need is sent to the service you choose."
                 }
               }
             }
@@ -6091,13 +6157,67 @@
               "ipad" : {
                 "stringUnit" : {
                   "state" : "translated",
-                  "value" : "下載的郵件、草稿和金鑰只存在這台 iPad 上。Waft 沒有伺服器，也不收集使用資料。更新透過 App Store 進行。\n你開啟的 AI、翻譯和自動分類，會把要處理的內容傳給你選的那家服務。"
+                  "value" : "下載的郵件和草稿只存在這台 iPad 上。密碼和金鑰也一樣，開啟 iCloud 同步後，它們會加密存進你自己的 iCloud。Waft 沒有伺服器，也不收集使用資料。更新透過 App Store 進行。\n你開啟的 AI、翻譯和自動分類，會把要處理的內容傳給你選的那家服務。"
                 }
               },
               "other" : {
                 "stringUnit" : {
                   "state" : "translated",
-                  "value" : "下載的郵件、草稿和金鑰只存在這支 iPhone 上。Waft 沒有伺服器，也不收集使用資料。更新透過 App Store 進行。\n你開啟的 AI、翻譯和自動分類，會把要處理的內容傳給你選的那家服務。"
+                  "value" : "下載的郵件和草稿只存在這支 iPhone 上。密碼和金鑰也一樣，開啟 iCloud 同步後，它們會加密存進你自己的 iCloud。Waft 沒有伺服器，也不收集使用資料。更新透過 App Store 進行。\n你開啟的 AI、翻譯和自動分類，會把要處理的內容傳給你選的那家服務。"
+                }
+              }
+            }
+          }
+        },
+        "ja" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "ダウンロードしたメールと下書きは、この iPad にのみ保存されます。パスワードとキーも同じですが、iCloud 同期をオンにすると、暗号化して自分の iCloud にも保存されます。Waft には独自のサーバーがなく、利用データも収集しません。アップデートは App Store から行います。\nAI、翻訳、自動仕分けをオンにすると、処理する内容が、選んだサービスに送信されます。"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "ダウンロードしたメールと下書きは、この iPhone にのみ保存されます。パスワードとキーも同じですが、iCloud 同期をオンにすると、暗号化して自分の iCloud にも保存されます。Waft には独自のサーバーがなく、利用データも収集しません。アップデートは App Store から行います。\nAI、翻訳、自動仕分けをオンにすると、処理する内容が、選んだサービスに送信されます。"
+                }
+              }
+            }
+          }
+        },
+        "fr" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Les messages téléchargés et les brouillons restent sur cet iPad. Les mots de passe et les clés aussi : si vous activez la synchronisation iCloud, ils sont également enregistrés, chiffrés, dans votre propre iCloud. Waft n’a pas de serveur et ne collecte aucune donnée d’utilisation. Les mises à jour passent par l’App Store.\nSi vous activez l’IA, la traduction ou le tri automatique, le contenu à traiter est envoyé au service que vous avez choisi."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Les messages téléchargés et les brouillons restent sur cet iPhone. Les mots de passe et les clés aussi : si vous activez la synchronisation iCloud, ils sont également enregistrés, chiffrés, dans votre propre iCloud. Waft n’a pas de serveur et ne collecte aucune donnée d’utilisation. Les mises à jour passent par l’App Store.\nSi vous activez l’IA, la traduction ou le tri automatique, le contenu à traiter est envoyé au service que vous avez choisi."
+                }
+              }
+            }
+          }
+        },
+        "es" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Los mensajes descargados y los borradores se guardan solo en este iPad. Las contraseñas y las claves también: si activas la sincronización con iCloud, se guardan además, cifradas, en tu propio iCloud. Waft no tiene servidor ni recopila datos de uso. Las actualizaciones llegan por el App Store.\nSi activas la IA, la traducción o la clasificación automática, el contenido necesario se envía al servicio que hayas elegido."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Los mensajes descargados y los borradores se guardan solo en este iPhone. Las contraseñas y las claves también: si activas la sincronización con iCloud, se guardan además, cifradas, en tu propio iCloud. Waft no tiene servidor ni recopila datos de uso. Las actualizaciones llegan por el App Store.\nSi activas la IA, la traducción o la clasificación automática, el contenido necesario se envía al servicio que hayas elegido."
                 }
               }
             }
@@ -7341,6 +7461,82 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "仍要傳送"
+          }
+        }
+      }
+    },
+    "从 iCloud 带回 %lld 个邮箱" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "从 iCloud 带回 %lld 个邮箱"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "從 iCloud 帶回 %lld 個信箱"
+          }
+        },
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Restore %lld mailbox from iCloud"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Restore %lld mailboxes from iCloud"
+                }
+              }
+            }
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iCloud からメールボックス %lld 件を復元"
+          }
+        },
+        "fr" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Restaurer %lld boîte depuis iCloud"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Restaurer %lld boîtes depuis iCloud"
+                }
+              }
+            }
+          }
+        },
+        "es" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Restaurar %lld buzón de iCloud"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Restaurar %lld buzones de iCloud"
+                }
+              }
+            }
           }
         }
       }
@@ -8651,6 +8847,86 @@
         }
       }
     },
+    "你的 iPhone、iPad 和 Mac 会用同一套邮箱、签名、模板、待办和 AI 设置，新设备不用再登录一遍。内容加密后才存进你的 iCloud，邮件本身不会存进去。" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "你的 iPhone、iPad 和 Mac 会用同一套邮箱、签名、模板、待办和 AI 设置，新设备不用再登录一遍。内容加密后才存进你的 iCloud，邮件本身不会存进去。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "你的 iPhone、iPad 和 Mac 會用同一套信箱、簽名、範本、待辦和 AI 設定，新裝置不用再登入一遍。內容加密後才存進你的 iCloud，郵件本身不會存進去。"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Your iPhone, iPad and Mac share the same mailboxes, signatures, templates, to-dos and AI settings, and you don’t sign in again on a new device. Everything is encrypted before it is stored in your iCloud. Your mail itself is never stored there."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iPhone、iPad、Mac で同じメールボックス、署名、テンプレート、ToDo、AI 設定を使えます。新しいデバイスでログインし直す必要はありません。内容は暗号化してから iCloud に保存され、メールそのものは保存されません。"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Votre iPhone, votre iPad et votre Mac partagent les mêmes boîtes, signatures, modèles, tâches et réglages d’IA, sans vous reconnecter sur un nouvel appareil. Tout est chiffré avant d’être stocké dans votre iCloud. Vos messages n’y sont jamais enregistrés."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tu iPhone, tu iPad y tu Mac comparten los mismos buzones, firmas, plantillas, tareas y ajustes de IA, sin volver a iniciar sesión en un dispositivo nuevo. Todo se cifra antes de guardarse en tu iCloud. Los mensajes nunca se guardan allí."
+          }
+        }
+      }
+    },
+    "你的邮箱在 iCloud 里。\n正在等解密用的钥匙，通常只要几分钟。" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "你的邮箱在 iCloud 里。\n正在等解密用的钥匙，通常只要几分钟。"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Your mailboxes are in iCloud.\nWaiting for the key to decrypt them, usually a few minutes."
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "你的信箱在 iCloud 裡。\n正在等解密用的金鑰，通常只要幾分鐘。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "メールボックスは iCloud にあります。\n復号するためのキーを待っています。通常は数分で届きます。"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vos boîtes sont dans iCloud.\nEn attente de la clé pour les déchiffrer, en général quelques minutes."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tus buzones están en iCloud.\nEsperando la clave para descifrarlos, normalmente unos minutos."
+          }
+        }
+      }
+    },
     "例如：只提取需要我本人去做的事；忽略营销和系统通知；有截止时间的写明日期" : {
       "localizations" : {
         "en" : {
@@ -9319,6 +9595,46 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "要停止同步嗎？"
+          }
+        }
+      }
+    },
+    "停止用 iCloud 同步？" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "停止用 iCloud 同步？"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "停止用 iCloud 同步？"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stop syncing with iCloud?"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iCloud での同期を停止しますか？"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Arrêter la synchronisation avec iCloud ?"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "¿Dejar de sincronizar con iCloud?"
           }
         }
       }
@@ -12289,6 +12605,30 @@
     },
     "刚才处理的" : {
       "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Just handled"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Recién procesados"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Traités à l’instant"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "処理したメール"
+          }
+        },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
@@ -12299,30 +12639,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "剛才處理的"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Just handled"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "処理したメール"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Traités à l’instant"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Recién procesados"
           }
         }
       }
@@ -12507,6 +12823,86 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "刪除 %lld 封"
+          }
+        }
+      }
+    },
+    "删除 iCloud 里的数据" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "删除 iCloud 里的数据"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "刪除 iCloud 裡的資料"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Delete data from iCloud"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iCloud のデータを削除"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Supprimer les données d’iCloud"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eliminar los datos de iCloud"
+          }
+        }
+      }
+    },
+    "删除 iCloud 里的数据？" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "删除 iCloud 里的数据？"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "刪除 iCloud 裡的資料？"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Delete the data from iCloud?"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iCloud のデータを削除しますか？"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Supprimer les données d’iCloud ?"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "¿Eliminar los datos de iCloud?"
           }
         }
       }
@@ -13233,19 +13629,19 @@
     },
     "原文 · %@" : {
       "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "原文 · %@"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "原文 · %@"
-          }
-        },
         "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Original · %@"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Original · %@"
+          }
+        },
+        "fr" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Original · %@"
@@ -13257,16 +13653,16 @@
             "value" : "原文 · %@"
           }
         },
-        "fr" : {
+        "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Original · %@"
+            "value" : "原文 · %@"
           }
         },
-        "es" : {
+        "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Original · %@"
+            "value" : "原文 · %@"
           }
         }
       }
@@ -15543,6 +15939,118 @@
         }
       }
     },
+    "可能是在系统设置里删除了，或者换了 Apple 账户。这台手机上的邮箱和设置都还在。" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "可能是在系统设置里删除了，或者换了 Apple 账户。这台 iPad 上的邮箱和设置都还在。"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "可能是在系统设置里删除了，或者换了 Apple 账户。这台手机上的邮箱和设置都还在。"
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "It may have been deleted in Settings, or the Apple Account was changed. The mailboxes and settings on this iPad are still here."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "It may have been deleted in Settings, or the Apple Account was changed. The mailboxes and settings on this iPhone are still here."
+                }
+              }
+            }
+          }
+        },
+        "zh-Hant" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "可能是在「設定」裡刪除了，或是換了 Apple 帳號。這台 iPad 上的信箱和設定都還在。"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "可能是在「設定」裡刪除了，或是換了 Apple 帳號。這支 iPhone 上的信箱和設定都還在。"
+                }
+              }
+            }
+          }
+        },
+        "ja" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "「設定」で削除されたか、Apple Account が変わった可能性があります。この iPad のメールボックスと設定は残っています。"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "「設定」で削除されたか、Apple Account が変わった可能性があります。この iPhone のメールボックスと設定は残っています。"
+                }
+              }
+            }
+          }
+        },
+        "fr" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Elles ont peut-être été supprimées dans Réglages, ou le compte Apple a changé. Les boîtes et les réglages de cet iPad sont toujours là."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Elles ont peut-être été supprimées dans Réglages, ou le compte Apple a changé. Les boîtes et les réglages de cet iPhone sont toujours là."
+                }
+              }
+            }
+          }
+        },
+        "es" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Puede que se eliminaran en Ajustes o que cambiara la cuenta de Apple. Los buzones y ajustes de este iPad siguen aquí."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Puede que se eliminaran en Ajustes o que cambiara la cuenta de Apple. Los buzones y ajustes de este iPhone siguen aquí."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "可能是登录太频繁，或者服务器正忙。过几分钟再试，填好的内容都还在。" : {
       "localizations" : {
         "en" : {
@@ -16255,6 +16763,46 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "和上次一樣"
+          }
+        }
+      }
+    },
+    "和你的其他设备用同一套邮箱和设置" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "和你的其他设备用同一套邮箱和设置"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The same mailboxes and settings as on your other devices"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "和你的其他裝置用同一套信箱和設定"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ほかのデバイスと同じメールボックスと設定を使えます"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Les mêmes boîtes et réglages que sur vos autres appareils"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Los mismos buzones y ajustes que en tus otros dispositivos"
           }
         }
       }
@@ -17621,6 +18169,30 @@
     },
     "在这里左右划，不会挡住信" : {
       "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Swipe here to keep the message in view"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Desliza aquí para no tapar el mensaje"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Balayez ici, le message reste visible"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ここで左右にスワイプすれば、メールが隠れません"
+          }
+        },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
@@ -17631,30 +18203,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "在這裡左右滑動，不會擋住郵件"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Swipe here to keep the message in view"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "ここで左右にスワイプすれば、メールが隠れません"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Balayez ici, le message reste visible"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Desliza aquí para no tapar el mensaje"
           }
         }
       }
@@ -18815,6 +19363,46 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "天空藍"
+          }
+        }
+      }
+    },
+    "太长，没有同步：%@" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "太长，没有同步：%@"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "太長，沒有同步：%@"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Too long to sync: %@"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "長すぎるため同期されていません：%@"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Trop long pour être synchronisé : %@"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Demasiado largo para sincronizarse: %@"
           }
         }
       }
@@ -20147,6 +20735,46 @@
         }
       }
     },
+    "密钥存在钥匙串里，也会加密后同步到你的其他设备。修改后自动测试并保存。" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "密钥存在钥匙串里，也会加密后同步到你的其他设备。修改后自动测试并保存。"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keys are kept in the keychain and synced to your other devices, encrypted. Changes are tested and saved automatically."
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "金鑰存在鑰匙圈裡，也會加密後同步到你的其他裝置。修改後會自動測試並儲存。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "キーはキーチェーンに保存され、暗号化してほかのデバイスにも同期されます。変更すると自動でテストして保存します。"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La clé est enregistrée dans le trousseau et synchronisée, chiffrée, avec vos autres appareils. Chaque modification est testée et enregistrée automatiquement."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La clave se guarda en el llavero y se sincroniza cifrada con tus otros dispositivos. Cada cambio se prueba y se guarda automáticamente."
+          }
+        }
+      }
+    },
     "密钥没有保存：%@" : {
       "localizations" : {
         "en" : {
@@ -20229,6 +20857,30 @@
     },
     "对照" : {
       "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Side by side"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Comparar"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Comparer"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "並べて表示"
+          }
+        },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
@@ -20239,30 +20891,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "對照"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Side by side"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "並べて表示"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Comparer"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Comparar"
           }
         }
       }
@@ -21019,6 +21647,82 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "已下載的郵件會保留，隨時可以更改。"
+          }
+        }
+      }
+    },
+    "已从 iCloud 带回 %lld 个邮箱" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已从 iCloud 带回 %lld 个邮箱"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已從 iCloud 帶回 %lld 個信箱"
+          }
+        },
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld mailbox restored from iCloud"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld mailboxes restored from iCloud"
+                }
+              }
+            }
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iCloud からメールボックス %lld 件を復元しました"
+          }
+        },
+        "fr" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld boîte restaurée depuis iCloud"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld boîtes restaurées depuis iCloud"
+                }
+              }
+            }
+          }
+        },
+        "es" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld buzón restaurado de iCloud"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld buzones restaurados de iCloud"
+                }
+              }
+            }
           }
         }
       }
@@ -27711,6 +28415,46 @@
         }
       }
     },
+    "所有设备都会停止同步，各自的邮箱和设置都会保留。" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "所有设备都会停止同步，各自的邮箱和设置都会保留。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "所有裝置都會停止同步，各自的信箱和設定都會保留。"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "All your devices stop syncing. Each keeps its mailboxes and settings."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "すべてのデバイスで同期が停止します。それぞれのメールボックスと設定は残ります。"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tous vos appareils cessent de se synchroniser. Chacun garde ses boîtes et ses réglages."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Todos tus dispositivos dejan de sincronizarse. Cada uno conserva sus buzones y ajustes."
+          }
+        }
+      }
+    },
     "所有邮箱都一样。已下载的邮件会保留，随时能改。" : {
       "localizations" : {
         "en" : {
@@ -29307,6 +30051,82 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "開啟原始郵件：%@"
+          }
+        }
+      }
+    },
+    "打开后会带回 %lld 个邮箱" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "打开后会带回 %lld 个邮箱"
+          }
+        },
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Turn on to restore %lld mailbox"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Turn on to restore %lld mailboxes"
+                }
+              }
+            }
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "開啟後會帶回 %lld 個信箱"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "オンにするとメールボックス %lld 件を復元します"
+          }
+        },
+        "fr" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Activez pour restaurer %lld boîte"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Activez pour restaurer %lld boîtes"
+                }
+              }
+            }
+          }
+        },
+        "es" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Actívalo para restaurar %lld buzón"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Actívalo para restaurar %lld buzones"
+                }
+              }
+            }
           }
         }
       }
@@ -31965,6 +32785,30 @@
     },
     "接下来" : {
       "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Up next"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A continuación"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "À suivre"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "次のメール"
+          }
+        },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
@@ -31975,30 +32819,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "接下來"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Up next"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "次のメール"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "À suivre"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "A continuación"
           }
         }
       }
@@ -33081,6 +33901,30 @@
     },
     "收件箱 / 星标 / 稍后 / 待办" : {
       "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inbox / Starred / Later / To-dos"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Entrada / Destacados / Más tarde / Tareas"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Réception / Suivis / Plus tard / Tâches"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "受信トレイ / スター / あとで / やること"
+          }
+        },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
@@ -33091,30 +33935,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "收件箱 / 星標 / 稍後 / 待辦"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Inbox / Starred / Later / To-dos"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "受信トレイ / スター / あとで / やること"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Réception / Suivis / Plus tard / Tâches"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Entrada / Destacados / Más tarde / Tareas"
           }
         }
       }
@@ -34061,6 +34881,30 @@
     },
     "放到最上面" : {
       "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Moves it to the top"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lo pone arriba del todo"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le place au-dessus"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "いちばん上に移動します"
+          }
+        },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
@@ -34071,30 +34915,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "移到最上面"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Moves it to the top"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "いちばん上に移動します"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Le place au-dessus"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Lo pone arriba del todo"
           }
         }
       }
@@ -37083,6 +37903,46 @@
         }
       }
     },
+    "服务器上的邮件和其他设备都不受影响。" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "服务器上的邮件和其他设备都不受影响。"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mail on the server and your other devices aren’t affected."
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "伺服器上的郵件和其他裝置都不受影響。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "サーバー上のメールとほかのデバイスには影響しません。"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Les messages sur le serveur et vos autres appareils ne sont pas touchés."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Los mensajes del servidor y tus otros dispositivos no se ven afectados."
+          }
+        }
+      }
+    },
     "服务器和备份里的不同，请手动登录" : {
       "localizations" : {
         "en" : {
@@ -37885,6 +38745,30 @@
     },
     "松开添加为附件" : {
       "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Drop to attach"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suelta para adjuntar"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Déposez pour joindre"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ドロップして添付"
+          }
+        },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
@@ -37895,30 +38779,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "放開即可加為附件"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Drop to attach"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "ドロップして添付"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Déposez pour joindre"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Suelta para adjuntar"
           }
         }
       }
@@ -39003,6 +39863,46 @@
         }
       }
     },
+    "模板“%@”" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "模板“%@”"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "範本「%@」"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "template “%@”"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "テンプレート「%@」"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "modèle « %@ »"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "plantilla «%@»"
+          }
+        }
+      }
+    },
     "模板内容" : {
       "localizations" : {
         "en" : {
@@ -39283,6 +40183,46 @@
         }
       }
     },
+    "正在同步的设备" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在同步的设备"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在同步的裝置"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Syncing devices"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "同期しているデバイス"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Appareils synchronisés"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dispositivos sincronizados"
+          }
+        }
+      }
+    },
     "正在备份…" : {
       "localizations" : {
         "en" : {
@@ -39359,6 +40299,46 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "正在複核…"
+          }
+        }
+      }
+    },
+    "正在带回邮箱…" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在带回邮箱…"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restoring mailboxes…"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在帶回信箱…"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "メールボックスを復元しています…"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restauration des boîtes…"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restaurando buzones…"
           }
         }
       }
@@ -39831,6 +40811,46 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "正在移除…"
+          }
+        }
+      }
+    },
+    "正在等 iCloud 钥匙串" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在等 iCloud 钥匙串"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在等 iCloud 鑰匙圈"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Waiting for iCloud Keychain"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iCloud キーチェーンを待っています"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "En attente du trousseau iCloud"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Esperando al llavero de iCloud"
           }
         }
       }
@@ -43771,6 +44791,46 @@
         }
       }
     },
+    "用 iCloud 同步" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "用 iCloud 同步"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "用 iCloud 同步"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sync with iCloud"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iCloud で同期"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Synchroniser avec iCloud"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sincronizar con iCloud"
+          }
+        }
+      }
+    },
     "用一个又快又省的小模型分拣收件箱，和上面的 AI 模型各自独立。" : {
       "localizations" : {
         "en" : {
@@ -44135,6 +45195,230 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "用 Touch ID 鎖定 Waft"
+          }
+        }
+      }
+    },
+    "用这台手机上的内容重新开始" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "用这台 iPad 上的内容重新开始"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "用这台手机上的内容重新开始"
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Start over with what is on this iPad"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Start over with what is on this iPhone"
+                }
+              }
+            }
+          }
+        },
+        "zh-Hant" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "用這台 iPad 上的內容重新開始"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "用這支 iPhone 上的內容重新開始"
+                }
+              }
+            }
+          }
+        },
+        "ja" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "この iPad の内容でやり直す"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "この iPhone の内容でやり直す"
+                }
+              }
+            }
+          }
+        },
+        "fr" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Recommencer avec le contenu de cet iPad"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Recommencer avec le contenu de cet iPhone"
+                }
+              }
+            }
+          }
+        },
+        "es" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Empezar de nuevo con el contenido de este iPad"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Empezar de nuevo con el contenido de este iPhone"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "用这台手机上的内容重新开始？" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "用这台 iPad 上的内容重新开始？"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "用这台手机上的内容重新开始？"
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Start over with what is on this iPad?"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Start over with what is on this iPhone?"
+                }
+              }
+            }
+          }
+        },
+        "zh-Hant" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "用這台 iPad 上的內容重新開始？"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "用這支 iPhone 上的內容重新開始？"
+                }
+              }
+            }
+          }
+        },
+        "ja" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "この iPad の内容でやり直しますか？"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "この iPhone の内容でやり直しますか？"
+                }
+              }
+            }
+          }
+        },
+        "fr" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Recommencer avec le contenu de cet iPad ?"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Recommencer avec le contenu de cet iPhone ?"
+                }
+              }
+            }
+          }
+        },
+        "es" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "¿Empezar de nuevo con el contenido de este iPad?"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "¿Empezar de nuevo con el contenido de este iPhone?"
+                }
+              }
+            }
           }
         }
       }
@@ -49751,6 +51035,46 @@
         }
       }
     },
+    "解密用的钥匙由 iCloud 钥匙串送来，通常只要几分钟。一直没有来的话，请在每台设备的系统设置里打开 iCloud 的“密码”。" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "解密用的钥匙由 iCloud 钥匙串送来，通常只要几分钟。一直没有来的话，请在每台设备的系统设置里打开 iCloud 的“密码”。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "解密用的金鑰由 iCloud 鑰匙圈送來，通常只要幾分鐘。一直沒有來的話，請在每台裝置的系統設定裡開啟 iCloud 的「密碼」。"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The key that decrypts the data comes through iCloud Keychain, usually within a few minutes. If it doesn’t arrive, turn on Passwords in the iCloud settings of each device."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "データを復号するためのキーは iCloud キーチェーンから届きます。通常は数分で届きます。届かない場合は、各デバイスの iCloud 設定で「パスワード」をオンにしてください。"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La clé qui déchiffre les données arrive par le trousseau iCloud, en général en quelques minutes. Si elle n’arrive pas, activez « Mots de passe » dans les réglages iCloud de chaque appareil."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La clave que descifra los datos llega por el llavero de iCloud, normalmente en unos minutos. Si no llega, activa «Contraseñas» en los ajustes de iCloud de cada dispositivo."
+          }
+        }
+      }
+    },
     "解释" : {
       "localizations" : {
         "en" : {
@@ -50425,6 +51749,30 @@
     },
     "译文" : {
       "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Translation"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Traducción"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Traduction"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "訳文"
+          }
+        },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
@@ -50436,35 +51784,35 @@
             "state" : "translated",
             "value" : "譯文"
           }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Translation"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "訳文"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Traduction"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Traducción"
-          }
         }
       }
     },
     "译文 · %@" : {
       "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Translation · %@"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Traducción · %@"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Traduction · %@"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "訳文 · %@"
+          }
+        },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
@@ -50476,35 +51824,35 @@
             "state" : "translated",
             "value" : "譯文 · %@"
           }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Translation · %@"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "訳文 · %@"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Traduction · %@"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Traducción · %@"
-          }
         }
       }
     },
     "译文 · %@ · %@" : {
       "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Translation · %@ · %@"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Traducción · %@ · %@"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Traduction · %@ · %@"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "訳文 · %@ · %@"
+          }
+        },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
@@ -50515,30 +51863,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "譯文 · %@ · %@"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Translation · %@ · %@"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "訳文 · %@ · %@"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Traduction · %@ · %@"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Traducción · %@ · %@"
           }
         }
       }
@@ -50705,6 +52029,30 @@
     },
     "语言" : {
       "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Language"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Idioma"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Langue"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "言語"
+          }
+        },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
@@ -50716,29 +52064,45 @@
             "state" : "translated",
             "value" : "語言"
           }
+        }
+      }
+    },
+    "请先在系统设置里登录 iCloud。" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请先在系统设置里登录 iCloud。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "請先在「設定」裡登入 iCloud。"
+          }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Language"
+            "value" : "Sign in to iCloud in Settings first."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "言語"
+            "value" : "先に「設定」で iCloud にサインインしてください。"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Langue"
+            "value" : "Connectez-vous d’abord à iCloud dans Réglages."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Idioma"
+            "value" : "Primero inicia sesión en iCloud en Ajustes."
           }
         }
       }
@@ -51905,28 +53269,28 @@
     },
     "还有 %lld 封" : {
       "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "还有 %lld 封"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "還有 %lld 封"
-          }
-        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "%lld more"
           }
         },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "あと %lld 通"
+        "es" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld mensaje más"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld mensajes más"
+                }
+              }
+            }
           }
         },
         "fr" : {
@@ -51947,22 +53311,22 @@
             }
           }
         },
-        "es" : {
-          "variations" : {
-            "plural" : {
-              "one" : {
-                "stringUnit" : {
-                  "state" : "translated",
-                  "value" : "%lld mensaje más"
-                }
-              },
-              "other" : {
-                "stringUnit" : {
-                  "state" : "translated",
-                  "value" : "%lld mensajes más"
-                }
-              }
-            }
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "あと %lld 通"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "还有 %lld 封"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "還有 %lld 封"
           }
         }
       }
@@ -53519,6 +54883,118 @@
         }
       }
     },
+    "这台手机" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "这台 iPad"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "这台手机"
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "This iPad"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "This iPhone"
+                }
+              }
+            }
+          }
+        },
+        "zh-Hant" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "這台 iPad"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "這支 iPhone"
+                }
+              }
+            }
+          }
+        },
+        "ja" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "この iPad"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "この iPhone"
+                }
+              }
+            }
+          }
+        },
+        "fr" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Cet iPad"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Cet iPhone"
+                }
+              }
+            }
+          }
+        },
+        "es" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Este iPad"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Este iPhone"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "这台手机上已经移除了它，选这个就不再同步。" : {
       "localizations" : {
         "en" : {
@@ -53848,6 +55324,118 @@
                 "stringUnit" : {
                   "state" : "translated",
                   "value" : "這支 iPhone 上的信箱和網路磁碟裡的加密備份都會保留。"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "这台手机上的邮箱和设置都会保留，其他设备照常同步。" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "这台 iPad 上的邮箱和设置都会保留，其他设备照常同步。"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "这台手机上的邮箱和设置都会保留，其他设备照常同步。"
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "This iPad keeps its mailboxes and settings. Your other devices keep syncing."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "This iPhone keeps its mailboxes and settings. Your other devices keep syncing."
+                }
+              }
+            }
+          }
+        },
+        "zh-Hant" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "這台 iPad 上的信箱和設定都會保留，其他裝置照常同步。"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "這支 iPhone 上的信箱和設定都會保留，其他裝置照常同步。"
+                }
+              }
+            }
+          }
+        },
+        "ja" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "この iPad のメールボックスと設定はそのまま残ります。ほかのデバイスの同期は続きます。"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "この iPhone のメールボックスと設定はそのまま残ります。ほかのデバイスの同期は続きます。"
+                }
+              }
+            }
+          }
+        },
+        "fr" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Cet iPad garde ses boîtes et ses réglages. Vos autres appareils restent synchronisés."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Cet iPhone garde ses boîtes et ses réglages. Vos autres appareils restent synchronisés."
+                }
+              }
+            }
+          }
+        },
+        "es" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Este iPad conserva sus buzones y ajustes. Tus otros dispositivos siguen sincronizándose."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Este iPhone conserva sus buzones y ajustes. Tus otros dispositivos siguen sincronizándose."
                 }
               }
             }
@@ -54321,6 +55909,30 @@
     },
     "这封邮件没有翻译出来。" : {
       "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This message couldn’t be translated."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se pudo traducir este mensaje."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ce message n’a pas pu être traduit."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このメールを翻訳できませんでした。"
+          }
+        },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
@@ -54331,30 +55943,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "這封郵件沒有翻譯出來。"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "This message couldn’t be translated."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "このメールを翻訳できませんでした。"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ce message n’a pas pu être traduit."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "No se pudo traducir este mensaje."
           }
         }
       }
@@ -54593,6 +56181,30 @@
     },
     "这是最后一封" : {
       "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This is the last one"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Este es el último"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "C’est le dernier"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "これが最後のメールです"
+          }
+        },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
@@ -54603,30 +56215,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "這是最後一封"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "This is the last one"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "これが最後のメールです"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "C’est le dernier"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Este es el último"
           }
         }
       }
@@ -55225,6 +56813,30 @@
     },
     "连上网络后就能翻译。" : {
       "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect to the internet to translate."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Conéctate a internet para traducir."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connectez-vous à Internet pour traduire."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ネットワークに接続すると翻訳できます。"
+          }
+        },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
@@ -55235,30 +56847,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "連上網路後就能翻譯。"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Connect to the internet to translate."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "ネットワークに接続すると翻訳できます。"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Connectez-vous à Internet pour traduire."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Conéctate a internet para traducir."
           }
         }
       }
@@ -55851,8 +57439,72 @@
         }
       }
     },
+    "选一个邮箱服务。密码和令牌存在钥匙串里，也会加密后同步到你的其他设备。" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选一个邮箱服务。密码和令牌存在钥匙串里，也会加密后同步到你的其他设备。"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose a mail service. Passwords and tokens are kept in the keychain and synced to your other devices, encrypted."
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "選一個信箱服務。密碼和權杖存在鑰匙圈裡，也會加密後同步到你的其他裝置。"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "メールサービスを選んでください。パスワードとトークンはキーチェーンに保存され、暗号化してほかのデバイスにも同期されます。"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choisissez un fournisseur. Les mots de passe et les jetons sont enregistrés dans le trousseau et synchronisés, chiffrés, avec vos autres appareils."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Elige un proveedor. Las contraseñas y los tokens se guardan en el llavero y se sincronizan cifrados con tus otros dispositivos."
+          }
+        }
+      }
+    },
     "选一封邮件来读" : {
       "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Select a message to read it"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Selecciona un mensaje para leerlo"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sélectionnez un message pour le lire"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "読むメールを選択してください"
+          }
+        },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
@@ -55863,30 +57515,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "選一封郵件來讀"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Select a message to read it"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "読むメールを選択してください"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Sélectionnez un message pour le lire"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Selecciona un mensaje para leerlo"
           }
         }
       }
@@ -57255,6 +58883,86 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "重新分類"
+          }
+        }
+      }
+    },
+    "重新存入 iCloud" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重新存入 iCloud"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重新存入 iCloud"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Store it in iCloud again"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iCloud に保存し直す"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enregistrer à nouveau dans iCloud"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Guardar de nuevo en iCloud"
+          }
+        }
+      }
+    },
+    "重新开始" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重新开始"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重新開始"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Start over"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "やり直す"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Recommencer"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Empezar de nuevo"
           }
         }
       }

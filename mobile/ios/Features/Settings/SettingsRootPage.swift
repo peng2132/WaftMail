@@ -63,7 +63,7 @@ struct SettingsRootPage: View {
                 Text("联系人"), value: summary.contacts.map { Text("\($0) 位") },
                 tile: TileIcon("person.crop.rectangle", Color(hex: 0x8a8f9c)), page: .contacts
             )
-            SettingsPageRow(Text("备份与同步"), value: summary.backup, tile: TileIcon("icloud.and.arrow.up", Color(hex: 0x2f9fe0)), page: .backup)
+            SettingsPageRow(Text("备份与同步"), value: app.iCloud.isOn ? Text(verbatim: "iCloud") : summary.backup, tile: TileIcon("icloud.and.arrow.up", Color(hex: 0x2f9fe0)), page: .backup)
         }
         CellGroup {
             SettingsPageRow(

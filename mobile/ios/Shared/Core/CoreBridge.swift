@@ -28,6 +28,9 @@ nonisolated struct CoreOptions: Codable, Sendable {
     /// `nil` keeps passwords in memory only.
     var keychainService: String?
     var backgroundSync = true
+    /// What the user's other devices call this one, and its kind: `iphone` or `ipad`.
+    var deviceName = ""
+    var deviceKind = ""
 }
 
 /// The one connection to the mail code: JSON calls out, answers and events back.

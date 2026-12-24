@@ -39,6 +39,8 @@ DEVELOPMENT_TEAM = ABCDE12345
 WAFT_BUNDLE_ID = com.example.waft
 // Microsoft 登录的 Application (client) ID
 WAFT_OUTLOOK_CLIENT_ID = 00000000-0000-0000-0000-000000000000
+// 没有付费的开发者账号时写 NO，签名里就不带 iCloud
+WAFT_ICLOUD = NO
 ```
 
 没有 `WAFT_OUTLOOK_CLIENT_ID` 就加不了 Outlook 邮箱，其他邮箱不受影响。怎么申请见[发版手册](../../docs/releasing.md)。
@@ -47,7 +49,18 @@ WAFT_OUTLOOK_CLIENT_ID = 00000000-0000-0000-0000-000000000000
 
 在本机设置里填好 Team ID 和 App 标识，接上设备运行。
 
-如果签名时提示账号不支持某项通知能力，从 [`App/Waft.entitlements`](App/Waft.entitlements) 里删掉它，App 会改发普通通知。
+如果签名时提示账号不支持某项通知能力，从 [`App/Waft.entitlements`](App/Waft.entitlements)（`WAFT_ICLOUD = NO` 时是 [`App/WaftWithoutICloud.entitlements`](App/WaftWithoutICloud.entitlements)）里删掉它，App 会改发普通通知。
+
+### iCloud 同步
+
+“设置 › 备份与同步”里的 iCloud 同步要用开发者账号签名才有：App 标识打开 iCloud（键值存储），签名里带上键值存储和共用的钥匙串组。没有签名、`WAFT_ICLOUD = NO` 或在模拟器里运行时，这个开关不显示。
+
+- 和 Mac 版共用的位置叫 `app.waftmail.sync`，前面会加上 Team ID，所以两个 App 要用同一个账号签名。
+- Debug 版用 `app.waftmail.sync.test`，不会碰到平时用的邮箱。
+- 在模拟器里试：`-demo` 里有一个虚构的 iCloud。想让两台模拟器或 Mac 版互相同步，给 Debug 版设置环境变量 `WAFT_TEST_ICLOUD_DIR`，几边都指向同一个文件夹，它就代替 iCloud。
+- 在真机上试：加上 `-fresh`，Debug 版会像在新手机上一样从空的开始，用真的服务器和 iCloud，同时不动你自己的邮箱。再加上 `-scene icloud-live`，它会自己带回 iCloud 里的邮箱、存一个模板传给别的设备，并把每次变化打印出来。
+
+同步的内容、加密和冲突的处理写在共用代码的 [`icloud`](../../native/crates/waftmail-core/src/icloud/mod.rs) 模块里。
 
 ## 目录
 

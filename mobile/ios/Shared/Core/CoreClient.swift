@@ -288,8 +288,21 @@ nonisolated struct CoreClient: Sendable {
     func cancelWebDavRestore(token: String) async throws { try await run("cancel_webdav_credential_preview", ["token": token]) }
     func disableWebDavPasswords(recoveryKey: String?) async throws -> Bool { try await call("disable_webdav_credentials", ["recoveryKey": recoveryKey]) }
 
+    // MARK: Sync through iCloud
+
+    func iCloudStatus() async throws -> ICloudStatus { try await call("icloud_status") }
+    /// Takes over what is in iCloud and adds what is here.
+    func turnOnICloud() async throws -> ICloudStatus { try await call("turn_on_icloud") }
+    /// Everything stays on this device. `erasing` deletes what is in iCloud, which stops all devices.
+    func turnOffICloud(erasing: Bool) async throws -> ICloudStatus { try await call("turn_off_icloud", ["erase": erasing]) }
+    /// Puts what is here in the place of what is in iCloud.
+    func uploadToICloud() async throws -> ICloudStatus { try await call("upload_to_icloud") }
+    func syncICloud() async throws -> ICloudStatus { try await call("sync_icloud") }
+
     #if DEBUG
     /// Delivers the next letter of the fictional mailbox, as if it had just arrived.
     func demoReceive() async throws { try await run("demo_receive") }
+    /// How the fictional mailbox finds iCloud (`State` in Bridge/src/demo/icloud.rs).
+    func demoICloud(_ state: String) async throws { try await run("demo_icloud", ["state": state]) }
     #endif
 }

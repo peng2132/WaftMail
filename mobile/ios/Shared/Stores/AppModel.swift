@@ -20,6 +20,7 @@ import Observation
     let router = Router()
     let toasts = Toasts()
     @ObservationIgnored private(set) lazy var mail = MailActions(app: self)
+    @ObservationIgnored private(set) lazy var iCloud = ICloudSync(app: self)
 
     private(set) var phase = Phase.opening
     private(set) var accounts: [Account] = []
@@ -45,6 +46,7 @@ import Observation
     /// The conversations of the latest changes, the newest last; `nil` when it may be any.
     @ObservationIgnored private var changes: [Set<String>?] = []
     @ObservationIgnored private var isSavingSettings = false
+    @ObservationIgnored private var savingTemplates: Task<Void, Never>?
     @ObservationIgnored private var pendingChange: Task<Void, Never>?
     @ObservationIgnored private var pendingThreads: Set<String>? = []
     @ObservationIgnored private var listeners: [(CoreEvent) -> Void] = []
@@ -63,6 +65,7 @@ import Observation
         network.start(queue: .global(qos: .utility))
         do {
             try await CoreBridge.shared.start(Launch.coreOptions())
+            Task { await iCloud.load() }
             settings = try await core.settings()
             await loadTemplates()
             await reload()
@@ -112,6 +115,7 @@ import Observation
 
     /// Everything the pages share, again from the mail code.
     func reload() async {
+        let shown = settings
         async let accounts = core.accounts()
         async let folders = core.folders()
         async let statuses = core.syncStatuses()
@@ -124,8 +128,15 @@ import Observation
         if let folders = try? await folders { self.folders = folders }
         if let statuses = try? await statuses { syncStatuses = Dictionary(statuses.map { ($0.accountId, $0) }) { $1 } }
         if let ai = try? await ai { aiEnabled = ai.enabled && ai.hasApiKey }
-        // The names and groups of the mailboxes are kept with the settings, but change on their own.
-        if let saved = try? await saved { settings.accountOrganization = saved.accountOrganization }
+        if let saved = try? await saved {
+            // Another device may have changed any of them. What is being changed here stays, but for the
+            // names and groups of the mailboxes, which are kept with the settings and change on their own.
+            if settings == shown, !isSavingSettings {
+                settings = saved
+            } else {
+                settings.accountOrganization = saved.accountOrganization
+            }
+        }
         if let scope, account(scope) == nil { self.scope = nil }
         await reloadCounts()
     }
@@ -167,15 +178,21 @@ import Observation
 
     /// Reply templates are kept with the mail, as the desktop app does.
     private func loadTemplates() async {
-        if let json = try? await core.value(Prefs.Template.key) { prefs.templates = Prefs.Template.list(json: json) }
-        var last: Task<Void, Never>?
-        prefs.saveTemplates = { [core] templates in
-            let earlier = last
-            last = Task {
+        await readTemplates()
+        prefs.saveTemplates = { [unowned self] templates in
+            savingTemplates = Task { [core, earlier = savingTemplates] in
                 await earlier?.value
                 try? await core.setValue(Prefs.Template.key, Prefs.Template.json(templates))
             }
         }
+    }
+
+    private func readTemplates() async {
+        // What was written here last is part of them.
+        await savingTemplates?.value
+        let shown = prefs.templates
+        guard let json = try? await core.value(Prefs.Template.key), prefs.templates == shown else { return }
+        prefs.show(Prefs.Template.list(json: json))
     }
 
     // MARK: Work
@@ -239,6 +256,10 @@ import Observation
             Task { if let ai = try? await core.aiConfig() { aiEnabled = ai.enabled && ai.hasApiKey } }
         case .accountSyncChanged:
             Task { await reload() }
+        case .iCloudChanged:
+            Task { await iCloud.load() }
+        case .templatesChanged:
+            Task { await readTemplates() }
         default:
             break
         }

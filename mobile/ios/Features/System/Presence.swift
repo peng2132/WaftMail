@@ -58,7 +58,9 @@ final class Presence {
         leaving?.cancel()
         MailNotices.shared.didReturn()
         CodeActivity.endStale()
-        if app.isReady { Task { await receive() } }
+        guard app.isReady else { return }
+        Task { await receive() }
+        if app.iCloud.isOn { Task { await app.iCloud.sync() } }
     }
 
     /// Mail that came while the app was away. The connections did not survive that: a mailbox

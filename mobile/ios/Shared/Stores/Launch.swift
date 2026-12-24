@@ -1,11 +1,13 @@
-import Foundation
+import UIKit
 
 /// How the app was launched. Debug builds can open a fictional mailbox (`-demo`), go straight to
 /// one state of a page (`-scene <name>`) and pick the appearance (`-theme dark`), for tests and
-/// screenshots without anyone's mail.
+/// screenshots without anyone's mail. With `-fresh` the app starts like on a new phone, with real
+/// servers and the iCloud of debug builds, and leaves the user's own mailboxes alone.
 nonisolated enum Launch {
     #if DEBUG
     static let isDemo = CommandLine.arguments.contains("-demo")
+    static let isFresh = CommandLine.arguments.contains("-fresh")
     static let scene = value(of: "-scene")
     static let theme = value(of: "-theme")
     /// The room the app takes on a large display, as in a window of its own.
@@ -18,14 +20,21 @@ nonisolated enum Launch {
     }
     #else
     static let isDemo = false
+    private static let isFresh = false
     #endif
 
-    /// The demo keeps its choices apart, and starts afresh every time.
+    /// What a launch that is not the user's own keeps its things under. It starts anew every time.
+    private static let apart: String? = isDemo ? "demo" : isFresh ? "fresh" : nil
+    private static let place = apart.map { FileManager.default.temporaryDirectory.appending(path: $0.capitalized) }
+
     static let defaults: UserDefaults = {
-        guard isDemo, let demo = UserDefaults(suiteName: "demo") else { return .standard }
-        demo.removePersistentDomain(forName: "demo")
-        return demo
+        guard let apart, let own = UserDefaults(suiteName: apart) else { return .standard }
+        own.removePersistentDomain(forName: apart)
+        return own
     }()
+
+    /// Where files the user keeps go: the app's folder in the Files app.
+    static let filesFolder = place?.appending(path: "Files") ?? URL.documentsDirectory
 
     /// The interface language, as the mail code names it.
     static var language: String {
@@ -33,20 +42,21 @@ nonisolated enum Launch {
         return code == "zh-Hans" ? "zh-CN" : code
     }
 
-    static func coreOptions() throws -> CoreOptions {
+    @MainActor static func coreOptions() throws -> CoreOptions {
         let files = FileManager.default
-        let place = isDemo ? files.temporaryDirectory.appending(path: "Demo") : URL.applicationSupportDirectory.appending(path: "Waft")
-        if isDemo { try? files.removeItem(at: place) }
-        let saved = isDemo ? place.appending(path: "Files") : URL.documentsDirectory
-        try files.createDirectory(at: place, withIntermediateDirectories: true)
-        try files.createDirectory(at: saved, withIntermediateDirectories: true)
+        if let place { try? files.removeItem(at: place) }
+        let data = place ?? URL.applicationSupportDirectory.appending(path: "Waft")
+        try files.createDirectory(at: data, withIntermediateDirectories: true)
+        try files.createDirectory(at: filesFolder, withIntermediateDirectories: true)
         return CoreOptions(
-            dataDir: place.path(percentEncoded: false),
-            filesDir: saved.path(percentEncoded: false),
+            dataDir: data.path(percentEncoded: false),
+            filesDir: filesFolder.path(percentEncoded: false),
             language: language,
             demo: isDemo,
-            keychainService: isDemo ? nil : "app.waftmail.ios",
-            backgroundSync: !isDemo
+            keychainService: isDemo ? nil : isFresh ? "app.waftmail.ios.fresh" : "app.waftmail.ios",
+            backgroundSync: !isDemo,
+            deviceName: UIDevice.current.name,
+            deviceKind: UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"
         )
     }
 }

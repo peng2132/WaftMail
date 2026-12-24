@@ -20,7 +20,7 @@ struct AISettings: View {
                 ToggleCell(Text("启用 AI 助手"), isOn: Binding { setup.isOn } set: { setup.turn($0) })
             }
             if setup.isOn {
-                CellGroup(Text("AI 模型"), footer: Text("密钥只存在这台手机的钥匙串里。修改后自动测试并保存。")) {
+                CellGroup(Text("AI 模型"), footer: keyAdvice) {
                     SettingsMenuRow(
                         Text("服务商"), choices: AIService.all.map { SettingsChoice($0.id, Text($0.name)) },
                         selection: Binding { setup.service.id } set: { setup.choose($0) }
@@ -57,5 +57,11 @@ struct AISettings: View {
             setup.leave()
             sorting.leave()
         }
+    }
+
+    private var keyAdvice: Text {
+        app.iCloud.isOn
+            ? Text("密钥存在钥匙串里，也会加密后同步到你的其他设备。修改后自动测试并保存。")
+            : Text("密钥只存在这台手机的钥匙串里。修改后自动测试并保存。")
     }
 }

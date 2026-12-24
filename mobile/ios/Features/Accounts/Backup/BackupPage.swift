@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// Settings › Backup: the mailboxes' set-up, and if wanted their logins, on the user's own drive.
+/// Settings › Backup: sync with the user's other devices through iCloud, and the mailboxes'
+/// set-up, and if wanted their logins, on a drive of the user's own.
 struct BackupPage: View {
     @Environment(AppModel.self) private var app
 
@@ -36,6 +37,7 @@ struct BackupContent: View {
                     .padding(.bottom, 20)
             }
             if !isRestoring {
+                ICloudGroups()
                 CellGroup(footer: Text("把邮箱账号配置加密后存到你自己的网盘，换手机或在电脑上装 Waft 时一次恢复。")) {
                     ToggleCell(Text("用 WebDAV 同步"), isOn: Binding { isOn } set: { turn($0) }).disabled(model.status == nil)
                 }
@@ -134,7 +136,7 @@ struct BackupContent: View {
         return String(url.trimmingPrefix("https://")).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
     }
 
-    private static func synced(_ date: Date) -> Text {
+    static func synced(_ date: Date) -> Text {
         -date.timeIntervalSinceNow < 60 ? Text("刚刚同步") : Text("同步于 \(DateText.full(date))")
     }
 }

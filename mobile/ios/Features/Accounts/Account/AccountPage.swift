@@ -181,12 +181,12 @@ private struct RemovalGroup: View {
         app.attempt {
             let lost = try await app.core.removalCounts(account.id)
             app.toasts.ask(Question(
-                title: "移除 \(app.name(of: account))？", text: "\(Self.warning(lost))", confirm: "移除", isDestructive: true, run: remove
+                title: "移除 \(app.name(of: account))？", text: "\(Self.warning(lost, isShared: app.iCloud.isOn))", confirm: "移除", isDestructive: true, run: remove
             ))
         }
     }
 
-    private static func warning(_ lost: [Int]) -> String {
+    private static func warning(_ lost: [Int], isShared: Bool) -> String {
         func count(_ index: Int) -> Int { index < lost.count ? lost[index] : 0 }
         var sentences = [
             count(0) > 0
@@ -195,7 +195,7 @@ private struct RemovalGroup: View {
         ]
         if count(1) > 0 { sentences.append(String(localized: "\(count(1)) 封待发送的邮件不会再发出。")) }
         if count(2) > 0 { sentences.append(String(localized: "\(count(2)) 项改动还没有同步到服务器，也会一起清除。")) }
-        sentences.append(String(localized: "服务器上的邮件不受影响。"))
+        sentences.append(isShared ? String(localized: "服务器上的邮件和其他设备都不受影响。") : String(localized: "服务器上的邮件不受影响。"))
         return sentences.asOneText()
     }
 

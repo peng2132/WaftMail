@@ -38,6 +38,12 @@ private struct AddMailboxFlow: View {
         .webSignInPage(while: model.isConnecting)
         .interactiveDismissDisabled(model.holdsSheet)
         .sheetStyle()
+        .onChange(of: model.app.iCloud.work) { before, _ in
+            // The mailboxes of the other devices are here: there is nothing left to add.
+            if before == .turningOn, model.path.isEmpty, model.app.iCloud.isOn, !model.app.accounts.isEmpty { dismiss() }
+        }
+        // The welcome page does so itself.
+        .task { if !model.app.accounts.isEmpty { await model.app.iCloud.follow() } }
         .task {
             if case .provider(let kind) = start { model.pick(.of(kind)) }
             await model.load()
@@ -62,8 +68,11 @@ private struct ProviderGrid: View {
     var restore: () -> Void
 
     var body: some View {
+        let iCloud = model.app.iCloud, waiting = iCloud.waiting.count
         SheetPage(Text("添加邮箱")) {
-            Text("选一个邮箱服务。密码和令牌只存在这台手机的钥匙串里。")
+            Text(iCloud.isOn
+                ? "选一个邮箱服务。密码和令牌存在钥匙串里，也会加密后同步到你的其他设备。"
+                : "选一个邮箱服务。密码和令牌只存在这台手机的钥匙串里。")
                 .font(15).foregroundStyle(.ink2).lineSpacing(3)
                 .balanced()
                 .padding(.horizontal, 24)
@@ -76,12 +85,21 @@ private struct ProviderGrid: View {
             .padding(.horizontal, 16)
             .padding(.bottom, 20)
             CellGroup {
+                if waiting > 0 || iCloud.work == .turningOn {
+                    Button { iCloud.turnOn() } label: {
+                        Cell(
+                            Text(iCloud.work == nil ? "从 iCloud 带回 \(waiting) 个邮箱" : "正在带回邮箱…"),
+                            detail: Text("和你的其他设备用同一套邮箱和设置")
+                        ) { CellIcon("icloud") } trailing: { if iCloud.work == nil { CellValue() } else { ProgressView() } }
+                    }
+                    .disabled(iCloud.work != nil)
+                }
                 Button { model.pick(.other) } label: {
                     Cell(Text("其他邮箱"), detail: Text("自动查找服务器，支持 IMAP 和 POP3")) { CellIcon("at") } trailing: { CellValue() }
                 }
                 Button(action: restore) {
                     Cell(Text("从备份恢复"), detail: Text("用 WebDAV 里的备份一次登录所有邮箱")) {
-                        CellIcon("icloud.and.arrow.down")
+                        CellIcon("clock.arrow.circlepath")
                     } trailing: {
                         CellValue()
                     }

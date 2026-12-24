@@ -54,7 +54,7 @@ pub const METHODS: Methods = &[
     ),
 ];
 
-const ACCOUNT_SYNC_CHANGED: &str = "waftmail://account-sync-changed";
+pub const ACCOUNT_SYNC_CHANGED: &str = "waftmail://account-sync-changed";
 const CREDENTIAL_SYNC_CHANGED: &str = "waftmail://mail-credential-sync-changed";
 const NOT_CONNECTED: &str = "尚未连接 WebDAV";
 const EXPIRED: &str = "WebDAV 预览已过期，请重新预览";

@@ -17,6 +17,7 @@ pub mod assistant;
 pub mod compose;
 mod contacts;
 mod files;
+mod icloud;
 mod mail;
 mod reader;
 mod security;
@@ -48,6 +49,7 @@ pub const AREAS: &[Methods] = &[
     compose::METHODS,
     contacts::METHODS,
     files::METHODS,
+    icloud::METHODS,
     mail::METHODS,
     reader::METHODS,
     security::METHODS,

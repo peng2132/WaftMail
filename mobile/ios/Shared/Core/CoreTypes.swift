@@ -151,6 +151,9 @@ nonisolated enum CoreEvent: Sendable {
     case openFile(URL)
     case aiConfigChanged
     case accountSyncChanged
+    case iCloudChanged
+    /// The mail templates came from another device.
+    case templatesChanged
     /// `true` while iOS asks whether Waft may use the local network, then `false`.
     case localNetworkWaiting(Bool)
     /// Any other event, by name.
@@ -190,6 +193,8 @@ nonisolated enum CoreEvent: Sendable {
         case "decision-status": self = .decisionStatus
         case "ai-config-changed": self = .aiConfigChanged
         case "account-sync-changed", "mail-credential-sync-changed": self = .accountSyncChanged
+        case "icloud-changed": self = .iCloudChanged
+        case "templates-changed": self = .templatesChanged
         case "local-network-waiting": self = .localNetworkWaiting(payload(Bool.self) == true)
         default: self = .other(name)
         }

@@ -11,6 +11,7 @@ use crate::params::{json, Failure};
 
 mod answers;
 mod fixtures;
+mod icloud;
 mod letters;
 mod servers;
 mod webdav;
@@ -18,8 +19,9 @@ mod webdav;
 pub struct Demo;
 
 impl Demo {
-    /// Fills the empty mailbox and starts what sends its mail.
-    pub fn open(core: &Core) -> Result<Self, Failure> {
+    /// Fills the empty mailbox and starts what sends its mail. `kind` of device: `iphone` or `ipad`.
+    pub fn open(core: &Core, kind: &str) -> Result<Self, Failure> {
+        icloud::open_on(kind);
         core.start_account_sync(CredentialStore::Memory, false)?;
         letters::fill(core)?;
         answers::set_up(core)?;
@@ -40,6 +42,7 @@ pub const AREAS: &[Methods] = &[
         ("demo_receive", Now(|core, _| json(letters::receive_next(core)?))),
     ],
     answers::METHODS,
+    icloud::METHODS,
     servers::METHODS,
     webdav::METHODS,
 ];

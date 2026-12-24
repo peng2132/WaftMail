@@ -271,6 +271,11 @@ pub fn fill(core: &Core) -> Result<()> {
     Ok(core.accept_sample_changes()?)
 }
 
+/// The addresses of its mailboxes.
+pub fn addresses() -> Result<Vec<String>> {
+    Ok(read()?.accounts.into_iter().map(|owner| owner.email).collect())
+}
+
 /// Delivers the next letter that is on its way.
 pub fn receive_next(core: &Core) -> Result<()> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);

@@ -45,7 +45,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: $(WAFT_BUNDLE_ID)
         TARGETED_DEVICE_FAMILY: "1,2"
         INFOPLIST_FILE: App/Info.plist
-        CODE_SIGN_ENTITLEMENTS: App/Waft.entitlements
+        CODE_SIGN_ENTITLEMENTS: $(WAFT_ENTITLEMENTS)
         ASSETCATALOG_COMPILER_APPICON_NAME: Waft
         # The shared mail code (Bridge/), built by the script below.
         SWIFT_INCLUDE_PATHS: $(SRCROOT)/Bridge/include

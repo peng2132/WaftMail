@@ -43,7 +43,7 @@ enum MailExport {
 
     /// Into the app's folder in the Files app, beside the saved attachments, over nothing.
     @concurrent private nonisolated static func write(_ text: String, named title: String) async throws {
-        let folder = Launch.isDemo ? FileManager.default.temporaryDirectory.appending(path: "Demo/Files") : URL.documentsDirectory
+        let folder = Launch.filesFolder
         let words = title.components(separatedBy: CharacterSet(charactersIn: "/\\:").union(.controlCharacters)).joined(separator: " ")
             .trimmingCharacters(in: CharacterSet(charactersIn: ". ")).prefix(80)
         let name = words.isEmpty ? String(localized: Words.oneMessage) : String(words)

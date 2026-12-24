@@ -895,6 +895,48 @@ nonisolated struct WebDavCredentialRestore: Codable, Hashable, Sendable {
     var rows: [WebDavCredentialRow]
 }
 
+// MARK: - Sync between the user's devices through iCloud
+
+nonisolated struct ICloudStatus: Codable, Hashable, Sendable {
+    enum Access: String, Codable, Sendable {
+        /// This copy of the app was not signed for iCloud.
+        case unsupported
+        case signedOut
+        case ready
+    }
+
+    /// Why sync waits for the user.
+    enum Hold: String, Codable, Sendable {
+        /// iCloud Keychain has not brought the key yet. Also known while sync is off.
+        case key
+        /// What was in iCloud is gone.
+        case emptied
+    }
+
+    struct Device: Codable, Hashable, Sendable {
+        var name: String
+        /// `mac`, `iphone` or `ipad`.
+        var kind: String
+        /// The day it last synced, in milliseconds since the epoch.
+        var lastSeen: Int
+        var thisDevice: Bool
+    }
+
+    var access: Access
+    var on: Bool
+    /// Milliseconds since the epoch.
+    var lastSyncedAt: Int? = nil
+    var hold: Hold? = nil
+    /// The last round's problem, in the mail code's words.
+    var issue: String? = nil
+    /// The addresses of the mailboxes in iCloud, and the devices: also known while sync is off.
+    var mailboxes: [String] = []
+    var devices: [Device] = []
+    /// Too long for iCloud: templates by name, signatures by the address of their mailbox.
+    var longTemplates: [String] = []
+    var longSignatures: [String] = []
+}
+
 // MARK: - Events
 
 nonisolated struct DataChange: Codable, Hashable, Sendable {

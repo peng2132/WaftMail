@@ -2,8 +2,8 @@ import SwiftUI
 
 /// What the app opens with, and what there is while there is no mailbox: Waft's sky with its
 /// envelope, the same picture as the launch screen. Once the mail is there, the envelope flies off
-/// and the page follows it. Without a mailbox the page stays, and the first one is added on a sheet
-/// in front of it.
+/// and the page follows it. Without a mailbox the page stays: iCloud brings those of the user's other
+/// devices, or the first one is added on a sheet in front of it.
 struct WelcomePage: View {
     private enum Stage { case opening, empty, inUse, failed }
 
@@ -21,6 +21,8 @@ struct WelcomePage: View {
     /// Nothing of it is left: it flew off or faded.
     @State private var isGone = false
     @State private var isBehindStatusBar = true
+    /// How many mailboxes iCloud has for this phone. The button keeps saying so until the page has left.
+    @State private var offered = 0
     /// The sheet is built once where nobody sees it. The first time takes iOS a quarter of a
     /// second, which would be felt between the tap and the sheet.
     @State private var isRehearsing = false
@@ -32,9 +34,14 @@ struct WelcomePage: View {
         .ignoresSafeArea(.keyboard)
         .onAppear { launchScheme = scheme }
         .onChange(of: stage, initial: true) { follow(stage) }
+        .onChange(of: offer, initial: true) {
+            guard let offer else { return }
+            withAnimation(.easeOut(duration: 0.25)) { offered = offer }
+        }
         .background {
             if isRehearsing { AddMailboxSheet(start: .providers).opacity(0).allowsHitTesting(false).accessibilityHidden(true) }
         }
+        .task(id: stage) { if stage == .empty { await app.iCloud.follow() } }
         .task(id: stage) {
             // Once the words and the buttons are in place.
             guard stage == .empty, (try? await Task.sleep(for: .seconds(1.1))) != nil, !isCovered else { return }
@@ -93,22 +100,34 @@ struct WelcomePage: View {
     }
 
     private var way: some View {
-        VStack(spacing: 6) {
-            Button { app.router.present(.addMailbox(.providers)) } label: {
-                Text("开始使用")
-                    .font(17, .semibold)
-                    .foregroundStyle(Color(hex: 0x0a4fe6))
-                    .frame(maxWidth: .infinity, minHeight: 54)
-                    .background(.white, in: .capsule)
+        let isBringing = app.iCloud.work != nil
+        return VStack(spacing: 6) {
+            if offered > 0 {
+                WayIn(action: app.iCloud.turnOn) {
+                    BusyLabel(
+                        Text("从 iCloud 带回 \(offered) 个邮箱"), busy: Text("正在带回邮箱…"), isBusy: isBringing, tint: WayIn<Text>.ink
+                    )
+                }
+                SideWay("添加别的邮箱") { app.router.present(.addMailbox(.providers)) }.opacity(isBringing ? 0 : 1)
+            } else {
+                if app.iCloud.status?.hold == .key {
+                    Text("你的邮箱在 iCloud 里。\n正在等解密用的钥匙，通常只要几分钟。")
+                        .font(14)
+                        .lineSpacing(2)
+                        .opacity(0.88)
+                        .balanced()
+                        .padding(.bottom, 12)
+                }
+                WayIn { app.router.present(.addMailbox(.providers)) } label: { Text("开始使用") }
+                SideWay("从备份恢复") { app.router.present(.addMailbox(.backup)) }
             }
-            .buttonStyle(.pressable(0.975))
-            Button { app.router.present(.addMailbox(.backup)) } label: {
-                Text("从备份恢复").font(16, .medium).opacity(0.92).padding(.horizontal, 24).frame(minHeight: 44)
-            }
-            .buttonStyle(.pressable)
         }
+        .allowsHitTesting(!isBringing)
         .modifier(Rise(isHere: showsWay, delay: 0.25))
     }
+
+    /// `nil` while that is not the question: the mailboxes are on their way, or there already.
+    private var offer: Int? { stage == .empty && app.iCloud.work == nil ? app.iCloud.waiting.count : nil }
 
     // MARK: Coming and going
 
@@ -174,6 +193,44 @@ struct WelcomePage: View {
 
     private func comeDown() {
         withAnimation(.spring(response: 0.6, dampingFraction: 1)) { (isAway, hasFlownOff) = (false, false) }
+    }
+}
+
+/// The way most people take from the page.
+private struct WayIn<Label: View>: View {
+    static var ink: Color { Color(hex: 0x0a4fe6) }
+
+    var action: () -> Void
+    @ViewBuilder var label: Label
+
+    var body: some View {
+        Button(action: action) {
+            label
+                .font(17, .semibold)
+                .foregroundStyle(Self.ink)
+                .padding(.horizontal, 20)
+                .frame(maxWidth: .infinity, minHeight: 54)
+                .background(.white, in: .capsule)
+        }
+        .buttonStyle(.pressable(0.975))
+        .transition(.opacity)
+    }
+}
+
+/// The other way.
+private struct SideWay: View {
+    var title: LocalizedStringResource
+    var action: () -> Void
+
+    init(_ title: LocalizedStringResource, action: @escaping () -> Void) {
+        self.title = title
+        self.action = action
+    }
+
+    var body: some View {
+        Button(action: action) { Text(title).font(16, .medium).opacity(0.92).padding(.horizontal, 24).frame(minHeight: 44) }
+            .buttonStyle(.pressable)
+            .transition(.opacity)
     }
 }
 

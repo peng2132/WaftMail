@@ -121,7 +121,7 @@ import SwiftUI
         ConnectionIssue(webDav: error, at: status?.url ?? form.address, isConnected: isConnected, isOffline: app.isOffline)
     }
 
-    private func announce() { app.toasts.show("已同步 \(status?.accountCount ?? 0) 个邮箱", icon: "icloud.and.arrow.up") }
+    private func announce() { app.toasts.show("已同步 \(status?.accountCount ?? 0) 个邮箱", icon: "arrow.triangle.2.circlepath") }
 
     private func run(_ work: Work, _ steps: @escaping () async throws -> Void) {
         guard !job.isRunning else { return }

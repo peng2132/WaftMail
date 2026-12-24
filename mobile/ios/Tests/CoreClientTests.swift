@@ -31,6 +31,7 @@ import Testing
         _ = try await core.decisionConfig()
         _ = try await core.decisionStatus()
         _ = try await core.webDavStatus()
+        _ = try await core.iCloudStatus()
         _ = try await core.providerPresets()
         _ = try await core.cacheStats()
         _ = try await core.allowedImageSenders()

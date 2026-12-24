@@ -17,7 +17,9 @@ import Observation
     struct Template: Hashable, Identifiable {
         var id = UUID().uuidString
         var name: String
-        var text: String
+        var text: String { didSet { if text != oldValue { html = nil } } }
+        /// As the desktop app wrote it, with its formatting: kept for as long as the text stays the same.
+        var html: String?
     }
 
     @ObservationIgnored let store: UserDefaults
@@ -69,6 +71,16 @@ import Observation
     }
 }
 
+extension Prefs {
+    /// The templates as they are saved already.
+    func show(_ saved: [Template]) {
+        let save = saveTemplates
+        saveTemplates = nil
+        templates = saved
+        saveTemplates = save
+    }
+}
+
 /// The desktop app's format: a list of id, name and HTML.
 nonisolated extension Prefs.Template {
     static let key = "composeTemplates.v1"
@@ -81,11 +93,11 @@ nonisolated extension Prefs.Template {
 
     static func list(json: String) -> [Prefs.Template] {
         let saved = (try? JSONDecoder().decode([Saved].self, from: Data(json.utf8))) ?? []
-        return saved.map { Prefs.Template(id: $0.id, name: $0.name, text: text(html: $0.html)) }
+        return saved.map { Prefs.Template(id: $0.id, name: $0.name, text: text(html: $0.html), html: $0.html) }
     }
 
     static func json(_ templates: [Prefs.Template]) -> String {
-        let saved = templates.map { Saved(id: $0.id, name: $0.name, html: html(text: $0.text)) }
+        let saved = templates.map { Saved(id: $0.id, name: $0.name, html: $0.html ?? html(text: $0.text)) }
         return (try? JSONEncoder().encode(saved)).map { String(decoding: $0, as: UTF8.self) } ?? "[]"
     }
 

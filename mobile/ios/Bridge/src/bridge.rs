@@ -35,6 +35,11 @@ struct Options {
     keychain_service: Option<String>,
     #[serde(default = "yes")]
     background_sync: bool,
+    /// What the reader's other devices call this one, and its kind: `iphone` or `ipad`.
+    #[serde(default)]
+    device_name: String,
+    #[serde(default)]
+    device_kind: String,
 }
 
 fn yes() -> bool {
@@ -94,7 +99,7 @@ pub fn start(options: &[u8], listener: Option<Listener>) -> Result<(), Value> {
 
     #[cfg(feature = "demo")]
     if options.demo {
-        let demo = crate::demo::Demo::open(&core).map_err(|e| issue("demo", e.0))?;
+        let demo = crate::demo::Demo::open(&core, &options.device_kind).map_err(|e| issue("demo", e.0))?;
         let _ = BRIDGE.set(Arc::new(Bridge { core, listener, demo: Some(demo) }));
         return Ok(());
     }
@@ -110,6 +115,9 @@ pub fn start(options: &[u8], listener: Option<Listener>) -> Result<(), Value> {
         demo: None,
     });
     let background_sync = options.background_sync;
+    if !options.device_name.is_empty() {
+        bridge.core.set_icloud_device(&options.device_name, &options.device_kind);
+    }
     bridge
         .core
         .start_mail(MailOptions { credentials: credentials.clone(), background_sync, deliver_outbox: true })

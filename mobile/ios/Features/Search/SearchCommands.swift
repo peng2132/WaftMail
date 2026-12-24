@@ -113,7 +113,7 @@ extension SearchCommand {
         (.aiReply, "AI 回复", ["快捷回复", "语气", "quick replies", "tone"]),
         (.todos, "待办提取", ["提取规则", "to-do extraction"]),
         (.contacts, "联系人", ["通讯录", "导入", "导出", "contacts", "address book", "csv"]),
-        (.backup, "备份与同步", ["恢复", "webdav", "backup", "sync", "restore"]),
+        (.backup, "备份与同步", ["恢复", "icloud", "webdav", "backup", "sync", "restore"]),
         (.lock, "应用锁", ["面容", "密码", "face id", "lock", "passcode"]),
         (.shortcuts, "快捷键", ["键盘", "keyboard", "shortcuts"]),
         (.about, "关于", ["版本", "更新", "about", "version", "update"]),
