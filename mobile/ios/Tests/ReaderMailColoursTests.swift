@@ -52,6 +52,15 @@ import WebKit
         #expect(try await mail.contrast(of: "p") >= 4.5)
     }
 
+    /// Some programs write a photo right into the mail, all of its megabytes.
+    @Test func wordsStandOutOnALargePhoto() async throws {
+        let mail = try await Shown("<div style=\"background:url(\(Shown.largePhoto)) center / cover\"><p style=\"color:#101820\">Words</p></div>", isDark: true, app: app)
+        defer { mail.close() }
+        let shows = "return getComputedStyle(document.querySelector('#mail [style]')).backgroundImage.length > 4e6"
+        #expect(try await comesTrue { await mail.view.run(shows) as? Bool == true })
+        #expect(try await mail.contrast(of: "p", waitingFor: .infinity) >= 4.5)
+    }
+
     /// Such as the line for the list, or words that are only there for a filter.
     @Test func whatIsHiddenByDayStaysHidden() async throws {
         let mail = try await Shown("<div style=\"background:#ffffff\"><h1 style=\"color:#111111\">Words</h1><p style=\"color:#ffffff\">Hidden</p></div>", isDark: true, app: app)
@@ -123,8 +132,11 @@ import WebKit
         AttachmentInfo(id: name, messageId: "test", filename: "\(name).png", mimeType: "image/png", size: 1, isInline: true, contentId: name, previewDataUrl: picture)
     }
 
-    /// A picture of upright stripes, each in the colour for its place from 0 to 1.
-    private static func drawn(_ color: (Double) -> UIColor) -> String {
+    static let largePhoto = drawn(followedBy: 3 << 20) { UIColor(red: 0.55 + $0 * 0.45, green: 0.85, blue: 1 - $0 * 0.45, alpha: 1) }
+
+    /// A picture of upright stripes, each in the colour for its place from 0 to 1. Bytes that follow
+    /// it change nothing but its size.
+    private static func drawn(followedBy bytes: Int = 0, _ color: (Double) -> UIColor) -> String {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         let picture = UIGraphicsImageRenderer(size: CGSize(width: 40, height: 10), format: format).image { context in
@@ -133,7 +145,7 @@ import WebKit
                 context.fill(CGRect(x: x, y: 0, width: 1, height: 10))
             }
         }
-        return "data:image/png;base64,\(picture.pngData()?.base64EncodedString() ?? "")"
+        return "data:image/png;base64,\(((picture.pngData() ?? Data()) + Data(count: bytes)).base64EncodedString())"
     }
 
     init(_ html: String, isDark: Bool, app: AppModel) async throws {

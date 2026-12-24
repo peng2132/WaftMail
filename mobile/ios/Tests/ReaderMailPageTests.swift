@@ -94,6 +94,16 @@ import WebKit
         #expect(mail.height > 200 && mail.height < 2000)
     }
 
+    /// A box as tall as its window would grow with it for ever. The data of a picture may hold the same letters.
+    @Test func heightsOfTheWindowAreReplacedButNotInPictures() async throws {
+        // One dot, and after it bytes that are none of it.
+        let picture = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR42mP4DwABAQEAHLCMmQAAAABJRU5ErkJgggAA9vh+0vh/"
+        let (_, view) = try await opened("<div style=\"background-image:url(\(picture));min-height:50vh\">Hello</div>")
+        let box = "return document.querySelector('#mail [style]').style"
+        #expect(await view.run("\(box).backgroundImage") as? String == "url(\"\(picture)\")")
+        #expect(await view.run("\(box).minHeight") as? String == "400px")
+    }
+
     @Test func aLetterEndsWithItsLastLine() async throws {
         let (short, _) = try await opened("<div>Hello</div>")
         let (padded, _) = try await opened("<div>Hello</div><div><br></div><p>&nbsp;</p><br><br>")

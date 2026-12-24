@@ -173,7 +173,7 @@ function readColours() {
 function listed(list) {
   const parts = [""];
   let depth = 0;
-  for (const [piece] of list.matchAll(/"(?:\\.|[^"\\])*"|[(),]|[^"(),]+/g)) {
+  for (const [piece] of list.matchAll(/"[^"\\]*(?:\\.[^"\\]*)*"|[(),]|[^"(),]+/g)) {
     if (piece === "(") depth += 1;
     if (piece === ")") depth -= 1;
     if (piece === "," && !depth) parts.push("");
@@ -188,7 +188,7 @@ const COLOUR = /\b(?:rgba?|lab|lch|oklab|oklch|color)\([^()]*\)/g;
 function layersOf(style) {
   const [sizes, repeats] = [listed(style.backgroundSize), listed(style.backgroundRepeat)];
   return listed(style.backgroundImage).map((layer, n) => {
-    const source = /url\("((?:\\.|[^"\\])*)"\)/.exec(layer)?.[1].replace(/\\(.)/g, "$1");
+    const source = /url\("([^"\\]*(?:\\.[^"\\]*)*)"\)/.exec(layer)?.[1].replace(/\\(.)/g, "$1");
     if (source === undefined) return { gradient: layer, shade: blend((layer.match(COLOUR) ?? []).map(parse)) };
     return { address: pictureAddress(source), isRemote: isRemote(source), size: sizes[n % sizes.length], repeat: repeats[n % repeats.length] };
   });

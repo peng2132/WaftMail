@@ -99,9 +99,11 @@ function settle() {
     const settled = written.replace(/prefers-color-scheme\s*:\s*dark/gi, "max-width: 0").replace(/prefers-color-scheme\s*:\s*light/gi, "min-width: 0");
     if (settled !== written) sheet.textContent = settled;
   });
+  // An address is left alone: letters like these are also in the data of a picture.
+  const heights = /url\((?:"[^"]*"|'[^']*'|[^"')]*)\)|([\d.]+)(?:[sld]?vh|vmax|vmin)\b/g;
   each('[style*="vh"], [style*="vm"]', (element) => {
     const written = element.style.cssText;
-    const settled = written.replace(/([\d.]+)(?:[sld]?vh|vmax|vmin)\b/g, (_, size) => `${size * 8}px`);
+    const settled = written.replace(heights, (found, size) => (size ? `${size * 8}px` : found));
     if (settled !== written) element.style.cssText = settled;
   });
   each('[style*="fixed"], [style*="sticky"]', (element) => {
