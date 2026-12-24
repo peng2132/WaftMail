@@ -111,7 +111,7 @@ impl ReaderApp {
             },
         );
         if theme == FrameTheme::DarkDimmed {
-            doc.apply_dark_luminance_inversion(sanitized.declares_dark_scheme);
+            doc.darken(sanitized.declares_dark_scheme);
         }
         eprintln!(
             "[reader] sanitized and parsed {} in {:.1}ms ({} remote images blocked, {} trackers)",

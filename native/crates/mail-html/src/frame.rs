@@ -144,8 +144,8 @@ hr[noshade]:not([data-waftmail-hr-color]) { border-color: rgb(128, 128, 128); ba
 /// The reader document for a sanitized mail, as `SandboxedEmailFrame.tsx` builds it: for
 /// [`FrameTheme::DarkDimmed`] the body first goes through dark layer 1
 /// ([`crate::dark::transform_html_for_dark_mode_cached`]; where the app's code throws, the body
-/// is used unchanged). For the dark-dimmed theme, then call
-/// [`crate::MailDocument::apply_dark_luminance_inversion`] on the document made from it.
+/// is used unchanged). For the dark-dimmed theme, then call [`crate::MailDocument::darken`] on
+/// the document made from it.
 pub fn mail_frame_document(
     sanitized: &crate::SanitizedEmail,
     theme: FrameTheme,

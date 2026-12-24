@@ -409,7 +409,7 @@ impl BodyJob {
             },
         );
         if self.theme == FrameTheme::DarkDimmed {
-            doc.apply_dark_luminance_inversion(sanitized.declares_dark_scheme);
+            doc.darken(sanitized.declares_dark_scheme);
         }
         doc.fill_inline_images(self.inline.arrived());
         MadeBody {

@@ -19,7 +19,8 @@
 //! The end-to-end path for the dark-dimmed reader is [`crate::sanitize_email_html`], then
 //! [`crate::mail_frame_document`] with [`crate::FrameTheme::DarkDimmed`] (layer 1 and the
 //! reader template), then [`crate::MailDocument::new`] with [`crate::Appearance::Dark`] and
-//! [`crate::MailDocument::apply_dark_luminance_inversion`] (layer 2, run at the first layout).
+//! [`crate::MailDocument::darken`]: layer 2, run at the first layout, and then [`grounds`] for
+//! what the TypeScript never looks at, the pictures and gradients behind words.
 //! Layer 2 lives on `MailDocument` rather than in a function over HTML because it reads
 //! computed styles, which only exist once the document is styled for the reading column.
 //!
@@ -38,6 +39,9 @@ use regex::Regex;
 use crate::sanitize::dom::{self, Data, Dom, NodeId};
 use crate::sanitize::js;
 use crate::sanitize::style::InlineStyle;
+
+mod grounds;
+pub(crate) use grounds::darken_grounds;
 
 /// A colour as the TypeScript keeps it: channels 0–255 (whole numbers), alpha 0–1.
 #[derive(Clone, Copy, Debug, PartialEq)]

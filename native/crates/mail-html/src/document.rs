@@ -129,6 +129,8 @@ pub struct MailDocument {
     layout_dirty: bool,
     /// Dark layer 2 still to apply at the first layout: whether the mail declares a dark scheme.
     dark_layer2: Option<bool>,
+    /// Whether what lies behind the words is darkened as well, see [`Self::darken`].
+    darkens_grounds: bool,
     /// The selection axis of the current layout, built when first needed.
     model: RefCell<Option<Arc<Model>>>,
     selection: Option<SelectionState>,
@@ -208,6 +210,7 @@ impl MailDocument {
             scene: None,
             layout_dirty: true,
             dark_layer2: None,
+            darkens_grounds: false,
             model: RefCell::new(None),
             selection: None,
             selection_color: selection_color(options.appearance),
@@ -233,6 +236,15 @@ impl MailDocument {
         self.dark_layer2 = Some(declares_dark_scheme);
         self.layout_dirty = true;
         self.scene = None;
+    }
+
+    /// Makes this the dark-dimmed reader of the app: [layer 2](Self::apply_dark_luminance_inversion),
+    /// and for a mail without a dark scheme of its own also the pictures and gradients behind its
+    /// words, which the WebView reader left as light as they were (see [`crate::dark`]). These
+    /// are seen to at every layout, as pictures come in.
+    pub fn darken(&mut self, declares_dark_scheme: bool) {
+        self.apply_dark_luminance_inversion(declares_dark_scheme);
+        self.darkens_grounds = !declares_dark_scheme;
     }
 
     fn now(&self) -> Timestamp {
@@ -315,6 +327,9 @@ impl MailDocument {
                 self.resolve_autosized(column, 1.0);
             }
             None => self.resolve_autosized(column, 1.0),
+        }
+        if self.darkens_grounds && crate::dark::darken_grounds(&mut self.doc) {
+            self.resolve_autosized(column, 1.0);
         }
         // `keepWideTablesReachable`: a wide table is not cut off by an ancestor, nor pushed
         // past the start of the scroll area by a centring flex parent.
