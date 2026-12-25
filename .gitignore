@@ -13,6 +13,7 @@ node_modules/
 /mobile/ios/build/
 /mobile/android/build/
 /mobile/android/*/build/
+/mobile/android/bridge/target/
 DerivedData/
 .gradle/
 .kotlin/
