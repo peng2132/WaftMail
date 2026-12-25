@@ -83,6 +83,17 @@ pub const METHODS: Methods = &[
     ("review_sync_ops", Now(|core, _| json(core.review_sync_ops()?))),
     ("dismiss_review_op", Now(|core, p| json(core.dismiss_review_op(&p.text("opId")?)?))),
     ("retry_review_flag", Now(|core, p| json(core.retry_review_flag(&p.text("opId")?)?))),
+    // Changes that need nobody to reach the servers.
+    ("count_leaving_changes", Now(|core, _| json(core.count_leaving_changes()?))),
+    ("release_due_snoozes", Now(|core, _| json(core.release_due_snoozes()?))),
+    // Looking for mail by itself stops while the app is away, and the system calls for it instead.
+    (
+        "set_resting",
+        Now(|core, p| {
+            core.set_resting(p.flag("rests")?);
+            json(())
+        }),
+    ),
     // Whether the app is open in front of the reader, who then sees new mail without a notice.
     (
         "set_window_in_use",

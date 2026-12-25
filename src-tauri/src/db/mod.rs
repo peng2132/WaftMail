@@ -633,7 +633,7 @@ impl Database {
 
     /// Unread conversations in the inboxes of the user's own mailboxes (not the sample one),
     /// the same mail `has_unread_inbox` looks for.
-    #[cfg(any(target_os = "macos", target_os = "ios", test))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android", test))]
     pub(crate) fn unread_inbox_count(&self) -> Result<u64, String> {
         let conn = self.quick.lock().map_err(|e| e.to_string())?;
         conn.query_row(

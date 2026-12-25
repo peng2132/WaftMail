@@ -12,10 +12,10 @@ pub(crate) fn present(app: &AppHandle, db: &Database) {
     if mails.is_empty() {
         return;
     }
-    // The iPhone app shows the code itself, also while it is open.
+    // The phone apps show the code themselves, also while they are open.
     let settings = db.get_settings().ok().filter(|settings| {
         settings.sign_in_notch
-            && (cfg!(target_os = "ios")
+            && (cfg!(any(target_os = "ios", target_os = "android"))
                 || cfg!(target_os = "macos") && !crate::mail_notifications::in_use(app))
     });
     let (chosen, rest) = match settings {
@@ -26,11 +26,11 @@ pub(crate) fn present(app: &AppHandle, db: &Database) {
     for mail in rest.iter().filter(|mail| mail.code.is_some()) {
         db.announce_as_new_mail(mail);
     }
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
     if let (Some(mail), Some(settings)) = (chosen, settings) {
         show(app, db, mail, &settings.language, None);
     }
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
     let _ = (chosen, settings);
 }
 
@@ -101,7 +101,7 @@ pub(crate) fn notch(mail: &SignInMail, language: &str) -> Option<Notch> {
 }
 
 /// `vouched` replaces the signature check, for letters Waft's own tests drop in.
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
 fn show(app: &AppHandle, db: &Database, mail: SignInMail, language: &str, vouched: Option<bool>) {
     let Some(notch) = notch(&mail, language) else { return };
     if !notch.opens_link {
@@ -130,7 +130,7 @@ fn show(app: &AppHandle, db: &Database, mail: SignInMail, language: &str, vouche
 }
 
 /// What the reader's provider, or the sender's own signature, says about the sender.
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
 async fn sender_auth(db: &Database, mail: &SignInMail) -> Result<crate::models::SenderDomainAuth, String> {
     use crate::models::{AuthMethod, ProviderKind, SenderDomainAuth};
     let account = db.get_account(&mail.account_id)?.ok_or("找不到所属账号")?;

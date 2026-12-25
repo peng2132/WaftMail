@@ -1,8 +1,8 @@
-//! What only the iPhone app (mobile/ios) asks of the database: search with the newest mail
-//! first and every filter applied before the limit, search over file names, what still waits in
-//! the outbox, the conversation a letter is in, the recent mail to look through for to-dos, and
-//! finding the attachments again after iOS moved the app's folder. The desktop's
-//! `search_messages`, which ranks by relevance, stays as it is.
+//! What only the apps for phones (mobile/ios, mobile/android) ask of the database: search with
+//! the newest mail first and every filter applied before the limit, search over file names, what
+//! still waits in the outbox and what came back from it, the conversation a letter is in, the
+//! recent mail to look through for to-dos, and finding the attachments again after iOS moved the
+//! app's folder. The desktop's `search_messages`, which ranks by relevance, stays as it is.
 //!
 //! Compiled as a child of the app's `db` module, like db_writer.rs, which is what lets it use
 //! the app's own connections without changing `src-tauri/src/db/mod.rs`.
@@ -61,6 +61,20 @@ pub struct FoundAttachment {
     pub is_spam: bool,
 }
 
+/// A message that was sent and is not out: it waits, is going out, or came back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Delivery {
+    /// The message among the drafts.
+    pub id: String,
+    /// `queued`, `sending`, `failed`, or `uncertain` when nobody knows whether it went out.
+    pub state: String,
+    /// What the server said to one that came back.
+    pub detail: Option<String>,
+    /// When it was written, in milliseconds since 1970.
+    pub date: i64,
+}
+
 impl Core {
     /// Messages with every word of the query, the newest first. Without words, the filters
     /// alone decide; without either there is nothing to look for.
@@ -77,6 +91,23 @@ impl Core {
     /// How many messages wait in the outbox or are going out right now.
     pub fn outbox_count(&self) -> Result<i64> {
         Ok(self.database().outbox_count()?)
+    }
+
+    /// Every message that was sent and is not out, the latest first.
+    pub fn deliveries(&self) -> Result<Vec<Delivery>> {
+        Ok(self.database().deliveries()?)
+    }
+
+    /// How many changes to mail reach the servers by themselves once there is a connection. Those
+    /// that wait for the user, to decide or for a new password, are not among them.
+    pub fn count_leaving_changes(&self) -> Result<i64> {
+        Ok(self.database().count_leaving_changes()?)
+    }
+
+    /// Brings back the conversations that were put off until now, and says how many. While the
+    /// background sync runs it does that itself.
+    pub fn release_due_snoozes(&self) -> Result<usize> {
+        Ok(self.database().release_due_snoozes()?)
     }
 
     /// Points the stored paths of attachments at this data directory; returns how many were
@@ -208,6 +239,29 @@ impl Database {
     fn outbox_count(&self) -> std::result::Result<i64, String> {
         let conn = self.quick.lock().map_err(text)?;
         conn.query_row("SELECT COUNT(*) FROM draft_payloads WHERE state IN ('queued','sending')", [], |r| r.get(0)).map_err(text)
+    }
+
+    fn deliveries(&self) -> std::result::Result<Vec<Delivery>, String> {
+        let conn = self.quick.lock().map_err(text)?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT p.message_id, p.state, p.error, m.date FROM draft_payloads p JOIN messages m ON m.id = p.message_id
+                 WHERE p.state IN ('queued','sending','failed','uncertain') ORDER BY m.date DESC, m.id",
+            )
+            .map_err(text)?;
+        let found = stmt.query_map([], |r| Ok(Delivery { id: r.get(0)?, state: r.get(1)?, detail: r.get(2)?, date: r.get(3)? }));
+        found.and_then(Iterator::collect).map_err(text)
+    }
+
+    fn count_leaving_changes(&self) -> std::result::Result<i64, String> {
+        let conn = self.quick.lock().map_err(text)?;
+        conn.query_row(
+            "SELECT COUNT(*) FROM pending_ops p JOIN accounts a ON a.id = p.account_id
+             WHERE p.state NOT IN ('settled','review') AND a.needs_reauth = 0",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(text)
     }
 
     /// The conversation a message is in.
@@ -464,20 +518,51 @@ mod tests {
     }
 
     #[test]
-    fn the_outbox_counts_what_is_queued_or_going_out() {
+    fn the_outbox_knows_what_waits_and_what_came_back() {
         let mailbox = Mailbox::new("outbox");
         for (n, state) in ["draft", "queued", "sending", "uncertain", "failed"].iter().enumerate() {
             let id = format!("d{n}");
-            mailbox.letter(&id, 1, "Draft", &[], |m| (m.is_draft, m.in_inbox) = (true, false));
+            mailbox.letter(&id, n as i64, "Draft", &[], |m| (m.is_draft, m.in_inbox) = (true, false));
             mailbox
                 .db
                 .with_writer(|conn| {
-                    conn.execute("INSERT INTO draft_payloads (message_id, request, state) VALUES (?1, '{}', ?2)", [id.as_str(), state])
+                    let error = (*state == "failed").then_some("550 no such user");
+                    conn.execute("INSERT INTO draft_payloads (message_id, request, state, error) VALUES (?1, '{}', ?2, ?3)", params![id, state, error])
                         .map_err(|e| e.to_string())
                 })
                 .unwrap();
         }
         assert_eq!(mailbox.db.outbox_count().unwrap(), 2);
+        let delivery = |n: i64, state: &str, detail: Option<&str>| Delivery {
+            id: format!("d{n}"),
+            state: state.into(),
+            detail: detail.map(Into::into),
+            date: n * DAY,
+        };
+        let all = [delivery(4, "failed", Some("550 no such user")), delivery(3, "uncertain", None), delivery(2, "sending", None), delivery(1, "queued", None)];
+        assert_eq!(mailbox.db.deliveries().unwrap(), all);
+    }
+
+    #[test]
+    fn a_change_that_waits_for_the_user_is_not_about_to_leave() {
+        let mailbox = Mailbox::new("leaving");
+        for (n, (account, state)) in [("a", "pending"), ("a", "failed"), ("a", "review"), ("a", "settled"), ("b", "pending")].iter().enumerate() {
+            mailbox
+                .db
+                .with_writer(|conn| {
+                    conn.execute(
+                        "INSERT INTO pending_ops (op_id, account_id, queue, kind, slot_key, payload_json, seq, state, created_at, updated_at)
+                         VALUES (?1, ?2, 'mutation', 'action', ?1, '{}', ?3, ?4, 0, 0)",
+                        params![format!("op{n}"), account, n as i64, state],
+                    )
+                    .map_err(|e| e.to_string())
+                })
+                .unwrap();
+        }
+        assert_eq!(mailbox.db.count_leaving_changes().unwrap(), 3);
+        // Nothing leaves a mailbox that needs a new password.
+        mailbox.db.with_writer(|conn| conn.execute("UPDATE accounts SET needs_reauth = 1 WHERE id = 'b'", []).map_err(|e| e.to_string())).unwrap();
+        assert_eq!(mailbox.db.count_leaving_changes().unwrap(), 2);
     }
 
     /// With paths as iOS writes them, the only ones [`Database::follow_moved_files`] is for.

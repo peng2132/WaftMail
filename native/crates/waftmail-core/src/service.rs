@@ -228,6 +228,15 @@ impl Core {
         }
     }
 
+    /// Lets everything rest that looks for mail or changes by itself (the background sync with its
+    /// IDLE connections, the automatic to-do scan, account sync), or ends that rest: for a phone
+    /// whose app is not on the screen, where the system calls for mail from time to time. What
+    /// runs already is finished, and [`Core::sync_account`], the outbox and the user's own changes
+    /// go on as always. After a rest the caller looks for new mail first.
+    pub fn set_resting(&self, rests: bool) {
+        crate::mail::sync::RESTING.set(rests);
+    }
+
     /// The latest sync status of each account, for a window opened after it was sent.
     pub fn sync_statuses(&self) -> Vec<SyncStatusPayload> {
         let Some(state) = self.host().try_state::<SyncStatuses>() else { return Vec::new() };

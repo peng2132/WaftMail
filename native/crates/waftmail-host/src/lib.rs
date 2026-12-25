@@ -349,7 +349,7 @@ fn open_in_default_browser(url: &str) -> std::io::Result<()> {
 
 /// Hands a URL or a file path to the platform's "open" command (the default browser, or the
 /// file's default app), as one argument, without a shell.
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn open_with_system(target: &std::ffi::OsStr) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     let mut command = std::process::Command::new("/usr/bin/open");
@@ -375,9 +375,9 @@ fn open_with_system(target: &std::ffi::OsStr) -> std::io::Result<()> {
     Ok(())
 }
 
-/// iOS has no such command: the app opens links and files itself ([`Opener::set_handler`],
+/// A phone has no such command: the app opens links and files itself ([`Opener::set_handler`],
 /// [`Opener::set_path_handler`]).
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 fn open_with_system(_target: &std::ffi::OsStr) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }

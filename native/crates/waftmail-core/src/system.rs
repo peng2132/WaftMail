@@ -155,8 +155,8 @@ pub mod autostart {
 
 impl Core {
     /// Unread conversations in the inboxes of the user's own mailboxes (`unread_inbox_count`):
-    /// the count beside the menu bar glyph, and on the iPhone app's icon.
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    /// the count beside the menu bar glyph, and on the icon of the phone apps.
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
     pub fn unread_inbox_count(&self) -> Result<u64> {
         Ok(self.database().unread_inbox_count()?)
     }

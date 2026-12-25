@@ -10,7 +10,8 @@
 //!   gone when it exits. Nothing reaches the OS keychain.
 //! * [`CredentialStore::Keychain`]: the OS credential store (macOS Keychain, Windows
 //!   Credential Manager, Secret Service), under the service name given there instead of the
-//!   desktop's. Use [`NATIVE_DEV_SERVICE`] for development builds.
+//!   desktop's. Use [`NATIVE_DEV_SERVICE`] for development builds. On Android the app itself
+//!   keeps them, encrypted with a key of the system's (src/android.rs).
 //!
 //! A production-identity build selects [`DESKTOP_SERVICE`] when opening the desktop's
 //! data directory so it can read the accounts saved by the installed desktop.
@@ -25,8 +26,17 @@ use std::sync::{Mutex, RwLock};
 
 use zeroize::Zeroizing;
 
+#[cfg(any(target_os = "android", test))]
+mod android;
 #[cfg(target_os = "ios")]
 mod ios;
+
+#[cfg(any(target_os = "android", test))]
+pub use android::{set_vault, Vault};
+#[cfg(target_os = "android")]
+use android::Saved;
+#[cfg(not(target_os = "android"))]
+use keyring::Entry as Saved;
 
 /// The service name the desktop app stores its credentials under.
 pub const DESKTOP_SERVICE: &str = "app.waftmail.desktop";
@@ -144,7 +154,7 @@ pub struct Entry {
 
 enum Target {
     Memory((String, String)),
-    Keychain(keyring::Entry),
+    Keychain(Saved),
 }
 
 impl Entry {
@@ -160,7 +170,7 @@ impl Entry {
     fn target(&self) -> Result<Target> {
         match current() {
             CredentialStore::Memory => Ok(Target::Memory((self.service.clone(), self.user.clone()))),
-            CredentialStore::Keychain { service } => Ok(Target::Keychain(keyring::Entry::new(&service, &self.user)?)),
+            CredentialStore::Keychain { service } => Ok(Target::Keychain(Saved::new(&service, &self.user)?)),
         }
     }
 

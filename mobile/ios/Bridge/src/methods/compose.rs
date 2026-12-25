@@ -23,6 +23,8 @@ pub const METHODS: Methods = &[
     ("queue_delivery", Now(queue_delivery)),
     // What waits to go out or is going out: the app asks for time in the background meanwhile.
     ("outbox_count", Now(|core, _| json(core.outbox_count()?))),
+    // The same mail, and what came back unsent, each with what became of it.
+    ("deliveries", Now(|core, _| json(core.deliveries()?))),
     ("undo_scheduled_delivery", Now(|core, p| json(core.undo_scheduled_delivery(&p.text("deliveryId")?)?))),
     ("send_message", Later(|core, p| later(core.send_message(message(p)?)))),
 ];
