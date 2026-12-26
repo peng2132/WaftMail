@@ -304,6 +304,23 @@ async fn graph_system_folders(
     Ok(roles)
 }
 
+pub(crate) async fn create_folder(
+    via: Via, db: &Database, account_id: &str, token: &str, name: &str,
+) -> Result<String, String> {
+    create_folder_at(via, db, account_id, token, name, GRAPH_BASE).await
+}
+
+pub(crate) async fn create_folder_at(
+    via: Via, db: &Database, account_id: &str, token: &str, name: &str, base: &str,
+) -> Result<String, String> {
+    let answer = crate::http::mail_api(via)?.post(format!("{base}/me/mailFolders")).bearer_auth(token)
+        .json(&serde_json::json!({ "displayName": name })).send().await;
+    let folder = super::folders::created_folder(answer).await?;
+    let id = folder["id"].as_str().ok_or("文件夹缺少编号")?;
+    let name = folder["displayName"].as_str().ok_or("Outlook 文件夹缺少名称")?;
+    db.add_label(account_id, name, id, Some(&[name.to_owned()]))
+}
+
 pub(crate) async fn edit_folder(via: Via, token: &str, id: &str, name: Option<&str>) -> Result<Option<String>, String> {
     edit_folder_at(via, token, id, name, GRAPH_BASE).await
 }

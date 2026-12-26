@@ -115,7 +115,7 @@
             <h2>适用范围</h2>
             <p>
               Waft 是一款开源邮件客户端，<a href="https://github.com/peng2132/WaftMail">代码公开在 GitHub</a>。下文的“我们”指 Waft
-              的开发者。这份政策适用于 iPhone、iPad、macOS、Windows 和 Linux 上的 Waft，以及 waftmail.app 网站。你的邮箱服务商，以及你自己选用的翻译、AI
+              的开发者。这份政策适用于 iPhone、iPad、安卓、macOS、Windows 和 Linux 上的 Waft，以及 waftmail.app 网站。你的邮箱服务商，以及你自己选用的翻译、AI
               和网盘服务，按各自的隐私政策处理数据。
             </p>
           </section>
@@ -153,7 +153,7 @@
             </dl>
             <p>
               这些都保存在你的设备上。密码、令牌和密钥存放在 Apple 钥匙串、Windows 的凭据存储与系统加密，或 Linux 的 Secret Service
-              里。邮件数据库没有另外加密，由设备的锁屏密码和系统的磁盘加密保护。“应用锁”只锁住界面，不加密数据。
+              里。安卓版用系统密钥库（Keystore）里的密钥把它们加密后保存。邮件数据库没有另外加密，由设备的锁屏密码和系统的磁盘加密保护。“应用锁”只锁住界面，不加密数据。
             </p>
           </section>
 
@@ -215,7 +215,7 @@
                   <th scope="row">检查更新</th>
                   <td data-label="什么时候">macOS 和 Windows 版，启动后和每小时一次</td>
                   <td data-label="发出什么，发给谁">
-                    当前版本号，发给 GitHub，有新版本时从那里下载。iPhone 和 iPad 版由 App Store 更新。
+                    当前版本号，发给 GitHub，有新版本时从那里下载。iPhone 和 iPad 版由 App Store 更新。安卓版不会自己检查，新版本在 waftmail.app 下载。
                   </td>
                 </tr>
               </tbody>
@@ -340,6 +340,38 @@
             </p>
           </section>
 
+          <section id="zh-android">
+            <h2>安卓上的权限</h2>
+            <dl>
+              <div>
+                <dt>通知</dt>
+                <dd>
+                  有新邮件时提醒你。通知在手机上生成，不经过推送服务器。默认显示发件人、主题、开头几句和验证码，可以在设置里关掉“显示邮件内容”。
+                </dd>
+              </div>
+              <div>
+                <dt>闹钟和提醒</dt>
+                <dd>让“稍后处理”的邮件在你选的时间准时回来。不允许时可能会晚一些。</dd>
+              </div>
+              <div>
+                <dt>指纹和面容</dt>
+                <dd>打开 App 时确认是你本人。验证由系统完成，Waft 拿不到指纹和面容数据。</dd>
+              </div>
+              <div>
+                <dt>本地网络</dt>
+                <dd>连接你家里或公司内网的邮件服务器和网盘。</dd>
+              </div>
+              <div>
+                <dt>后台运行</dt>
+                <dd>离开 App 后，在系统允许时直接从邮箱服务商收信，并把正在发的信发完。</dd>
+              </div>
+            </dl>
+            <p>
+              通知、闹钟和本地网络可以拒绝，也可以随时在系统设置里关掉，其余功能照常使用。安卓版不请求相机、照片、存储、通讯录、麦克风、日历和定位权限：拍照交给系统相机，照片和文件用系统的选择器来选，Waft
+              只拿到你选的那几个。剪贴板只在你粘贴时读取。
+            </p>
+          </section>
+
           <section id="zh-delete">
             <h2>保存多久，怎么删除</h2>
             <p>邮件和其他数据会一直留在你的设备上，直到你删除。译文保留 30 天。</p>
@@ -359,7 +391,7 @@
                 的访问权限。工作或学校账号的权限可能由组织管理。
               </li>
               <li>
-                <strong>删除 App：</strong>请先在 Waft 里移除邮箱，这样登录凭据也会清掉。iPhone 和 iPad 上，邮件和设置会随 App 一起删除。电脑版卸载后，如果应用数据文件夹
+                <strong>删除 App：</strong>请先在 Waft 里移除邮箱，这样登录凭据也会清掉。iPhone 和 iPad 上，邮件和设置会随 App 一起删除。安卓上，所有数据连同登录凭据都会随 App 一起删除。电脑版卸载后，如果应用数据文件夹
                 <code>app.waftmail.desktop</code> 还在，可以手动删除。
               </li>
               <li><strong>我们这里：</strong>我们没有你的 App 数据，所以没有需要替你删除的记录。如果你给我们写过信，可以随时要求删掉。</li>
@@ -467,7 +499,7 @@
             <p>
               Waft is an open-source mail app, and
               <a href="https://github.com/peng2132/WaftMail">its code is public on GitHub</a>. “We” means the developer of Waft.
-              This policy covers Waft for iPhone, iPad, macOS, Windows and Linux, and the website waftmail.app. Your mail
+              This policy covers Waft for iPhone, iPad, Android, macOS, Windows and Linux, and the website waftmail.app. Your mail
               provider, and any translation, AI or storage service you choose, handle data under their own policies.
             </p>
           </section>
@@ -513,7 +545,8 @@
             </dl>
             <p>
               All of this is stored on your device. Passwords, tokens and keys are kept in the Apple Keychain, in Windows
-              credential storage and encryption, or in the Linux Secret Service. Waft does not encrypt the mail database
+              credential storage and encryption, or in the Linux Secret Service. On Android they are encrypted with a key that stays
+              in the system’s Keystore. Waft does not encrypt the mail database
               separately; your device passcode and the system’s disk encryption protect it. “App lock” covers the screen and does not
               encrypt data.
             </p>
@@ -586,7 +619,7 @@
                   <td data-label="When">On macOS and Windows, after start and then every hour</td>
                   <td data-label="What is sent, and to whom">
                     The current version number, to GitHub, where new versions are downloaded from. On iPhone and iPad the App Store
-                    does this.
+                    does this. The Android app does not check by itself; new versions are on waftmail.app.
                   </td>
                 </tr>
               </tbody>
@@ -732,6 +765,44 @@
             </p>
           </section>
 
+          <section id="en-android">
+            <h2>Permissions on Android</h2>
+            <dl>
+              <div>
+                <dt>Notifications</dt>
+                <dd>
+                  Tell you about new mail. They are created on the phone, with no push server involved. By default they show the
+                  sender, subject, first lines and verification code. You can turn off “Show message content” in settings.
+                </dd>
+              </div>
+              <div>
+                <dt>Alarms and reminders</dt>
+                <dd>Bring snoozed mail back at the time you chose. Without this permission it may come a little later.</dd>
+              </div>
+              <div>
+                <dt>Fingerprint and face</dt>
+                <dd>Make sure it’s you when Waft opens. The system does the check, and Waft never receives biometric data.</dd>
+              </div>
+              <div>
+                <dt>Local network</dt>
+                <dd>Connect to mail servers and drives on your own network, at home or at work.</dd>
+              </div>
+              <div>
+                <dt>Running in the background</dt>
+                <dd>
+                  Collect mail directly from your provider after you leave the app, when the system allows it, and finish sending
+                  what is on its way.
+                </dd>
+              </div>
+            </dl>
+            <p>
+              You can refuse notifications, alarms and the local network, or turn them off later in system settings, and the rest
+              of Waft keeps working. The Android app does not ask for camera, photos, storage, contacts, microphone, calendar or
+              location: the system’s camera takes photos, and the system’s pickers hand over only the photos and files you choose.
+              Waft reads the clipboard only when you paste.
+            </p>
+          </section>
+
           <section id="en-delete">
             <h2>How long data is kept, and how to delete it</h2>
             <p>Mail and other data stay on your device until you delete them. Translations are kept for 30 days.</p>
@@ -756,7 +827,8 @@
               </li>
               <li>
                 <strong>Deleting the app:</strong> remove your mailboxes in Waft first, so that their sign-ins are cleared too. On
-                iPhone and iPad, mail and settings are deleted with the app. On a computer, if the application data folder
+                iPhone and iPad, mail and settings are deleted with the app. On Android, all data is deleted with it, sign-ins
+                included. On a computer, if the application data folder
                 <code>app.waftmail.desktop</code> is still there after uninstalling, you can delete it by hand.
               </li>
               <li>
