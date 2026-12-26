@@ -1,6 +1,6 @@
 # Waft 官网
 
-这里是 [waftmail.app](https://waftmail.app/) 的源码。官网提供中英文产品介绍、交互式邮箱演示和五种桌面安装包。站点由 Vite 构建为静态文件，通过 Cloudflare Workers Static Assets 发布。
+这里是 [waftmail.app](https://waftmail.app/) 的源码。官网提供中英文产品介绍、可以直接操作的桌面版和手机版演示、隐私政策和五种桌面安装包。站点由 Vite 构建为静态文件，通过 Cloudflare Workers Static Assets 发布。
 
 ## 本地开发
 
@@ -21,11 +21,27 @@ pnpm dev
 | 首页结构、中文文案和下载区 | `index.html` |
 | 英文文案与语言切换 | `src/i18n.ts` |
 | 页面布局和交互 | `src/styles.css`、`src/main.ts` |
-| 邮箱演示、信件和背景动画 | `src/mock.ts`、`src/letter.ts`、`src/scene/` |
+| 点开信封看到的信 | 中文和 GitHub 地址在 `index.html`，英文在 `src/i18n.ts`，邮票是 `public/stamp.svg` |
+| 信件和背景动画 | `src/letter.ts`、`src/scene/` |
+| 桌面版演示：虚构邮件、界面文字、各个窗格，以及首页里的那个窗口 | `src/desk/data.ts`、`src/desk/words.ts`、`src/desk/`、`src/desk-stage.ts` |
+| 手机版演示：独立页面，以及首页里的那台手机 | `try/index.html`、`src/phone/`、`src/phone-stage.ts` |
+| 演示旁边的按钮：点哪个，窗口或手机就演示哪个 | `index.html` 里的 `data-tries`；动作在 `src/desk/desk.ts` 的 `scenes` 和 `src/phone/show.js` |
 | 下载按钮、平台识别和发行信息 | `src/download.ts`、`vite.config.ts` |
-| 隐私页、站点图和缓存策略 | `public/privacy.html`、`public/sitemap.xml`、`public/_headers` |
+| 手机版的下载地址 | `src/download.ts` 里的 `PHONE_APPS` |
+| 首页二维码打开的地址 | `app/index.html`、`src/app-link.ts` |
+| 隐私政策，中英文在同一页 | `privacy.html`、`src/policy.css`、`src/policy.ts` |
+| 站点图和缓存策略 | `public/sitemap.xml`、`public/_headers` |
+| 中文标题和信件用的字体 | `scripts/fonts.py`，生成 `src/fonts/` 里的 `waft-serif.woff2`（标题）和 `waft-kai.woff2`（信件） |
 
-修改首页文字时，同时更新对应的英文翻译。修改下载区时，同时检查 Apple 芯片 Mac、Intel Mac、Windows x64、Linux DEB 和 Linux AppImage 五个入口。
+修改首页文字时，同时更新对应的英文翻译。手机版演示的界面文字直接写中文，英文放在 `src/phone/en.ts`，漏译一句构建就会停下。改了中文标题或信件后，运行一次 `python3 scripts/fonts.py`，让新用到的字进入字体文件；漏了也能显示，只是那几个字会换成别的字体。
+
+信封里露出的半截信纸是 `src/scene/envelope.ts` 画的，要和展开后的信完全对得上。改信纸的条纹、横格或折痕时，这里和 `src/styles.css` 要一起改。
+
+手机版上架后，把公开地址填进 `PHONE_APPS`，页面上的“即将上架”和手机访客看到的主按钮都会变成下载链接。二维码固定指向 `/app/`，再由这一页转到访客手机对应的下载地址，换地址时不用重做二维码。
+
+两个演示只用虚构的邮件，不发出任何网络请求。按钮只演示 App 里真有的功能。App 处理数据的方式有变化时，同时更新隐私政策的中英文和页首日期。
+
+修改下载区时，同时检查 Apple 芯片 Mac、Intel Mac、Windows x64、Linux DEB 和 Linux AppImage 五个入口。
 
 ## 下载与发版
 

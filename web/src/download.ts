@@ -1,8 +1,9 @@
 // The page opens GitHub's latest release until the current installers are known.
+import { t } from "./i18n";
 
 const REPO = "peng2132/WaftMail";
 
-export type Os = "mac" | "win" | "linux" | "other";
+export type Os = "mac" | "win" | "linux" | "ios" | "android" | "other";
 type AssetKey = "dmg" | "dmg-intel" | "exe" | "deb" | "appimage";
 
 interface Asset {
@@ -24,13 +25,26 @@ const MATCH: Record<AssetKey, RegExp> = {
   appimage: /_amd64\.AppImage$/i,
 };
 
+/**
+ * Where the phone apps can be had. Both stay empty until the app is really out: then paste the
+ * public address here and every "soon" on the page becomes a link to it.
+ */
+export const PHONE_APPS: Record<"ios" | "android", string> = {
+  ios: "",
+  android: "",
+};
+
 /** macOS and Linux visitors choose their installer in the download list. */
 const PRIMARY: Partial<Record<Os, AssetKey>> = { win: "exe" };
 
+export const isPhone = (os: Os): os is "ios" | "android" => os === "ios" || os === "android";
+
 export function detectOs(): Os {
   const ua = navigator.userAgent;
-  if (/iPhone|iPad|iPod|Android/i.test(ua)) return "other";
-  if (/Mac/i.test(ua)) return "mac";
+  if (/iPhone|iPad|iPod/i.test(ua)) return "ios";
+  if (/Android/i.test(ua)) return "android";
+  // An iPad asks for desktop pages and calls itself a Mac; only one of them has a touch screen.
+  if (/Mac/i.test(ua)) return navigator.maxTouchPoints > 1 ? "ios" : "mac";
   if (/Win/i.test(ua)) return "win";
   if (/Linux|X11/i.test(ua)) return "linux";
   return "other";
@@ -55,8 +69,15 @@ function paint(release: Release, os: Os) {
 function paintPrimary(os: Os, release?: Release) {
   const key = PRIMARY[os];
   document.querySelectorAll<HTMLAnchorElement>("a[data-download]").forEach((a) => {
+    // A desktop installer is no use on a phone. Until its app is out the button leads to the phone section.
+    if (isPhone(os)) {
+      const store = PHONE_APPS[os];
+      a.setAttribute("href", store || "#phone");
+      if (!store) a.querySelector("path")?.setAttribute("d", "M8 3v10M4 9l4 4 4-4");
+      return;
+    }
     if (!key) {
-      a.setAttribute("href", "#download");
+      a.setAttribute("href", "#installers");
       return;
     }
     const url = release?.assets[key]?.url ?? document.querySelector<HTMLAnchorElement>(`a[data-asset="${key}"]`)?.href;
@@ -80,8 +101,35 @@ function fromApi(data: unknown): Release | null {
   return { tag: d.tag_name, date: (d.published_at ?? "").slice(0, 10), assets };
 }
 
+/** The phone apps keep their place on the page either way; an address turns "soon" into a download. */
+function paintPhoneApps() {
+  for (const app of ["ios", "android"] as const) {
+    const url = PHONE_APPS[app];
+    if (!url) continue;
+    document.querySelectorAll<HTMLAnchorElement>(`a[data-app="${app}"]`).forEach((a) => {
+      a.href = url;
+      a.rel = "noopener";
+      a.querySelector("[data-app-soon]")?.remove();
+      const note = a.querySelector<HTMLElement>("[data-app-note]");
+      if (!note) return;
+      note.dataset.i18n = `app.${app}.note`;
+      note.textContent = t(note.dataset.i18n);
+    });
+  }
+}
+
 export function initDownloads(os: Os) {
-  document.querySelector(`.platforms [data-os="${os}"]`)?.classList.add("yours");
+  // The visitor's own system comes first in the list.
+  const mine = document.querySelector(`.platforms [data-os="${os}"]`);
+  mine?.classList.add("yours");
+  mine?.parentElement?.prepend(mine);
+  // To a phone the letter brings the app, or word that it is on its way, not an installer.
+  const postscript = document.querySelector<HTMLElement>('[data-i18n="letter.ps"]');
+  if (postscript && isPhone(os)) {
+    postscript.dataset.i18n = PHONE_APPS[os] ? "letter.ps.app" : "letter.ps.soon";
+    postscript.textContent = t(postscript.dataset.i18n);
+  }
+  paintPhoneApps();
   paintPrimary(os);
 
   const abort = new AbortController();
