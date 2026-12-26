@@ -2091,7 +2091,7 @@ html:lang(en) .letter-lines .letter-from {
     padding: 0 14px 0 16px;
   }
 
-  .get [data-size] {
+  .get:not(:only-child) [data-size] {
     display: none;
   }
 

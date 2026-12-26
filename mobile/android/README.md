@@ -47,7 +47,7 @@ WAFT_GMAIL_CLIENT_ID=000000000000-example.apps.googleusercontent.com
 
 ### 正式包
 
-`./gradlew :app:assembleRelease` 生成精简过的安装包，不含虚构邮箱。上架流程还没有定。
+`./gradlew :app:assembleRelease` 生成精简过的安装包，不含虚构邮箱。公开的安装包放在官网，用一条命令发布，见[官网说明](../../web/README.md#发布安卓新版)。
 
 只有负责发布的电脑上有签名密钥，在那里打出来的正式包会自动签名。别的电脑打出来的没有签名，不能安装，只能用来检查能不能编译。换一台电脑发布时：
 

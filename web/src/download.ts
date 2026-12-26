@@ -25,13 +25,17 @@ const MATCH: Record<AssetKey, RegExp> = {
   appimage: /_amd64\.AppImage$/i,
 };
 
+/** WeChat opens pages but downloads no apps. The page behind the QR code (/app/) shows the way out of it. */
+export const inWeChat = /MicroMessenger/i.test(navigator.userAgent);
+
 /**
- * Where the phone apps can be had. Both stay empty until the app is really out: then paste the
- * public address here and every "soon" on the page becomes a link to it.
+ * Where the phone apps can be had. The iPhone app stays empty until Apple has approved it: then paste
+ * its address in the App Store here, and every "in review" on the page becomes a link to it. The
+ * Android package is on this website (scripts/publish.mjs).
  */
 export const PHONE_APPS: Record<"ios" | "android", string> = {
   ios: "",
-  android: "",
+  android: inWeChat ? "/app/" : `/android/${import.meta.env.VITE_ANDROID_FILE}`,
 };
 
 /** macOS and Linux visitors choose their installer in the download list. */
@@ -101,21 +105,19 @@ function fromApi(data: unknown): Release | null {
   return { tag: d.tag_name, date: (d.published_at ?? "").slice(0, 10), assets };
 }
 
-/** The phone apps keep their place on the page either way; an address turns "soon" into a download. */
+/** The iPhone app keeps its place on the page either way; its address turns "in review" into a download. */
 function paintPhoneApps() {
-  for (const app of ["ios", "android"] as const) {
-    const url = PHONE_APPS[app];
-    if (!url) continue;
-    document.querySelectorAll<HTMLAnchorElement>(`a[data-app="${app}"]`).forEach((a) => {
-      a.href = url;
-      a.rel = "noopener";
-      a.querySelector("[data-app-soon]")?.remove();
-      const note = a.querySelector<HTMLElement>("[data-app-note]");
-      if (!note) return;
-      note.dataset.i18n = `app.${app}.note`;
-      note.textContent = t(note.dataset.i18n);
-    });
-  }
+  if (inWeChat) document.querySelectorAll<HTMLAnchorElement>('a[data-app="android"]').forEach((a) => (a.href = PHONE_APPS.android));
+  if (!PHONE_APPS.ios) return;
+  document.querySelectorAll<HTMLAnchorElement>('a[data-app="ios"]').forEach((a) => {
+    a.href = PHONE_APPS.ios;
+    a.rel = "noopener";
+    a.querySelector("[data-app-review]")?.remove();
+    const note = a.querySelector<HTMLElement>("[data-app-note]");
+    if (!note) return;
+    note.dataset.i18n = "app.ios.note";
+    note.textContent = t(note.dataset.i18n);
+  });
 }
 
 export function initDownloads(os: Os) {
@@ -126,7 +128,7 @@ export function initDownloads(os: Os) {
   // To a phone the letter brings the app, or word that it is on its way, not an installer.
   const postscript = document.querySelector<HTMLElement>('[data-i18n="letter.ps"]');
   if (postscript && isPhone(os)) {
-    postscript.dataset.i18n = PHONE_APPS[os] ? "letter.ps.app" : "letter.ps.soon";
+    postscript.dataset.i18n = PHONE_APPS[os] ? "letter.ps.app" : "letter.ps.review";
     postscript.textContent = t(postscript.dataset.i18n);
   }
   paintPhoneApps();

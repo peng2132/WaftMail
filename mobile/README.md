@@ -5,7 +5,7 @@
 | 文件夹 | 内容 | 状态 |
 | --- | --- | --- |
 | [`ios/`](ios) | iPhone 和 iPad 版，用 Swift 编写 | 可以从源码运行，还没有上架 |
-| [`android/`](android) | 安卓手机、折叠屏和平板版，用 Kotlin 编写 | 可以从源码运行，还没有上架 |
+| [`android/`](android) | 安卓手机、折叠屏和平板版，用 Kotlin 编写 | 可以在[官网](https://waftmail.app/app/)下载 |
 
 ## 哪些分开写，哪些共用
 

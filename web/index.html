@@ -154,8 +154,8 @@
                 <div>
                   <p class="ticket-lead" data-i18n="phone.get">下载手机版</p>
                   <div class="stores">
-                    <a class="store" data-app="ios"><b lang="en">App Store</b><small data-app-note data-i18n="app.soon">即将上架</small></a>
-                    <a class="store" data-app="android"><b lang="en">Android</b><small data-app-note data-i18n="app.soon">即将上架</small></a>
+                    <a class="store" data-app="ios"><b lang="en">App Store</b><small data-app-note data-i18n="app.review">Apple 审核中</small></a>
+                    <a class="store" data-app="android" href="/android/%VITE_ANDROID_FILE%"><b lang="en">Android</b><small data-i18n="app.android.note">手机、平板</small></a>
                   </div>
                 </div>
               </aside>
@@ -271,18 +271,18 @@
             <span class="gets">
               <a class="get" data-app="ios">
                 <span class="ext" lang="en">App Store</span>
-                <span class="size" data-app-soon data-i18n="app.soon">即将上架</span>
+                <span class="size" data-app-review data-i18n="app.review.short">审核中</span>
                 <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M8 2.5v8.5m0 0L4.4 7.5M8 11l3.6-3.5M3 13.5h10" /></svg>
               </a>
             </span>
           </li>
           <li data-os="android">
             <span class="os"><span lang="en">Android</span><em data-i18n="dl.yours">你的系统</em></span>
-            <span class="arch"></span>
+            <span class="arch" data-i18n="app.android.needs">10 及以上</span>
             <span class="gets">
-              <a class="get" data-app="android">
+              <a class="get" data-app="android" href="/android/%VITE_ANDROID_FILE%" aria-label="下载安卓安装包" data-i18n-attr="aria-label:dl.get.apk">
                 <span class="ext" lang="en">.apk</span>
-                <span class="size" data-app-soon data-i18n="app.soon">即将上架</span>
+                <span class="size" data-size>%VITE_ANDROID_SIZE%</span>
                 <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M8 2.5v8.5m0 0L4.4 7.5M8 11l3.6-3.5M3 13.5h10" /></svg>
               </a>
             </span>
