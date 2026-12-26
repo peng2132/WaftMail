@@ -12,7 +12,9 @@
 //! show by themselves.
 //!
 //! No server is asked either (the mailboxes' are on a closed port of this computer), the passwords
-//! stay in the memory of the two processes, and the app starts hidden.
+//! stay in the memory of the two processes, and the app starts hidden. On Windows it starts in
+//! sight: a window gets its size there only once it is shown, and until then what is to be clicked
+//! may lie outside of it.
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -91,7 +93,8 @@ impl App {
         let mut child = Command::new(std::env::var_os("WAFT_E2E_APP").unwrap_or_else(|| env!("CARGO_BIN_EXE_waftmail-native").into()))
             .arg("--data-dir")
             .arg(root.join("mac"))
-            .args(["--hidden", "--lang", "zh-CN", "--size", "1280x820", "--demo", demo])
+            .args(if cfg!(windows) { None } else { Some("--hidden") })
+            .args(["--lang", "zh-CN", "--size", "1280x820", "--demo", demo])
             .env("WAFT_TEST_ICLOUD_DIR", icloud)
             .env("WAFT_REDUCE_MOTION", "1")
             .stdout(Stdio::piped())
@@ -147,7 +150,8 @@ struct Key {
 impl Key {
     fn take(root: &Path, icloud: &Path) -> Self {
         let away = root.join(format!("key-{}", uuid::Uuid::new_v4()));
-        std::fs::rename(icloud.join("keys"), &away).unwrap();
+        // Windows moves no folder while a file in it is being read.
+        wait_for("the key stays in use", || std::fs::rename(icloud.join("keys"), &away).is_ok());
         std::fs::create_dir(icloud.join("keys")).unwrap();
         Self { icloud: icloud.to_owned(), away }
     }
