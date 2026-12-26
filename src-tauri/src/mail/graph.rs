@@ -201,7 +201,7 @@ async fn list_graph_folders(
     Ok(())
 }
 
-const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
+pub(super) const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
 const GRAPH_SYSTEM_FOLDERS_SCOPE: &str = "graph_system_folders";
 const GRAPH_SYSTEM_FOLDERS_TTL_MS: i64 = 3600 * 1000;
 
@@ -766,7 +766,7 @@ pub(crate) async fn apply_graph_action(
         "archive" | "trash" | "spam" | "notSpam" | "unarchive" | "move" | "restore" => Some(
             match action {
                 "move" => target.ok_or("缺少目标文件夹")?,
-                "restore" => target.unwrap_or("inbox"),
+                "restore" | "notSpam" | "unarchive" => target.unwrap_or("inbox"),
                 "archive" => "archive",
                 "trash" => "deleteditems",
                 "spam" => "junkemail",

@@ -135,8 +135,9 @@ pub enum BodyRead {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ThreadAction {
     Archive,
-    /// Undoing Archive: back to the Inbox (`unarchive`).
+    /// Restore each archived message to its original folder.
     Unarchive,
+    MoveToInbox,
     Read,
     Unread,
     Star,
@@ -145,18 +146,27 @@ pub enum ThreadAction {
     /// Undoing Snooze: back to the Inbox now (`unsnooze`).
     Unsnooze,
     Spam,
-    /// Out of spam, back to the Inbox (the reader's "不是垃圾邮件").
+    /// Out of spam, back to each message's original folder.
     NotSpam,
     Trash,
     Restore,
 }
 
 impl ThreadAction {
+    pub fn archive_for(folder: &str, archived: bool) -> Self {
+        if folder == "archive" && archived { Self::Unarchive } else { Self::Archive }
+    }
+
+    pub fn archive_label(self) -> &'static str {
+        if self == Self::Unarchive { "取消归档" } else { "归档" }
+    }
+
     /// What the toast says afterwards (`ACTION_LABELS`).
     pub fn toast_label(self) -> &'static str {
         match self {
             ThreadAction::Archive => "已归档",
-            ThreadAction::Unarchive => "已移回收件箱",
+            ThreadAction::Unarchive => "已恢复原位置",
+            ThreadAction::MoveToInbox => "已移回收件箱",
             ThreadAction::Trash => "已移至废纸篓",
             ThreadAction::Restore => "已恢复到原来的位置",
             ThreadAction::Spam => "已标记为垃圾邮件",
@@ -193,7 +203,7 @@ impl ThreadAction {
             ThreadAction::Spam => folder != "spam",
             ThreadAction::Trash => folder != "trash",
             ThreadAction::Restore => matches!(folder, "trash" | "spam"),
-            ThreadAction::Unarchive => folder != "inbox",
+            ThreadAction::Unarchive | ThreadAction::MoveToInbox => folder != "inbox",
             ThreadAction::Unsnooze => folder == "snoozed",
             ThreadAction::NotSpam => folder == "spam",
             _ => false,
@@ -714,6 +724,7 @@ impl Mailbox {
             let change = match action {
                 ThreadAction::Archive => C::Archive,
                 ThreadAction::Unarchive => C::Unarchive,
+                ThreadAction::MoveToInbox => C::MoveToInbox,
                 ThreadAction::Read => C::Read,
                 ThreadAction::Unread => C::Unread,
                 ThreadAction::Star => C::Star,
@@ -728,6 +739,11 @@ impl Mailbox {
             core.mutate_threads(ids, change, folder == "spam").map_err(|e| e.message().to_owned())?;
             // The counts in the menu bar and on the Dock icon, without waiting for the server.
             crate::system::send(crate::system::SystemEvent::DataChanged);
+            // One conversation can return to several folders. list_changed refreshes
+            // them from the committed local state, including after a restart.
+            if action == ThreadAction::Unarchive {
+                return Ok(());
+            }
         }
         let mut counted = std::collections::HashSet::new();
         let mut changes: Vec<(String, bool)> = Vec::new();
@@ -735,12 +751,20 @@ impl Mailbox {
             let was_unread_inbox = t.unread && t.folder == "inbox";
             match action {
                 ThreadAction::Archive => {
+                    if !t.archived {
+                        t.previous_folder = Some(t.folder.clone());
+                    }
                     t.folder = "archive".into();
                     t.snooze_until = None;
                     t.archived = true;
                 }
-                // `unarchive` also takes it out of trash and spam.
                 ThreadAction::Unarchive => {
+                    t.folder = t.previous_folder.take().unwrap_or_else(|| {
+                        if t.is_draft { "drafts" } else { "inbox" }.into()
+                    });
+                    t.archived = false;
+                }
+                ThreadAction::MoveToInbox => {
                     t.folder = "inbox".into();
                     t.previous_folder = None;
                     t.archived = false;
@@ -758,7 +782,7 @@ impl Mailbox {
                     t.snooze_until = Some(until);
                 }
                 ThreadAction::Spam | ThreadAction::Trash => {
-                    if !matches!(t.folder.as_str(), "trash" | "spam") {
+                    if action == ThreadAction::Spam || !matches!(t.folder.as_str(), "trash" | "spam") {
                         t.previous_folder = Some(t.folder.clone());
                     }
                     t.archived = false;
@@ -769,8 +793,10 @@ impl Mailbox {
                     t.archived = t.folder == "archive";
                 }
                 ThreadAction::NotSpam => {
-                    t.folder = "inbox".into();
-                    t.previous_folder = None;
+                    t.folder = t.previous_folder.take().unwrap_or_else(|| {
+                        if t.is_draft { "drafts" } else { "inbox" }.into()
+                    });
+                    t.archived = t.folder == "archive";
                 }
             }
             let is_unread_inbox = t.unread && t.folder == "inbox";
@@ -1064,6 +1090,16 @@ mod body_tests {
             .flat_map(|d| d.messages)
             .find(|m| m.id == id)
             .expect("the draft in Drafts")
+    }
+
+    #[test]
+    fn archive_only_reverses_in_the_archive() {
+        use super::ThreadAction;
+        assert_eq!(ThreadAction::archive_for("archive", true), ThreadAction::Unarchive);
+        assert_eq!(ThreadAction::archive_for("archive", true).archive_label(), "取消归档");
+        assert_eq!(ThreadAction::archive_for("archive", false), ThreadAction::Archive);
+        assert_eq!(ThreadAction::archive_for("starred", true), ThreadAction::Archive);
+        assert_eq!(ThreadAction::archive_for("inbox", false).archive_label(), "归档");
     }
 
     /// A draft written on this computer (an agent's reply draft in the seeded mailbox) has no

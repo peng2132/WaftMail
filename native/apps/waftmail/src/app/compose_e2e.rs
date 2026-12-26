@@ -48,7 +48,7 @@ use gpui::{
 use waftmail_core::models::{ComposeRequest, MessageDetail};
 use waftmail_core::{Core, ThreadQuery};
 
-use super::super::settings::values::Change;
+use super::super::settings::values::{theme_value, Change};
 use super::super::mail::probe;
 use super::super::WaftApp;
 use super::ComposeAction;
@@ -609,14 +609,25 @@ async fn run(this: &WeakEntity<WaftApp>, core: Core, ports: &[u16], cx: &mut Asy
     let before = windows(cx)?;
     update(cx, &mut |app, window, cx| app.run_compose_action(ComposeAction::New, window, cx))?;
     let a = new_window(cx, &before, "window A opened").await?;
+    with(cx, a, |view, window, cx| view.type_message(&["heidi@example.test"], "Kept on close", "<p>Unsent.</p>", window, cx))?;
+    let original = this.update(cx, |app, _| theme_value(app.theme_choice)).map_err(gone)?;
+    update(cx, &mut |app, _, cx| app.change_setting(Change::Theme("dark".into()), cx))?;
+    wait_until(cx, "the open draft switched to dark", 5, |cx| with(cx, a, |view, _, _| view.dark_theme())).await?;
     let before = windows(cx)?;
     update(cx, &mut |app, window, cx| app.run_compose_action(ComposeAction::New, window, cx))?;
     let b = new_window(cx, &before, "window B opened").await?;
+    if !with(cx, b, |view, _, _| view.dark_theme())? {
+        return Err("the new compose window opened with the old theme".into());
+    }
+    update(cx, &mut |app, _, cx| app.change_setting(Change::Theme("light".into()), cx))?;
+    for window in [a, b] {
+        wait_until(cx, "both compose windows switched to light", 5, |cx| with(cx, window, |view, _, _| !view.dark_theme())).await?;
+    }
+    update(cx, &mut |app, _, cx| app.change_setting(Change::Theme(original.into()), cx))?;
     let (id_a, id_b) = (with(cx, a, |v, _, _| v.draft_id().to_owned())?, with(cx, b, |v, _, _| v.draft_id().to_owned())?);
     if id_a == id_b {
         return Err("two windows share a draft".into());
     }
-    with(cx, a, |view, window, cx| view.type_message(&["heidi@example.test"], "Kept on close", "<p>Unsent.</p>", window, cx))?;
     let closing = cx.update(|_, cx| compose::close_all_windows(cx)).map_err(gone)?;
     if !closing.await {
         return Err("the compose windows did not all close".into());
@@ -688,6 +699,49 @@ async fn run(this: &WeakEntity<WaftApp>, core: Core, ports: &[u16], cx: &mut Asy
     }
     println!("[compose-e2e] 撤销 brought the discarded draft back");
     checkpoint(cx, "saved-and-discarded").await?;
+
+    // The restored draft has the same discard shortcut in the menu and toolbar.
+    update(cx, &mut |app, _, cx| app.select_folder("drafts", None, cx))?;
+    wait_until(cx, "the restored draft in the list", 10, |cx| {
+        this.update(cx, |app, _| app.list_settled() && app.mailbox.threads.iter().any(|t| t.subject == "Thrown away")).map_err(gone)
+    }).await?;
+    let shortcut = this.update(cx, |app, _| {
+        use super::super::menu::{Entry, Hint};
+        let thread = app.mailbox.threads.iter().find(|t| t.subject == "Thrown away")?;
+        app.thread_menu_entries(vec![thread.id.clone()]).into_iter().find_map(|entry| match entry {
+            Entry::Item(item) if item.label == "舍弃草稿" => match item.hint {
+                Some(Hint::Key(key)) => Some(key),
+                _ => None,
+            },
+            _ => None,
+        })
+    }).map_err(gone)?;
+    if shortcut.as_deref() != Some(super::super::batch_bar::DELETE_KEY) {
+        return Err(format!("unexpected discard shortcut {shortcut:?}"));
+    }
+    // A restored draft can be discarded again, then permanently removed from the Trash.
+    let thrown = core.discard_drafts(&[], Some(&discarded_id)).map_err(|e| e.message().to_owned())?;
+    update(cx, &mut |app, _, cx| app.select_folder("trash", None, cx))?;
+    wait_until(cx, "the discarded draft in the Trash", 10, |cx| {
+        this.update(cx, |app, _| app.list_settled() && app.mailbox.threads.iter().any(|t| t.subject == "Thrown away")).map_err(gone)
+    }).await?;
+    update(cx, &mut |app, window, cx| app.confirm_purge(&thrown.trashed_threads, Some(&discarded_id), window, cx))?;
+    let asked = this.update(cx, |app, _| app.confirm.as_ref().is_some_and(|state| state.accept == "彻底舍弃")).map_err(gone)?;
+    if !asked || stored(&core, cx, &discarded_id).await?.is_none() {
+        return Err("the draft should still exist until permanent discard is confirmed".into());
+    }
+    update(cx, &mut |app, window, cx| app.finish_confirm(true, window, cx))?;
+    wait_until(cx, "permanent discard", 10, |cx| {
+        this.update(cx, |app, _| app.toast_titles().iter().any(|t| t == "已彻底舍弃")).map_err(gone)
+    }).await?;
+    if stored(&core, cx, &discarded_id).await?.is_some() || subjects_in(&core, cx, "trash").await?.iter().any(|s| s == "Thrown away") {
+        return Err("permanent discard left the draft in the mailbox".into());
+    }
+
+    wait_until(cx, "the discarded draft leaves the list", 10, |cx| {
+        this.update(cx, |app, _| app.list_settled() && !app.mailbox.threads.iter().any(|t| t.subject == "Thrown away")).map_err(gone)
+    }).await?;
+    update(cx, &mut |app, _, cx| app.select_folder("inbox", None, cx))?;
 
     // 9. 仅收信: the same mailbox added again, receiving only. A window sending from it can't send.
     let receive_only = core
@@ -775,9 +829,22 @@ async fn run(this: &WeakEntity<WaftApp>, core: Core, ports: &[u16], cx: &mut Asy
     if state != (receive_only.clone(), true, true) {
         return Err(format!("the 仅收信 account's window: (sender, 仅收信, 发送 disabled) {state:?}"));
     }
-    // A shortcut while an input method is composing must not even attempt delivery.
     with(cx, w, |view, window, cx| view.focus_subject(window, cx))?;
     pause(cx, 150).await;
+    let (select, cut, undo) = if cfg!(target_os = "macos") { ("cmd-a", "cmd-x", "cmd-z") } else { ("ctrl-a", "ctrl-x", "ctrl-z") };
+    let clipboard = cx.update(|_, cx| cx.read_from_clipboard()).map_err(gone)?;
+    press(cx, w, select)?;
+    press(cx, w, cut)?;
+    let empty = with(cx, w, |view, _, cx| view.current_request(cx).subject.is_empty())?;
+    press(cx, w, undo)?;
+    let restored = with(cx, w, |view, _, cx| view.current_request(cx).subject == "Dropped documents")?;
+    cx.update(|_, cx| cx.write_to_clipboard(clipboard.unwrap_or_else(|| gpui::ClipboardItem::new_string(String::new())))).map_err(gone)?;
+    if !empty || !restored {
+        return Err("cut and undo did not restore the draft subject".into());
+    }
+    // Undo restores the selection. Collapse it before starting a fresh IME candidate.
+    press(cx, w, "right")?;
+    // A shortcut while an input method is composing must not even attempt delivery.
     with(cx, w, |view, window, cx| view.mark_subject_candidate(true, window, cx))?;
     press(cx, w, shortcut)?;
     let attempted = with(cx, w, |view, window, cx| {

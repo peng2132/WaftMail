@@ -2022,10 +2022,10 @@ export function SettingsModal({ updater }: { updater: DesktopUpdater }) {
                                             answered: uiText("已回复"),
                                             saveSentCopy: uiText("保存服务器发件副本"),
                                             archive: uiText("归档"),
-                                            unarchive: uiText("移回收件箱"),
+                                            unarchive: uiText("取消归档"),
                                             trash: uiText("移至废纸篓"),
                                             spam: uiText("标为垃圾邮件"),
-                                            notSpam: uiText("移回收件箱"),
+                                            notSpam: uiText("不是垃圾邮件"),
                                             move: uiText("移动"),
                                           } as Record<string, string>)[op.action] ?? uiText("邮件操作"),
                                         )}

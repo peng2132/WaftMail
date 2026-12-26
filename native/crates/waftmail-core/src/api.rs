@@ -10,6 +10,7 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use tauri::Manager;
 
 use crate::db::triage::TriageFilter;
 use crate::db::Database;
@@ -391,21 +392,22 @@ impl Core {
     /// with [`Core::set_flag`]; after a move the folders are read again. Snooze and unsnooze
     /// stay local, as in the app.
     pub fn mutate_threads(&self, thread_ids: &[String], change: ThreadChange, spam_scope: bool) -> Result<Vec<PendingOp>> {
-        let (action, snooze_until, target_folder_id) = match &change {
-            ThreadChange::Snooze { until } => ("snooze", Some(*until), None),
-            ThreadChange::Move { folder_id } => ("move", None, Some(folder_id.clone())),
-            other => (other.action(), None, None),
-        };
-        let request = ThreadMutationRequest {
-            thread_ids: thread_ids.to_vec(),
-            action: action.to_owned(),
-            target_folder_id,
-            snooze_until,
-        };
+        let request = change.request(thread_ids);
         let ops = self.db.mutate_thread_scope_checked(&request, Some(spam_scope), None)?;
-        let moved_mail = !matches!(action, "read" | "unread" | "star" | "unstar");
+        let moved_mail = !matches!(request.action.as_str(), "read" | "unread" | "star" | "unstar");
         self.push_to_server(&ops, moved_mail);
         Ok(ops)
+    }
+
+    /// Move locally and keep the server operation cancellable during the undo toast.
+    pub fn move_with_undo(&self, ids: &[String], change: ThreadChange, spam: bool) -> Result<String> {
+        let app = self.host().clone();
+        Ok(crate::commands::move_with_undo(app.clone(), app.state::<crate::commands::AppState>(), change.request(ids), spam)?)
+    }
+
+    pub fn undo_moves(&self, tokens: Vec<String>) -> Result<bool> {
+        let app = self.host().clone();
+        Ok(crate::commands::undo_moves(app.clone(), app.state::<crate::commands::AppState>(), tokens)?)
     }
 
     /// `open_mail_link` before the user confirms: the reason to ask before opening `url`,
@@ -478,6 +480,10 @@ impl Core {
         let done = self.db.discard_drafts(thread_ids, message_id)?;
         self.push_to_server(&done.ops, true);
         Ok(done)
+    }
+
+    pub fn trash_items(&self, threads: &[String], message: Option<&str>) -> Result<Vec<crate::TrashItem>> {
+        Ok(self.db.trash_items(threads, message)?)
     }
 
     /// `restore_messages`: brings messages back out of the Trash (a discarded server draft's
@@ -559,6 +565,7 @@ impl Core {
 pub enum ThreadChange {
     Archive,
     Unarchive,
+    MoveToInbox,
     Trash,
     /// Out of the Trash (or spam), back to where each message was.
     Restore,
@@ -576,11 +583,21 @@ pub enum ThreadChange {
 }
 
 impl ThreadChange {
+    fn request(self, ids: &[String]) -> ThreadMutationRequest {
+        ThreadMutationRequest {
+            thread_ids: ids.to_vec(),
+            action: self.action().to_owned(),
+            snooze_until: if let Self::Snooze { until } = self { Some(until) } else { None },
+            target_folder_id: if let Self::Move { folder_id } = self { Some(folder_id) } else { None },
+        }
+    }
+
     /// The action name the app's `ThreadMutationRequest` uses.
     pub fn action(&self) -> &'static str {
         match self {
             Self::Archive => "archive",
             Self::Unarchive => "unarchive",
+            Self::MoveToInbox => "moveToInbox",
             Self::Trash => "trash",
             Self::Restore => "restore",
             Self::Spam => "spam",
