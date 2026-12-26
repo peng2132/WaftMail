@@ -91,11 +91,15 @@ pub struct MutationOpPayload {
     pub provider_msg_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
-    /// Message-IDs of mail being restored or taken back out of the archive. An IMAP server
-    /// gives mail a new number when it moves; until the next sync has read it in the Trash or
-    /// the archive, this is how it is found there.
+    /// Message-IDs of mail being restored. An IMAP server gives mail a new number when it
+    /// moves; until the next sync has read it in the Trash, this is how it is found there.
+    /// (Operations queued by earlier versions also name mail to take out of the archive.)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rfc_message_ids: Vec<String>,
+    /// Mail whose last move no sync has read yet, listed under the number it had before: where
+    /// it went (the role or the id of a folder) and its Message-ID, to find it there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moved: Vec<(String, String)>,
 }
 
 /// What discarding drafts did, with what is needed to take it back.
@@ -627,7 +631,7 @@ impl Database {
 
     /// Unread conversations in the inboxes of the user's own mailboxes (not the sample one),
     /// the same mail `has_unread_inbox` looks for.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android", test))]
     pub(crate) fn unread_inbox_count(&self) -> Result<u64, String> {
         let conn = self.quick.lock().map_err(|e| e.to_string())?;
         conn.query_row(
@@ -4495,7 +4499,8 @@ fn mutate_threads_in(
         &req.thread_ids
     };
     let mut lookup = conn.prepare_cached(&lookup).map_err(|e| e.to_string())?;
-    // Conversations to take out of the archive that are nowhere to be found any more.
+    let place = place_of(&req.action, req.target_folder_id.as_deref());
+    // Conversations to take back to the Inbox that are nowhere to be found any more.
     let mut lost = 0;
     for tid in thread_ids {
         let acc_info: Option<(String, bool)> = lookup
@@ -4507,11 +4512,11 @@ fn mutate_threads_in(
             .map_err(|e| e.to_string())?;
 
         let Some((account_id, local_only)) = acc_info else {
-            // An IMAP server that has moved the archived mail gives it a new number, and the
-            // conversation a new identifier with it; the note taken then leads to the mail.
-            if req.action == "unarchive" {
-                let ops = undo_sent_archive(conn, tid)?;
-                lost += usize::from(ops.is_empty());
+            // An IMAP server that has moved mail gives it a new number, and the conversation a
+            // new identifier with it; the note taken then leads to the mail.
+            if let Some(place) = place {
+                let ops = take_back(conn, tid, &req.action, place, now)?;
+                lost += usize::from(ops.is_empty() && req.action == "unarchive");
                 created_ops.extend(ops);
             }
             continue;
@@ -4523,7 +4528,7 @@ fn mutate_threads_in(
         }
 
         if !local_only && !matches!(req.action.as_str(), "snooze" | "unsnooze") {
-            let payload = mutation_targets(
+            let mut payload = mutation_targets(
                 conn,
                 MutationOpPayload {
                     thread_id: tid.clone(),
@@ -4534,20 +4539,18 @@ fn mutate_threads_in(
                 },
                 spam,
             )?;
-            let canceled = req.action == "unarchive" && cancel_unsent_inbox_archive(conn, &account_id, &payload, spam)?;
-            if req.action == "unarchive" && !canceled {
-                let ops = undo_sent_archive(conn, tid)?;
-                if !ops.is_empty() {
-                    created_ops.extend(ops);
-                    continue;
+            if req.action == "unarchive" && cancel_unsent_inbox_archive(conn, &account_id, &payload, spam)? {
+                forget_moves(conn, tid)?;
+            } else {
+                if let Some(place) = place {
+                    let ops = take_back(conn, tid, &req.action, place, now)?;
+                    if !ops.is_empty() {
+                        created_ops.extend(ops);
+                        continue;
+                    }
+                    payload.moved = moves_not_read_yet(conn, tid)?;
+                    note_moves(conn, tid, spam, place, now)?;
                 }
-            }
-            if req.action == "archive" {
-                remember_archive_origins(conn, tid, spam, now)?;
-            } else if canceled || matches!(req.action.as_str(), "unarchive" | "trash" | "spam" | "notSpam" | "move") {
-                forget_archive_origins(conn, tid)?;
-            }
-            if !canceled {
                 created_ops.push(queue_mutation(conn, &account_id, payload)?);
             }
         }
@@ -4674,113 +4677,172 @@ fn mutate_threads_in(
     Ok(created_ops)
 }
 
-/// Notes where the messages of an IMAP conversation are before they go to the archive, for
-/// [`undo_sent_archive`]. Gmail and Outlook keep their identifiers when mail moves.
-fn remember_archive_origins(conn: &Connection, thread_id: &str, spam: Option<bool>, now: i64) -> Result<(), String> {
+/// Where an action takes a conversation: the role of one of the mailbox's own folders, or the id
+/// of a folder of the user's. `None` for an action that leaves it where it is.
+fn place_of<'a>(action: &'a str, target: Option<&'a str>) -> Option<&'a str> {
+    match action {
+        "archive" | "trash" | "spam" => Some(action),
+        "unarchive" | "notSpam" => Some("inbox"),
+        "move" => target,
+        _ => None,
+    }
+}
+
+/// Notes (at `?1`) that IMAP messages are on their way to `?2`, for [`take_back`] and
+/// [`moves_not_read_yet`]: from the folder they are listed in, or from `?3`. Gmail and Outlook
+/// keep their identifiers when mail moves. The condition says which messages.
+const NOTE_MOVES: &str = "INSERT OR REPLACE INTO archive_origins
+        (thread_id, folder_id, remote_uid, uid_validity, account_id, rfc_message_id, archived_at, moved_to, came_from)
+     SELECT m.thread_id, m.folder_id, m.remote_uid, m.uid_validity, m.account_id, m.rfc_message_id, ?1, ?2, ?3
+     FROM messages m JOIN folders f ON f.id=m.folder_id JOIN accounts a ON a.id=m.account_id
+     WHERE f.is_present IS NOT 0
+       AND m.remote_uid IS NOT NULL AND COALESCE(m.uid_validity,0)>0 AND trim(m.rfc_message_id)<>''
+       AND NOT (a.provider IN ('gmail','outlook') AND a.auth_method='oauth')";
+
+/// Notes where the messages of a conversation are before they go to `place`. Those that are
+/// there already stay.
+fn note_moves(conn: &Connection, thread_id: &str, spam: Option<bool>, place: &str, now: i64) -> Result<(), String> {
     const KEPT_FOR: i64 = 24 * 3_600_000;
-    forget_archive_origins(conn, thread_id)?;
+    forget_moves(conn, thread_id)?;
     conn.prepare_cached("DELETE FROM archive_origins WHERE archived_at < ?1")
         .and_then(|mut stmt| stmt.execute([now - KEPT_FOR]))
         .map_err(|e| e.to_string())?;
-    conn.prepare_cached(
-        "INSERT OR REPLACE INTO archive_origins
-            (thread_id, folder_id, remote_uid, uid_validity, account_id, rfc_message_id, archived_at)
-         SELECT m.thread_id, m.folder_id, m.remote_uid, m.uid_validity, m.account_id, m.rfc_message_id, ?3
-         FROM messages m JOIN folders f ON f.id=m.folder_id JOIN accounts a ON a.id=m.account_id
-         WHERE m.thread_id=?1 AND (?2 IS NULL OR m.is_spam=?2) AND f.role<>'archive' AND f.is_present IS NOT 0
-           AND m.remote_uid IS NOT NULL AND COALESCE(m.uid_validity,0)>0 AND trim(m.rfc_message_id)<>''
-           AND NOT (a.provider IN ('gmail','outlook') AND a.auth_method='oauth')",
-    )
-    .and_then(|mut stmt| stmt.execute(params![thread_id, spam, now]))
+    conn.prepare_cached(&format!(
+        "{NOTE_MOVES} AND m.thread_id=?4 AND (?5 IS NULL OR m.is_spam=?5) AND f.role<>?2 AND f.id<>?2"
+    ))
+    .and_then(|mut stmt| stmt.execute(params![now, place, None::<String>, thread_id, spam]))
     .map(|_| ())
     .map_err(|e| e.to_string())
 }
 
-fn forget_archive_origins(conn: &Connection, thread_id: &str) -> Result<(), String> {
+/// The same for one stored message. `from` is the place it leaves, if its row names another.
+fn note_move(conn: &Connection, message_id: &str, from: Option<&str>, place: &str, now: i64) -> Result<(), String> {
+    conn.prepare_cached(&format!("{NOTE_MOVES} AND m.id=?4"))
+        .and_then(|mut stmt| stmt.execute(params![now, place, from, message_id]))
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+fn forget_moves(conn: &Connection, thread_id: &str) -> Result<(), String> {
     conn.prepare_cached("DELETE FROM archive_origins WHERE thread_id=?1")
         .and_then(|mut stmt| stmt.execute([thread_id]))
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
 
-/// Takes a conversation back out of the archive once its move is on the way to the server or
-/// done: every message to the folder it was in. Mail the last sync has read in the archive is
-/// moved by its number there. For the rest the server is asked by Message-ID, since its number
-/// in the archive is not known here yet. Nothing is queued without a note from the archiving.
-fn undo_sent_archive(conn: &Connection, thread_id: &str) -> Result<Vec<PendingOp>, String> {
+/// The messages of a conversation that are still listed where they were before their last move:
+/// where each went, and its Message-ID. Without this, a second action in the seconds before the
+/// next sync would name numbers the server no longer uses, and do nothing.
+fn moves_not_read_yet(conn: &Connection, thread_id: &str) -> Result<Vec<(String, String)>, String> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT o.moved_to, o.rfc_message_id FROM archive_origins o
+         JOIN messages m ON m.thread_id=o.thread_id AND m.folder_id=o.folder_id
+           AND m.remote_uid=o.remote_uid AND m.uid_validity=o.uid_validity
+         WHERE o.thread_id=?1 ORDER BY o.folder_id, o.remote_uid",
+    ).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([thread_id], |row| Ok((row.get(0)?, row.get(1)?))).map_err(|e| e.to_string())?;
+    rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
+}
+
+/// Takes a conversation back to where it was before its last move, once that move is on the way
+/// to the server or done: every message to the folder it was in. Mail the last sync has read in
+/// its new place is moved by its number there. For the rest the server is asked by Message-ID,
+/// since its number there is not known here yet. Nothing is queued without a note of that move,
+/// or when the action leads somewhere else.
+fn take_back(conn: &Connection, thread_id: &str, action: &str, place: &str, now: i64) -> Result<Vec<PendingOp>, String> {
     struct Origin {
         account: String,
+        /// The folder it goes back to.
         folder: String,
         remote_name: String,
-        in_inbox: bool,
+        role: String,
+        /// Where it was listed then, and under which number.
+        listed_in: String,
         uid: i64,
         epoch: i64,
         message_id: String,
+        moved_to: String,
     }
+    /// A message as it is stored now.
+    struct Stored {
+        id: String,
+        thread: String,
+        remote_name: String,
+        uid: i64,
+        epoch: i64,
+    }
+    let stored = |row: &rusqlite::Row<'_>| {
+        Ok(Stored { id: row.get(0)?, thread: row.get(1)?, remote_name: row.get(2)?, uid: row.get(3)?, epoch: row.get(4)? })
+    };
     let origins: Vec<Origin> = {
         let mut stmt = conn.prepare_cached(
-            "SELECT o.account_id, o.folder_id, f.remote_name, f.role='inbox', o.remote_uid, o.uid_validity, o.rfc_message_id
-             FROM archive_origins o JOIN folders f ON f.id=o.folder_id AND f.account_id=o.account_id
+            "SELECT o.account_id, f.id, f.remote_name, f.role, listed.remote_name, o.remote_uid, o.uid_validity,
+                    o.rfc_message_id, o.moved_to
+             FROM archive_origins o
+             JOIN folders listed ON listed.id=o.folder_id AND listed.account_id=o.account_id
+             JOIN folders f ON f.id=COALESCE(
+                 (SELECT id FROM folders WHERE account_id=o.account_id AND (id=o.came_from OR role=o.came_from)
+                    AND is_present IS NOT 0 ORDER BY id LIMIT 1),
+                 o.folder_id)
              WHERE o.thread_id=?1 AND f.is_present IS NOT 0
-             ORDER BY f.role='inbox' DESC, o.folder_id, o.remote_uid",
+             ORDER BY f.role='inbox' DESC, f.id, o.remote_uid",
         ).map_err(|e| e.to_string())?;
         let rows = stmt.query_map([thread_id], |row| Ok(Origin {
-            account: row.get(0)?, folder: row.get(1)?, remote_name: row.get(2)?, in_inbox: row.get(3)?,
-            uid: row.get(4)?, epoch: row.get(5)?, message_id: row.get(6)?,
+            account: row.get(0)?, folder: row.get(1)?, remote_name: row.get(2)?, role: row.get(3)?,
+            listed_in: row.get(4)?, uid: row.get(5)?, epoch: row.get(6)?, message_id: row.get(7)?, moved_to: row.get(8)?,
         })).map_err(|e| e.to_string())?;
         rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())?
     };
+    // Out of the archive and out of Spam always means back, whichever folder the mail was in.
+    if !origins.iter().any(|origin| {
+        origin.role == place || origin.folder == place
+            || matches!((action, origin.moved_to.as_str()), ("unarchive", "archive") | ("notSpam", "spam"))
+    }) {
+        return Ok(Vec::new());
+    }
 
     // One operation per folder the mail goes back to, the Inbox first.
-    let mut ops: Vec<(String, MutationOpPayload)> = Vec::new();
+    let mut ops: Vec<(&str, MutationOpPayload)> = Vec::new();
     let mut threads = BTreeSet::new();
-    let mut taken: Vec<String> = Vec::new();
+    // The rows that go back, and the place each leaves, if its row names another.
+    let mut returned: Vec<(String, &Origin, Option<&str>)> = Vec::new();
     for origin in &origins {
+        let free = |row: &Stored| !returned.iter().any(|(id, ..)| *id == row.id);
         // Still listed where it was, or read there again under another number.
-        let mut here: Option<(String, String, i64, i64)> = None;
-        {
+        let here: Vec<Stored> = {
             let mut stmt = conn.prepare_cached(
-                "SELECT id, thread_id, remote_uid, uid_validity FROM messages
+                "SELECT id, thread_id, ?6, remote_uid, uid_validity FROM messages
                  WHERE account_id=?1 AND folder_id=?2 AND rfc_message_id=?3
                    AND remote_uid IS NOT NULL AND COALESCE(uid_validity,0)>0
                  ORDER BY remote_uid=?4 AND uid_validity=?5 DESC, remote_uid DESC",
             ).map_err(|e| e.to_string())?;
-            let rows = stmt.query_map(params![origin.account, origin.folder, origin.message_id, origin.uid, origin.epoch], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            }).map_err(|e| e.to_string())?;
-            for row in rows {
-                let row: (String, String, i64, i64) = row.map_err(|e| e.to_string())?;
-                if !taken.contains(&row.0) {
-                    here = Some(row);
-                    break;
-                }
-            }
-        }
-        let mut archived: Option<(String, String, String, i64, i64)> = None;
+            let rows = stmt.query_map(
+                params![origin.account, origin.folder, origin.message_id, origin.uid, origin.epoch, origin.remote_name], stored,
+            ).map_err(|e| e.to_string())?;
+            rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())?
+        };
+        let here = here.into_iter().find(free);
+        // Or read where it went.
+        let mut there = None;
         if here.is_none() {
             let mut stmt = conn.prepare_cached(
                 "SELECT m.id, m.thread_id, f.remote_name, m.remote_uid, m.uid_validity
                  FROM messages m JOIN folders f ON f.id=m.folder_id
-                 WHERE m.account_id=?1 AND m.rfc_message_id=?2 AND f.role='archive' AND f.is_present IS NOT 0
-                   AND m.remote_uid IS NOT NULL AND COALESCE(m.uid_validity,0)>0 AND m.is_trash=0 AND m.is_spam=0
+                 WHERE m.account_id=?1 AND m.rfc_message_id=?2 AND (f.role=?3 OR f.id=?3) AND f.is_present IS NOT 0
+                   AND m.remote_uid IS NOT NULL AND COALESCE(m.uid_validity,0)>0
+                   AND m.is_trash=(f.role='trash') AND m.is_spam=(f.role='spam')
                  ORDER BY m.remote_uid DESC",
             ).map_err(|e| e.to_string())?;
-            let rows = stmt.query_map(params![origin.account, origin.message_id], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
-            }).map_err(|e| e.to_string())?;
-            for row in rows {
-                let row: (String, String, String, i64, i64) = row.map_err(|e| e.to_string())?;
-                if !taken.contains(&row.0) {
-                    archived = Some(row);
-                    break;
-                }
-            }
+            let rows = stmt.query_map(params![origin.account, origin.message_id, origin.moved_to], stored)
+                .map_err(|e| e.to_string())?;
+            let rows: Vec<Stored> = rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())?;
+            there = rows.into_iter().find(free);
         }
         let position = match ops.iter().position(|(folder, _)| *folder == origin.folder) {
             Some(position) => position,
             None => {
-                ops.push((origin.folder.clone(), MutationOpPayload {
-                    // The archive's own slot, so that this waits for a move still under way.
+                ops.push((&origin.folder, MutationOpPayload {
+                    // The slot of the move, so that this waits for one still under way.
                     thread_id: thread_id.to_owned(),
                     action: "unarchive".into(),
                     target_folder_id: Some(origin.folder.clone()),
@@ -4790,34 +4852,48 @@ fn undo_sent_archive(conn: &Connection, thread_id: &str) -> Result<Vec<PendingOp
             }
         };
         let payload = &mut ops[position].1;
-        if let Some((_, _, folder, uid, epoch)) = &archived {
-            payload.uid_validities.insert(folder.clone(), *epoch);
-            payload.remote_uids.push((folder.clone(), *uid));
-        } else {
-            let (uid, epoch) = here.as_ref().map_or((origin.uid, origin.epoch), |(_, _, uid, epoch)| (*uid, *epoch));
-            payload.uid_validities.insert(origin.remote_name.clone(), epoch);
-            payload.remote_uids.push((origin.remote_name.clone(), uid));
-            payload.rfc_message_ids.push(origin.message_id.clone());
+        let (remote_name, uid, epoch) = match here.as_ref().or(there.as_ref()) {
+            Some(row) => (row.remote_name.clone(), row.uid, row.epoch),
+            None => (origin.listed_in.clone(), origin.uid, origin.epoch),
+        };
+        // Its number where it went is only known once that folder was read after the move.
+        if there.is_none() || (&remote_name, uid, epoch) == (&origin.listed_in, origin.uid, origin.epoch) {
+            payload.moved.push((origin.moved_to.clone(), origin.message_id.clone()));
         }
-        if let Some((id, thread)) = here.map(|(id, thread, ..)| (id, thread)).or(archived.map(|(id, thread, ..)| (id, thread))) {
-            conn.execute("UPDATE messages SET in_inbox=?2 WHERE id=?1", params![id, origin.in_inbox])
-                .map_err(|e| e.to_string())?;
-            taken.push(id);
-            threads.insert((thread, origin.in_inbox));
+        payload.uid_validities.insert(remote_name.clone(), epoch);
+        payload.remote_uids.push((remote_name, uid));
+        let from = here.is_some().then_some(origin.moved_to.as_str());
+        if let Some(row) = here.or(there) {
+            conn.execute(
+                "UPDATE messages SET in_inbox=?2, is_trash=?3, is_spam=?4 WHERE id=?1",
+                params![row.id, origin.role == "inbox", origin.role == "trash", origin.role == "spam"],
+            ).map_err(|e| e.to_string())?;
+            threads.insert(row.thread);
+            returned.push((row.id, origin, from));
         }
     }
     let mut created = Vec::with_capacity(ops.len());
     for (_, payload) in ops {
         created.push(queue_mutation(conn, &origins[0].account, payload)?);
     }
-    for (thread, in_inbox) in threads {
-        if in_inbox {
-            conn.execute("UPDATE threads SET in_inbox=1, is_archived=0 WHERE id=?1", [&thread])
-                .map_err(|e| e.to_string())?;
-        }
+    for thread in threads {
         recompute_thread_aggregates(conn, &thread, &[])?;
+        // Until the next sync has read the mail in its old place, its rows may still name the
+        // folder it went to. The conversation is listed in the old place right away.
+        let last: Option<String> = conn.query_row(
+            "SELECT id FROM messages WHERE thread_id=?1 ORDER BY date DESC, rowid DESC LIMIT 1", [&thread], |row| row.get(0),
+        ).optional().map_err(|e| e.to_string())?;
+        if let Some((_, origin, _)) = returned.iter().find(|(id, ..)| Some(id) == last.as_ref()) {
+            conn.execute(
+                "UPDATE threads SET folder_id=?2, is_archived=(in_inbox=0 AND ?3) WHERE id=?1",
+                params![thread, origin.folder, origin.role == "archive"],
+            ).map_err(|e| e.to_string())?;
+        }
     }
-    forget_archive_origins(conn, thread_id)?;
+    forget_moves(conn, thread_id)?;
+    for (id, origin, from) in &returned {
+        note_move(conn, id, *from, &origin.folder, now)?;
+    }
     Ok(created)
 }
 
@@ -4905,6 +4981,7 @@ fn restore_from_trash(
     if trashed.is_empty() {
         return Ok(Vec::new());
     }
+    let now = Utc::now().timestamp_millis();
     let role_folder = |role: &str| -> Result<Option<String>, String> {
         conn.query_row(
             "SELECT id FROM folders WHERE account_id=?1 AND role=?2 AND is_present IS NOT 0
@@ -4981,6 +5058,9 @@ fn restore_from_trash(
                 },
                 ids,
             )?);
+            for id in ids {
+                note_move(conn, id, None, target.as_deref().unwrap_or("inbox"), now)?;
+            }
         }
     }
     recompute_thread_aggregates(conn, thread_id, &[])?;

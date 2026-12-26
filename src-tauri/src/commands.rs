@@ -589,6 +589,14 @@ pub fn update_folder_meta(
 }
 
 #[tauri::command]
+pub async fn create_folder(
+    app: AppHandle, state: State<'_, AppState>, account_id: String, name: String,
+) -> Result<String, String> {
+    let tracked = state.db.track_sync_changes(&account_id);
+    change_folders(&app, &tracked, &account_id, crate::mail::folders::create_label(&tracked, &account_id, &name)).await
+}
+
+#[tauri::command]
 pub async fn rename_folder(
     app: AppHandle, state: State<'_, AppState>, folder_id: String, name: String,
 ) -> Result<(), String> {
@@ -605,19 +613,25 @@ pub async fn delete_folder(
 async fn edit_folder(
     app: &AppHandle, db: &Database, folder_id: &str, name: Option<&str>,
 ) -> Result<(), String> {
-    let _activity = crate::desktop_update::begin_activity()?;
     let account = db.label_target(folder_id)?.account_id;
-    let _lock = sync::account_lock(&account).await;
     let tracked = db.track_sync_changes(&account);
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(90),
-        crate::mail::folders::edit_label(&tracked, folder_id, name),
-    ).await.unwrap_or_else(|_| Err("邮箱服务器响应超时，请刷新后确认标签状态".into()));
-    sync::emit_data_changes(app, &tracked);
+    change_folders(app, &tracked, &account, crate::mail::folders::edit_label(&tracked, folder_id, name)).await
+}
+
+/// Runs a change to an account's folders, announces what `db` recorded of it, and syncs.
+async fn change_folders<T>(
+    app: &AppHandle, db: &Database, account: &str, change: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let _activity = crate::desktop_update::begin_activity()?;
+    let _lock = sync::account_lock(account).await;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(90), change)
+        .await.unwrap_or_else(|_| Err("邮箱服务器响应超时，请刷新后确认标签状态".into()));
+    sync::emit_data_changes(app, db);
     if result.is_ok() {
         let app = app.clone();
-        let db = db.clone();
+        let account = account.to_owned();
         tauri::async_runtime::spawn(async move {
+            let db = app.state::<AppState>().db.clone();
             let _ = sync::sync_account_now(&app, &db, &account).await;
         });
     }
