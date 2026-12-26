@@ -159,7 +159,7 @@ impl WaftApp {
                     .min_w_0()
                     .flex_1()
                     .child(div().text_size(px(13.)).line_height(px(17.875)).font_weight(FontWeight::MEDIUM).text_color(t.ink).child(lang.t("用 iCloud 同步")))
-                    .children(note(state, chrono::Utc::now().timestamp_millis(), lang).map(|note| text(t, note).mt(px(2.))))
+                    .children(note(state, chrono::Utc::now().timestamp_millis(), lang).map(|note| text(t, note).mt(px(2.)).text_color(t.ink_3)))
                     .when(!still, |d| d.on_click(cx.listener(|app, _, window, cx| app.icloud_switch(window, cx)))),
             )
             .child(
