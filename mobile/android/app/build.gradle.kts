@@ -80,8 +80,9 @@ android {
     }
 
     packaging {
-        // Loaded straight from the package, without a second copy on the phone.
-        jniLibs.useLegacyPackaging = false
+        // The mail code is three quarters of the package. Compressed, the download from the website is 14 MB instead of
+        // 23.5, and well below the 25 MiB that Cloudflare takes; the phone unpacks it once, when it installs the app.
+        jniLibs.useLegacyPackaging = true
         resources.excludes += listOf("/META-INF/{AL2.0,LGPL2.1}", "/META-INF/*.version", "/kotlin/**", "DebugProbesKt.bin", "/META-INF/*.kotlin_module")
     }
 
