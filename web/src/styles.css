@@ -1058,6 +1058,114 @@ html:lang(en) .tries b {
   }
 }
 
+/* At a computer: pointing at the button for a phone app brings up the code to scan. */
+.by-phone {
+  position: relative;
+  display: grid;
+}
+
+.scan {
+  --away: 8px;
+  position: absolute;
+  z-index: 5;
+  bottom: calc(100% + 13px);
+  left: 50%;
+  display: grid;
+  justify-items: center;
+  width: 188px;
+  padding: 20px 14px 14px;
+  border-radius: 18px;
+  background: #fff;
+  box-shadow: 0 18px 48px rgba(0, 8, 60, 0.36);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  line-height: 1.4;
+  white-space: nowrap;
+  opacity: 0;
+  visibility: hidden;
+  translate: -50% var(--away);
+  transition:
+    opacity 0.16s ease,
+    translate 0.32s var(--ease),
+    visibility 0s 0.16s;
+}
+
+/* It may reach over whatever comes next on the page. */
+:is(main, .reveal):has(.by-phone:hover, .by-phone :focus-visible) {
+  position: relative;
+  z-index: 2;
+}
+
+.by-phone:is(:hover, :has(:focus-visible)) .scan {
+  opacity: 1;
+  visibility: visible;
+  translate: -50% 0;
+  transition-delay: 0s;
+}
+
+/* Its tip, and the way there for the pointer. */
+.scan::before,
+.scan::after {
+  content: "";
+  position: absolute;
+  top: 100%;
+}
+
+.scan::before {
+  width: 14px;
+  height: 14px;
+  margin-top: -8px;
+  border-radius: 0 0 3px;
+  background: #fff;
+  rotate: 45deg;
+}
+
+.scan::after {
+  width: 100%;
+  height: 14px;
+}
+
+.scan-code {
+  width: 148px;
+  aspect-ratio: 1;
+  background: url("/qr-app.svg") center / 100% 100% no-repeat;
+}
+
+.scan b {
+  margin-top: 14px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.scan a {
+  padding: 5px 8px;
+  color: var(--ink-2);
+  font-size: 12.5px;
+  text-decoration: none;
+}
+
+.scan a:hover {
+  color: var(--brand);
+}
+
+/* No room above the button. */
+.below .scan {
+  --away: -8px;
+  top: calc(100% + 13px);
+  bottom: auto;
+}
+
+.below .scan::before,
+.below .scan::after {
+  top: auto;
+  bottom: 100%;
+}
+
+.below .scan::before {
+  margin-bottom: -8px;
+  border-radius: 3px 0 0;
+}
+
 /* Read on the phone itself there is nothing to scan. */
 @media (hover: none) {
   .ticket {
@@ -1279,7 +1387,7 @@ html.letter-out .nav {
   gap: 10px;
 }
 
-.gets .get:only-child {
+.gets > :only-child {
   grid-column: 2;
 }
 
@@ -1376,7 +1484,7 @@ html.letter-out .nav {
     transform: scale(0.96);
   }
 
-  .get:hover svg,
+  .gets > .get:hover svg,
   .letter-get:hover svg {
     transform: translateY(2px);
   }
@@ -2082,7 +2190,7 @@ html:lang(en) .letter-lines .letter-from {
     margin-top: 10px;
   }
 
-  .gets .get:only-child {
+  .gets > :only-child {
     grid-column: 1 / -1;
   }
 
@@ -2091,7 +2199,7 @@ html:lang(en) .letter-lines .letter-from {
     padding: 0 14px 0 16px;
   }
 
-  .get:not(:only-child) [data-size] {
+  .gets > .get:not(:only-child) [data-size] {
     display: none;
   }
 

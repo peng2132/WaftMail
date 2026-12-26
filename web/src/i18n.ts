@@ -53,6 +53,9 @@ const en: Record<string, string> = {
   "try.compose.d": "Say the gist, get a draft, make it yours.",
   "try.phish.t": "A word of warning",
   "try.phish.d": "Fake senders and bad links, pointed out.",
+  "scan.lead": "Scan with your phone",
+  "scan.file": "or get the .apk file",
+  "scan.store": "or open the App Store",
   "app.ios": "iPhone and iPad",
   "app.ios.needs": "iOS 26 or later",
   "app.review": "In review by Apple",
@@ -135,6 +138,9 @@ const zhExtra: Record<string, string> = {
   "letter.ps.app": "附：App 随信寄到。",
   "letter.ps.review": "附：iPhone 版正在等 Apple 审核。",
   "app.ios.note": "iPhone、iPad",
+  "scan.lead": "手机扫码下载",
+  "scan.file": "或下载 .apk 文件",
+  "scan.store": "或打开 App Store",
   "meta.title": "Waft · 让邮件轻一点",
 };
 

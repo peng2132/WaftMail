@@ -25,8 +25,8 @@ const MATCH: Record<AssetKey, RegExp> = {
   appimage: /_amd64\.AppImage$/i,
 };
 
-/** WeChat opens pages but downloads no apps. The page behind the QR code (/app/) shows the way out of it. */
-export const inWeChat = /MicroMessenger/i.test(navigator.userAgent);
+/** On a phone WeChat opens pages but downloads no apps. The page behind the QR code (/app/) shows the way out of it. */
+export const inWeChat = /Android.*MicroMessenger/i.test(navigator.userAgent);
 
 /**
  * Where the phone apps can be had. The iPhone app stays empty until Apple has approved it: then paste
@@ -120,6 +120,40 @@ function paintPhoneApps() {
   });
 }
 
+/**
+ * At a computer a phone app is for the phone in the visitor's other hand: pointing at the button brings up the
+ * QR code. A click puts nothing on the computer either; there is a line below the code for that.
+ */
+function offerScan() {
+  document.querySelectorAll<HTMLAnchorElement>("a[data-app][href]").forEach((a) => {
+    const here = a.dataset.app === "ios" ? "scan.store" : "scan.file";
+    const spot = document.createElement("span");
+    spot.className = "by-phone";
+    a.replaceWith(spot);
+    spot.append(a);
+    spot.insertAdjacentHTML(
+      "beforeend",
+      `<span class="scan">
+        <span class="scan-code" role="img" aria-label="${t("phone.qr")}" data-i18n-attr="aria-label:phone.qr"></span>
+        <b data-i18n="scan.lead">${t("scan.lead")}</b>
+        <a href="${a.getAttribute("href")}" data-i18n="${here}">${t(here)}</a>
+      </span>`,
+    );
+    a.querySelector("path")?.setAttribute("d", "M2.7 2.7h3.6v3.6H2.7zM9.7 2.7h3.6v3.6H9.7zM2.7 9.7h3.6v3.6H2.7zM9.7 9.7h.01M13.3 9.7v1.2M9.7 13.3h1.2M13.3 13.3h.01");
+    // Whoever uses the keyboard or a screen reader may not be able to scan, and still gets there directly.
+    a.addEventListener("click", (event) => event.detail && event.preventDefault());
+    const place = () => {
+      const { top, bottom } = a.getBoundingClientRect();
+      spot.classList.toggle("below", top < 270 && innerHeight - bottom > top);
+    };
+    spot.addEventListener("pointerenter", place);
+    spot.addEventListener("focusin", place);
+    spot.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") (document.activeElement as HTMLElement).blur();
+    });
+  });
+}
+
 export function initDownloads(os: Os) {
   // The visitor's own system comes first in the list.
   const mine = document.querySelector(`.platforms [data-os="${os}"]`);
@@ -132,6 +166,7 @@ export function initDownloads(os: Os) {
     postscript.textContent = t(postscript.dataset.i18n);
   }
   paintPhoneApps();
+  if (!isPhone(os) && window.matchMedia("(hover: hover) and (pointer: fine)").matches) offerScan();
   paintPrimary(os);
 
   const abort = new AbortController();
