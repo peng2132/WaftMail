@@ -5,7 +5,7 @@ name: Released client finds the public update
 # No release environment, signing keys, publishing rights or uploads of installers.
 on:
   push:
-    branches: [codex/gpui-post-release]
+    branches: [gpui-post-release]
     paths: [.github/post-release.json]
 
 permissions:
