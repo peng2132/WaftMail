@@ -504,6 +504,35 @@ fn mail_end_to_end_against_loopback_servers() {
     assert!(remote_drafts().is_empty());
     assert!(core.list_threads(&drafts).unwrap().is_empty());
 
+    // Confirm permanent discard before the first discard has even reached IMAP.
+    imap.state.lock().unwrap().folder_mut("Drafts").unwrap().add(
+        mail("quick-discard@example.test", USER, "erin@example.test", "Quick discard", "draft"), &[r"\Draft"],
+    );
+    block_on(core.sync_account(Some(&account.id))).unwrap();
+    let draft = core.list_threads(&drafts).unwrap().into_iter().find(|t| t.subject == "Quick discard").unwrap();
+    let id = core.get_thread_detail(&draft.id, false).unwrap().unwrap().messages[0].id.clone();
+    let discarded = core.discard_drafts(&[], Some(&id)).unwrap();
+    let items = core.trash_items(&discarded.trashed_threads, Some(&id)).unwrap();
+    assert_eq!(items.len(), 1);
+    block_on(core.purge_trash(items)).unwrap();
+    assert!(remote_drafts().is_empty());
+    assert!(imap.state.lock().unwrap().folder("Trash").unwrap().messages.iter()
+        .all(|m| !String::from_utf8_lossy(&m.raw).contains("quick-discard@example.test")));
+
+    // The list's Trash action holds the server move for undo. Confirm during that window.
+    imap.state.lock().unwrap().folder_mut("INBOX").unwrap().add(
+        mail("quick-trash@example.test", "erin@example.test", USER, "Quick trash", "ordinary"), &[],
+    );
+    block_on(core.sync_account(Some(&account.id))).unwrap();
+    let quick = core.list_threads(&inbox).unwrap().into_iter().find(|t| t.subject == "Quick trash").unwrap();
+    let ids = [quick.id];
+    let token = core.move_with_undo(&ids, ThreadChange::Trash, false).unwrap();
+    let items = core.trash_items(&ids, None).unwrap();
+    block_on(core.purge_trash(items)).unwrap();
+    assert!(!core.undo_moves(vec![token]).unwrap());
+    assert!(imap.state.lock().unwrap().folders.iter().flat_map(|f| &f.messages)
+        .all(|m| !String::from_utf8_lossy(&m.raw).contains("quick-trash@example.test")));
+
     // Read, star, archive and delete are pushed to the server.
     let flags_of = |subject: &str| {
         imap.state.lock().unwrap().folders.iter().flat_map(|f| f.messages.iter().map(move |m| (f.name.clone(), m.clone())))

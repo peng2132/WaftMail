@@ -618,6 +618,31 @@ pub fn schedule_follow_up(app: &AppHandle, db: &Database, account_id: &str, move
     });
 }
 
+/// Called while holding the account lock, which may have been busy finishing this very move.
+pub(crate) async fn prepare_purge_locked(
+    app: &AppHandle, db: &Database, selected: &crate::db::TrashItem,
+) -> Result<crate::db::TrashItem, String> {
+    let item = db.resolve_trash_item(selected)?;
+    if item.folder.is_some() {
+        return Ok(item);
+    }
+    let queued = db.release_trash_move(&item)?;
+    if item.uid.is_some() {
+        // IMAP assigns a new UID. A previous push may also have finished before FETCH.
+        sync_locked(app, db, &item.account).await?;
+        let fetched = db.resolve_trash_item(selected)?;
+        if fetched.folder.is_none() {
+            return Err(imap::MOVED_UID_PENDING.into());
+        }
+        return Ok(fetched);
+    }
+    if queued {
+        push_locked(app, db, &item.account).await?;
+        return db.resolve_trash_item(selected);
+    }
+    Ok(item)
+}
+
 /// Sends queued local changes to the server without reading the mailbox back.
 async fn push_locked(app: &AppHandle, db: &Database, account_id: &str) -> Result<(), String> {
     let Some(account) = db.get_account(account_id)? else {
@@ -917,7 +942,15 @@ pub(crate) async fn drain_pending_ops(
         // on this session before pulling the intermediate folder contents.
         drain_batch(db, account, secret, session, &mut moves, ops, &mut progress).await?;
     }
-    super::drafts::drain(db, account, secret, session).await
+    // A first upload can make an offline move actionable. Send it before pulling
+    // Drafts again, respecting the same slot ordering and undo deadlines.
+    if super::drafts::drain(db, account, secret, session).await? {
+        let ops = db.list_due_pending_ops(&account.id)?;
+        if !ops.is_empty() {
+            drain_batch(db, account, secret, session, &mut moves, ops, &mut progress).await?;
+        }
+    }
+    Ok(())
 }
 
 fn merge_flag_write(batch: &mut MutationOpPayload, next: MutationOpPayload) -> bool {

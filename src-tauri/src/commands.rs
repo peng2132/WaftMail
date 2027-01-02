@@ -928,8 +928,13 @@ pub fn undo_message_spam(app: AppHandle, state: State<'_, AppState>, message_id:
 #[tauri::command(async)]
 pub fn move_with_undo(
     app: AppHandle, state: State<'_, AppState>, req: ThreadMutationRequest, spam_scope: bool,
+    draft_scope: Option<bool>,
 ) -> Result<String, String> {
-    let token = state.db.move_with_undo(&req, spam_scope)?;
+    let token = if draft_scope == Some(true) {
+        state.db.move_with_undo_from(&req, spam_scope, true)?
+    } else {
+        state.db.move_with_undo(&req, spam_scope)?
+    };
     let _ = app.emit("waftmail://data-changed", ());
     let db = state.db.clone();
     let pending = token.clone();

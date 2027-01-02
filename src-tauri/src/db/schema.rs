@@ -158,6 +158,17 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         CREATE TEMP TABLE IF NOT EXISTS draft_quiet (
             message_id TEXT PRIMARY KEY, token TEXT NOT NULL
         );
+        -- The confirmation dialog can outlive the source UID of a move into Trash.
+        CREATE TEMP TABLE IF NOT EXISTS trash_confirmations (
+            message_id TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL
+        );
+        CREATE TEMP TRIGGER IF NOT EXISTS cancel_purge_on_restore AFTER UPDATE OF is_trash ON messages
+        WHEN OLD.is_trash AND NOT NEW.is_trash BEGIN
+            DELETE FROM trash_confirmations WHERE message_id=OLD.id;
+        END;
+        CREATE TEMP TRIGGER IF NOT EXISTS cancel_purge_on_delete AFTER DELETE ON messages BEGIN
+            DELETE FROM trash_confirmations WHERE message_id=OLD.id;
+        END;
         -- Survives local deletion while an APPEND/POST is in flight. Never stores a
         -- second copy of the body or attachments. A token identifies one revision.
         CREATE TABLE IF NOT EXISTS draft_uploads (
@@ -534,6 +545,14 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
 // message in the same conversation can legitimately keep it in both lists.
 fn repair_folder_flags(conn: &Connection) -> rusqlite::Result<()> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    // A filed message can still be editable. IMAP's Draft flag alone cannot tell us
+    // whether the user moved it or it was first discovered in a custom folder.
+    if !tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='filed_draft')",
+        [], |r| r.get::<_, bool>(0),
+    )? {
+        tx.execute_batch("ALTER TABLE messages ADD COLUMN filed_draft INTEGER NOT NULL DEFAULT 0;")?;
+    }
     // Older versions could leave trashed messages hidden from both views.
     if tx.execute(
         "INSERT OR IGNORE INTO kv_settings(key,value_json) VALUES('trash_spam_repaired_v1','1')", []
@@ -547,11 +566,28 @@ fn repair_folder_flags(conn: &Connection) -> rusqlite::Result<()> {
         "INSERT OR IGNORE INTO kv_settings(key,value_json) VALUES('draft_inbox_repaired_v1','1')", []
     )? != 0 {
         tx.execute_batch(
-            "UPDATE messages SET in_inbox=0 WHERE is_draft=1 AND in_inbox=1;
+            "UPDATE messages SET in_inbox=0 WHERE is_draft=1 AND in_inbox=1 AND filed_draft=0;
              UPDATE threads SET in_inbox=0 WHERE is_draft=1 AND in_inbox=1
                AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.thread_id=threads.id
                    AND m.in_inbox=1 AND m.is_spam=0 AND m.is_trash=0);",
         )?;
+    }
+    // Graph identifies the actual folder independently of isDraft, including on old rows.
+    if tx.execute(
+        "INSERT OR IGNORE INTO kv_settings(key,value_json) VALUES('filed_graph_drafts_v2','1')", []
+    )? != 0 {
+        let mut update = tx.prepare(
+            "UPDATE messages SET filed_draft=1, in_inbox=folder_id IN (SELECT id FROM folders WHERE role='inbox')
+             WHERE is_draft=1 AND is_trash=0 AND is_spam=0 AND remote_uid IS NULL
+               AND account_id IN (SELECT id FROM accounts WHERE provider='outlook' AND auth_method='oauth')
+               AND folder_id IN (SELECT id FROM folders WHERE role IN ('inbox','label','archive'))
+             RETURNING thread_id",
+        )?;
+        let threads = update.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        for thread in threads {
+            super::recompute_thread_aggregates(&tx, &thread, &[])
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
+        }
     }
     tx.commit()
 }
