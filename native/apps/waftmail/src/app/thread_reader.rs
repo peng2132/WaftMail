@@ -1224,7 +1224,7 @@ impl WaftApp {
             .mb(px(14.))
             .border_b_w(1.)
             .border_color(t.border)
-            .child(avatar(t, sender_label(msg), &msg.from.email, 36., 13.5).mt(px(2.)))
+            .child(avatar(t, sender_label(msg), &msg.from.email, 36., 13.5, self.message_picture(msg, 36., cx)).mt(px(2.)))
             .child(
                 div()
                     .flex_1()
@@ -1296,7 +1296,7 @@ impl WaftApp {
             .py(px(12.))
             .on_click(cx.listener(move |app, _, window, cx| app.toggle_card(ix, window, cx)))
             .child(
-                avatar(t, sender_label(msg), &msg.from.email, 28., 11.5)
+                avatar(t, sender_label(msg), &msg.from.email, 28., 11.5, self.message_picture(msg, 28., cx))
                     .mt(px(2.))
                     .shadow(shadows(&[Shadow(0., 0., 0., 0.5, gpui::Rgba { r: 0., g: 0., b: 0., a: 0.08 }, true)])),
             )

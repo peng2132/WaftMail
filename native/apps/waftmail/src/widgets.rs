@@ -101,8 +101,8 @@ pub fn seg_divider(t: &Theme) -> Div {
     div().w(px(0.5)).h(px(15.)).flex_none().bg(Theme::alpha(t.border_strong, 0.65))
 }
 
-/// The monogram avatar (`getAvatarStyle`): a tinted circle with the first letter of the name.
-pub fn avatar(t: &Theme, name: &str, email: &str, size: f32, font: f32) -> Div {
+/// Sender portrait or site icon, with the original tinted monogram as the fallback.
+pub fn avatar(t: &Theme, name: &str, email: &str, size: f32, font: f32, picture: Option<gpui::Img>) -> Div {
     let seed = if email.is_empty() { name } else { email };
     let (bg, fg) = avatar_tone(seed, t.dark);
     let letter: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "?".into());
@@ -119,7 +119,10 @@ pub fn avatar(t: &Theme, name: &str, email: &str, size: f32, font: f32) -> Div {
         .line_height(px(font * 1.5))
         .font_weight(FontWeight::SEMIBOLD)
         .shadow(shadows(&[crate::theme::Shadow(0., 0., 0., 0.5, gpui::Rgba { r: 0., g: 0., b: 0., a: if size >= 36. { 0.08 } else { 0.06 } }, true)]))
-        .child(letter)
+        .map(|d| match picture {
+            Some(image) => d.bg(gpui::rgb(0xffffff)).child(image),
+            None => d.child(letter),
+        })
 }
 
 /// The widest of `labels` on one line, as a whole number of pixels: text widths have fractions,

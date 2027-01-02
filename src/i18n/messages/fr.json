@@ -570,6 +570,8 @@
   "回复后自动归档会话": "Archiver les conversations après réponse",
   "发送回复后将当前会话移出收件箱，保持收件箱清空": "Retirer la conversation de la boîte de réception après l’envoi d’une réponse.",
   "移至废纸篓前显示确认": "Confirmer avant la mise à la corbeille",
+  "显示发件人头像": "Afficher les avatars des expéditeurs",
+  "先向 Google 查询主域名的网站图标。图标不可用时，用发件地址的 SHA-256 哈希查询 Gravatar。仍无头像则显示首字母。头像在本机缓存 30 天。阻止远程图片时不查询。": "Waft demande l’icône du site à Google avec le domaine de base. À défaut, Waft envoie à Gravatar le hachage SHA-256 de l’adresse de l’expéditeur. Sans avatar, les initiales s’affichent. Les images sont conservées 30 jours sur cet appareil. Bloquer les images distantes empêche les deux recherches.",
   "阻止远程图片": "Bloquer les images distantes",
   "阻止跟踪器": "Bloquer les traceurs",
   "打开邮件时自动获取 AI 复核意见": "Analyser les messages avec l’IA à l’ouverture",

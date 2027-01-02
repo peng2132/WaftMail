@@ -115,6 +115,8 @@ pub mod sample;
 #[cfg(feature = "sample-mail")]
 pub mod sample_mail;
 mod service;
+mod sender_avatar;
+pub use sender_avatar::SenderAvatar;
 // The reader's attachment, export and unsubscribe actions (reader_files.rs).
 mod reader_files;
 pub use reader_files::{attachment_open_warning, message_eml, unsubscribe_way, FileOpener, SavedFile, UnsubscribeOutcome, UnsubscribeWay};

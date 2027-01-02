@@ -896,6 +896,10 @@ impl WaftApp {
         let t = self.theme();
         let lang = self.lang;
         let reply = view.and_then(|v| reply_card(v).map(|ix| (ix, &v.cards[ix])));
+        let picture = match reply {
+            Some((_, card)) => self.message_picture(&card.msg, 32., cx),
+            None => self.thread_picture(thread, 32., cx),
+        };
         let (name, email) = match reply {
             Some((_, c)) => (c.msg.from.name.clone(), c.msg.from.email.clone()),
             None if thread.sender_name.is_empty() && thread.sender_email.is_empty() => (lang.t("未知发件人"), String::new()),
@@ -914,7 +918,7 @@ impl WaftApp {
                         .items_center()
                         .gap(px(12.))
                         .min_w_0()
-                        .child(avatar(t, &name, &email, 32., 12.5))
+                        .child(avatar(t, &name, &email, 32., 12.5, picture))
                         .child(
                             div()
                                 .min_w_0()

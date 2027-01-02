@@ -157,6 +157,16 @@ pub(crate) struct Calls {
 }
 
 impl SecurityState {
+    /// A check completed in this window can be newer than the stored message.
+    pub(super) fn sender_risk<'a>(&'a self, msg: &'a MessageDetail) -> Option<&'a str> {
+        let analysis = match self.cards.get(&msg.id) {
+            Some(card) if card.loading => return None,
+            Some(card) => card.analysis.as_ref(),
+            None => msg.security_analysis.as_ref(),
+        };
+        analysis.map(|a| a.risk_level.as_str())
+    }
+
     /// `forgetAccounts`: the sender checks of removed mailboxes go.
     pub(crate) fn forget_accounts(&mut self, ids: &[String]) {
         self.checks.retain(|_, checks| !ids.contains(&checks.account_id));
