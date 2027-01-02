@@ -202,11 +202,10 @@ fn review_reason(conn: &Connection, account: &str, reason: String, retryable: bo
 #[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscardedDrafts {
-    /// Drafts written in Waft, now deleted. Saving one again brings it back as it was.
+    /// Legacy undo fields retained for existing clients.
     pub requests: Vec<ComposeRequest>,
-    /// Drafts kept on the mail server, moved to its Trash on their own.
     pub trashed_messages: Vec<String>,
-    /// Conversations that held nothing but drafts, moved to the Trash whole.
+    /// Draft-only conversations, including replies separated from their original mail.
     pub trashed_threads: Vec<String>,
     #[serde(skip)]
     pub ops: Vec<PendingOp>,
@@ -1924,7 +1923,10 @@ impl Database {
         let arrival = (previous.is_none() && gmail_thread.is_none() && input.in_inbox
             && input.is_unread && !input.is_spam && !input.is_trash && !input.is_sent && !input.is_draft)
             .then(|| (input.date, message_id.clone()));
-        let thread_id = match moved.as_ref().map(|(_, thread)| thread.clone()).or(gmail_thread) {
+        // References and the provider conversation ID still point at the received mail.
+        // A refresh of the trashed reply must keep its independent Trash row.
+        let discarded = previous.as_ref().filter(|(_, thread)| thread.starts_with("discarded-reply:"));
+        let thread_id = match moved.as_ref().or(discarded).map(|(_, thread)| thread.clone()).or(gmail_thread) {
             Some(thread) => thread,
             None => resolve_thread_id(
                 conn,
@@ -2840,6 +2842,7 @@ impl Database {
             "UPDATE imap_folder_moves SET source_gone=1 WHERE message_id=(
                 SELECT id FROM messages WHERE folder_id=?1 AND uid_validity=?2 AND remote_uid=?3)
              AND (target_uid>0 OR EXISTS(SELECT 1 FROM folders WHERE id=target_folder_id AND role NOT IN ('archive','trash'))
+               OR EXISTS(SELECT 1 FROM messages s WHERE s.id=imap_folder_moves.message_id AND s.thread_id GLOB 'discarded-reply:*')
                OR EXISTS(SELECT 1 FROM folders WHERE id=?1 AND role IN ('archive','label'))
                OR EXISTS(SELECT 1 FROM mail_todo_scans s WHERE s.message_id=imap_folder_moves.message_id)
                OR EXISTS(SELECT 1 FROM mailbox_returns h WHERE h.message_id=imap_folder_moves.message_id)
@@ -3455,13 +3458,11 @@ impl Database {
     /// Removes drafts without touching the mail they answer. With `message_id` only that
     /// draft goes; otherwise every draft of the given conversations.
     ///
-    /// A draft written here is deleted (its stored request is returned so it can be saved
-    /// again). A draft kept on the mail server moves to the server's Trash on its own. A
-    /// conversation that is nothing but drafts goes to the Trash whole, as before.
+    /// Give selected replies their own Trash row so restoring or permanently deleting
+    /// them cannot affect the messages they answer.
     pub fn discard_drafts(&self, thread_ids: &[String], message_id: Option<&str>) -> Result<DiscardedDrafts, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-        let now = Utc::now().timestamp_millis();
         let mut done = DiscardedDrafts::default();
         let source = message_id.map(|id| drafts::edit_source(&tx, id)).transpose()?.flatten();
         let message_id = source.as_ref().map(|(id, _, _)| id.as_str()).or(message_id);
@@ -3472,72 +3473,47 @@ impl Database {
             ).optional().map_err(|e| e.to_string())?.into_iter().collect(),
             None => thread_ids.to_vec(),
         };
-        for tid in &threads {
-            let Some((account_id, local_only)) = tx.query_row(
-                &format!("SELECT t.account_id, {LOCAL_ONLY_ACCOUNT} FROM threads t
-                    JOIN accounts a ON a.id=t.account_id WHERE t.id=?1"),
-                [tid], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
-            ).optional().map_err(|e| e.to_string())? else { continue };
-            let drafts: Vec<(String, bool, Option<String>, Option<String>)> = {
-                let mut stmt = tx.prepare_cached(
-                    "SELECT m.id, m.remote_uid IS NULL AND (m.id LIKE 'draft:%' OR instr(m.id,m.account_id||':draft:')=1) AND (m.provider_msg_id IS m.id OR (m.provider_msg_id IS NULL AND d.message_id IS NOT NULL)), d.state, d.request
-                     FROM messages m LEFT JOIN draft_payloads d ON d.message_id=m.id
-                     WHERE m.thread_id=?1 AND m.is_draft=1 AND m.is_trash=0
-                       AND ((?2 IS NULL AND m.is_spam=0) OR m.id=?2)
-                     ORDER BY m.date, m.rowid",
-                ).map_err(|e| e.to_string())?;
-                let rows = stmt.query_map(params![tid, message_id], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-                }).map_err(|e| e.to_string())?;
-                rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())?
-            };
-            if drafts.is_empty() {
-                continue;
-            }
-            if drafts.iter().any(|(_, _, state, _)| matches!(state.as_deref(), Some("queued" | "sending" | "uncertain"))) {
-                return Err("邮件已进入发送流程，请先查看发送状态".into());
-            }
-            let remaining: i64 = tx.query_row(
-                "SELECT count(*) FROM messages WHERE thread_id=?1 AND id NOT IN (
-                    SELECT id FROM messages WHERE thread_id=?1 AND is_draft=1 AND is_trash=0
-                      AND ((?2 IS NULL AND is_spam=0) OR id=?2))",
-                params![tid, message_id], |row| row.get(0),
+        for tid in threads {
+            // Gmail can omit the Draft flag in All Mail. Include that UID only when it
+            // shares the selected draft's Gmail message ID in this conversation.
+            tx.execute(
+                "UPDATE messages SET is_draft=1 WHERE thread_id=?1 AND NOT is_draft AND NOT is_trash AND NOT is_spam
+                   AND provider_msg_id GLOB 'gmail-imap:*' AND provider_msg_id IN (
+                       SELECT provider_msg_id FROM messages WHERE thread_id=?1 AND is_draft AND NOT is_trash
+                         AND NOT is_spam AND (?2 IS NULL OR id=?2))
+                   AND folder_id IN (SELECT id FROM folders WHERE role='archive')",
+                params![tid, message_id],
             ).map_err(|e| e.to_string())?;
-            if remaining == 0 {
-                done.ops.extend(mutate_threads_in(&tx, &ThreadMutationRequest {
-                    thread_ids: vec![tid.clone()],
-                    action: "trash".into(),
-                    target_folder_id: None,
-                    snooze_until: None,
-                }, None, &mut RestoreReport::default())?);
-                recompute_thread_aggregates(&tx, tid, &[])?;
-                done.trashed_threads.push(tid.clone());
-                continue;
-            }
-            for (id, local, _, request) in drafts {
-                if local {
-                    tx.execute("DELETE FROM messages WHERE id=?1 AND is_draft=1", [&id])
-                        .map_err(|e| e.to_string())?;
-                    if let Some(request) = request.and_then(|stored| serde_json::from_str(&stored).ok()) {
-                        done.requests.push(request);
-                    }
-                    continue;
-                }
-                remember_trash_origins(&tx, &one_letter(&id), now)?;
-                if !local_only {
-                    done.ops.push(enqueue_mutation(&tx, &account_id, MutationOpPayload {
-                        thread_id: tid.clone(),
-                        action: "trash".into(),
-                        message_id: Some(id.clone()),
-                        ..Default::default()
-                    })?);
-                }
-                tx.execute("UPDATE messages SET is_trash=1, in_inbox=0 WHERE id=?1", [&id])
-                    .map_err(|e| e.to_string())?;
-                done.trashed_messages.push(id);
-            }
-            recompute_thread_aggregates(&tx, tid, &[])?;
-            triage::refresh_thread_triage(&tx, tid)?;
+            let (ids, count, total, sending): (String, i64, i64, bool) = tx.query_row(
+                "SELECT json_group_array(m.id), count(*), (SELECT count(*) FROM messages WHERE thread_id=?1),
+                        count(*) FILTER (WHERE d.state IN ('queued','sending','uncertain')) > 0
+                 FROM messages m LEFT JOIN draft_payloads d ON d.message_id=m.id
+                 WHERE m.thread_id=?1 AND m.is_draft=1 AND m.is_trash=0
+                   AND ((?2 IS NULL AND m.is_spam=0) OR m.id=?2
+                        OR (m.provider_msg_id GLOB 'gmail-imap:*' AND m.provider_msg_id=(
+                            SELECT provider_msg_id FROM messages WHERE id=?2 AND thread_id=?1 AND is_draft AND NOT is_trash)))",
+                params![tid, message_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            ).map_err(|e| e.to_string())?;
+            if count == 0 { continue; }
+            if sending { return Err("邮件已进入发送流程，请先查看发送状态".into()); }
+            let target = if count == total {
+                tid
+            } else {
+                let separate = format!("discarded-reply:{}:{tid}", Uuid::new_v4());
+                tx.execute(
+                    "INSERT INTO threads(id,account_id,last_date,in_inbox,is_draft)
+                     SELECT ?2,account_id,last_date,0,1 FROM threads WHERE id=?1", params![tid, separate],
+                ).map_err(|e| e.to_string())?;
+                move_reply_rows(&tx, &tid, &separate, Some(&ids))?;
+                separate
+            };
+            done.ops.extend(mutate_threads_in(&tx, &ThreadMutationRequest {
+                thread_ids: vec![target.clone()],
+                action: "trash".into(),
+                target_folder_id: None,
+                snooze_until: None,
+            }, None, &mut RestoreReport::default())?);
+            done.trashed_threads.push(target);
         }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(done)
@@ -5105,6 +5081,26 @@ fn reply_drafts_thread(thread: &str) -> String {
     format!("reply-drafts:{thread}")
 }
 
+// Discard moves only the selected drafts. Restore rejoins the drafts that are back
+// outside Trash, leaving any other discarded replies in place.
+fn move_reply_rows(conn: &Connection, from: &str, to: &str, ids: Option<&str>) -> Result<(), String> {
+    conn.execute(
+        "UPDATE messages SET thread_id=?2 WHERE thread_id=?1 AND is_draft=1 AND is_trash=0
+           AND ((?3 IS NULL AND is_spam=0) OR id IN (SELECT value FROM json_each(?3)))",
+        params![from, to, ids],
+    ).map_err(|e| e.to_string())?;
+    conn.execute(
+        "UPDATE message_search SET thread_id=?2 WHERE rowid IN (
+            SELECT k.id FROM search_keys k JOIN messages m ON m.id=k.message_id WHERE m.thread_id=?2
+         ) AND thread_id=?1", params![from, to],
+    ).map_err(|e| e.to_string())?;
+    for thread in [from, to] {
+        recompute_thread_aggregates(conn, thread, &[])?;
+        triage::refresh_thread_triage(conn, thread)?;
+    }
+    Ok(())
+}
+
 fn separate_reply_drafts(conn: &Connection, thread: &str) -> Result<(), String> {
     let drafts = reply_drafts_thread(thread);
     let inserted = conn.execute(
@@ -6011,6 +6007,13 @@ fn restore_from_trash(
          WHERE id=?1",
         params![thread_id, last_folder, was_archived, snooze.filter(|until| *until > Utc::now().timestamp_millis())],
     ).map_err(|e| e.to_string())?;
+    if let Some((_, original)) = thread_id.strip_prefix("discarded-reply:").and_then(|id| id.split_once(':')) {
+        let available = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM threads WHERE id=?1 AND account_id=?2 AND NOT is_trash AND NOT is_spam)",
+            params![original, account_id], |r| r.get::<_, bool>(0),
+        ).map_err(|e| e.to_string())?;
+        if available { move_reply_rows(conn, thread_id, original, None)?; }
+    }
     Ok(ops)
 }
 

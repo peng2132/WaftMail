@@ -707,7 +707,9 @@ impl Database {
                       AND m.rfc_message_id='<'||m.id||'@waftmail.local>'
                  )
                  SELECT s.id,s.thread_id,m.id,m.rfc_message_id,m.remote_uid,m.uid_validity,
-                        h.ambiguous=0 AND (m.thread_id=s.thread_id OR (c.synthetic AND NOT EXISTS (
+                        h.ambiguous=0 AND (m.thread_id=s.thread_id
+                            OR (s.thread_id GLOB 'discarded-reply:*' AND s.is_trash AND m.is_trash AND h.min_uid>0)
+                            OR (c.synthetic AND NOT EXISTS (
                             SELECT 1 FROM messages sibling WHERE sibling.thread_id=m.thread_id AND sibling.id<>m.id)
                             AND NOT EXISTS (SELECT 1 FROM pending_ops p WHERE p.account_id=m.account_id
                                 AND p.slot_key='thread:'||m.thread_id))),
@@ -732,13 +734,15 @@ impl Database {
                 continue;
             }
             if can_bind {
-                // A generated Message-ID changes with the UID, so a unique
-                // synthetic copy may have created its own temporary thread.
+                // A synthetic ID can create a new thread. A discarded reply's References
+                // can also put its new UID back with the received mail until this match.
                 let previous: String = tx.query_row("SELECT thread_id FROM messages WHERE id=?1", [&new], |r| r.get(0))
                     .map_err(|e| e.to_string())?;
                 if previous != thread {
                     tx.execute("UPDATE messages SET thread_id=?2 WHERE id=?1", params![new, thread])
                         .map_err(|e| e.to_string())?;
+                    tx.execute("UPDATE message_search SET thread_id=?2 WHERE rowid=(SELECT id FROM search_keys WHERE message_id=?1)",
+                        params![new, thread]).map_err(|e| e.to_string())?;
                     threads.insert(previous);
                 }
                 bind_fetched_copy(&tx, &old, &thread, &new, target, &rfc, uid, epoch)?;

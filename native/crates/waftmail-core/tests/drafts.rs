@@ -85,9 +85,7 @@ fn drafts_save_reopen_and_discard_as_the_app_does() {
     assert!(futures::executor::block_on(core.purge_trash(stale)).is_err());
     assert_eq!(drafts(&core).len(), before.len() + 1);
 
-    // A reply draft in a conversation with other mail: discarding deletes the draft alone and
-    // returns its request; saving that again is the undo. Neither queues anything for the
-    // mail server (the Trash move above does, as in the app; nothing here sends it).
+    // Discard a reply on its own and restore it without moving the received mail.
     let ops_before = core.count_pending_ops(None).unwrap();
     let inbox = core.list_threads(&ThreadQuery::role("inbox")).unwrap();
     let answered = inbox[0].id.clone();
@@ -110,10 +108,13 @@ fn drafts_save_reopen_and_discard_as_the_app_does() {
     let with_draft = core.get_thread_detail(&answered, false).unwrap().unwrap();
     assert_eq!(with_draft.messages.len(), count + 1, "the draft joins the conversation it answers");
     let discarded = core.discard_drafts(&[], Some(&reply_id)).unwrap();
-    assert_eq!(discarded.requests.len(), 1);
-    assert!(discarded.trashed_threads.is_empty());
+    assert_eq!(discarded.trashed_threads.len(), 1);
+    let trash = core.get_thread_detail(&discarded.trashed_threads[0], false).unwrap().unwrap();
+    assert!(trash.summary.is_trash);
+    assert_eq!(trash.messages.len(), 1);
+    assert_eq!(trash.messages[0].id, reply_id);
     assert_eq!(core.get_thread_detail(&answered, false).unwrap().unwrap().messages.len(), count);
-    core.save_draft(discarded.requests[0].clone()).unwrap();
+    core.mutate_threads(&discarded.trashed_threads, ThreadChange::Restore, false).unwrap();
     assert_eq!(core.get_thread_detail(&answered, false).unwrap().unwrap().messages.len(), count + 1);
 
     assert_eq!(core.count_pending_ops(None).unwrap(), ops_before);

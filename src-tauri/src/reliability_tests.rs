@@ -7752,8 +7752,11 @@ fn discarding_a_reply_draft_leaves_the_mail_it_answers() {
 
     // From the Drafts list: every draft of the conversation goes, nothing else.
     let done = db.discard_drafts(std::slice::from_ref(&thread), None).unwrap();
-    assert_eq!(done.requests.len(), 1);
-    assert!(done.trashed_messages.is_empty() && done.trashed_threads.is_empty() && done.ops.is_empty());
+    assert!(done.requests.is_empty() && done.trashed_messages.is_empty() && done.ops.is_empty());
+    assert_eq!(done.trashed_threads.len(), 1);
+    let trash = &done.trashed_threads[0];
+    assert!(listed(&db, &a, "trash", None).contains(trash));
+    assert_eq!(db.trash_items(&done.trashed_threads, Some(&draft)).unwrap().len(), 1);
     let detail = db.get_thread_detail(&thread).unwrap().unwrap();
     assert_eq!(detail.messages.len(), 1);
     assert!(!detail.messages[0].is_draft);
@@ -7762,10 +7765,11 @@ fn discarding_a_reply_draft_leaves_the_mail_it_answers() {
     assert!(!listed(&db, &a, "drafts", None).contains(&thread));
     assert!(!listed(&db, &a, "trash", None).contains(&thread));
     assert_eq!(db.count_pending_ops(Some(&a)).unwrap(), 0, "nothing is sent to the server for a draft it never had");
-    assert!(db.draft_request(&draft).unwrap().is_none());
+    assert!(db.draft_request(&draft).unwrap().is_some());
 
-    // Undo saves the returned request again: same draft, same recipients and attachment.
-    assert_eq!(persist_draft(&db, done.requests[0].clone(), None).unwrap(), draft);
+    // Undo restores the same draft, recipients and attachment to the original conversation.
+    act(&db, trash, "restore");
+    assert!(!listed(&db, &a, "trash", None).contains(trash));
     let detail = db.get_thread_detail(&thread).unwrap().unwrap();
     assert_eq!(detail.messages.len(), 2);
     let restored = detail.messages.iter().find(|message| message.is_draft).unwrap();
@@ -7774,7 +7778,8 @@ fn discarding_a_reply_draft_leaves_the_mail_it_answers() {
 
     // From the reader: the one draft that was clicked.
     let done = db.discard_drafts(&[], Some(&draft)).unwrap();
-    assert_eq!(done.requests.len(), 1);
+    assert_eq!(done.trashed_threads.len(), 1);
+    assert_eq!(db.trash_items(&done.trashed_threads, Some(&draft)).unwrap().len(), 1);
     assert_eq!(db.get_thread_detail(&thread).unwrap().unwrap().messages.len(), 1);
     // Asking again, or for mail that is not a draft, changes nothing.
     let nothing = db.discard_drafts(&[], Some(&draft)).unwrap();
@@ -7786,10 +7791,32 @@ fn discarding_a_reply_draft_leaves_the_mail_it_answers() {
 
     // A message already on its way out is not a draft to throw away.
     let mut queued = req(&a);
+    queued.draft_id = None;
     queued.thread_id = Some(thread.clone());
     persist_draft(&db, queued, Some(i64::MAX)).unwrap();
     assert!(db.discard_drafts(std::slice::from_ref(&thread), None).is_err());
     assert_eq!(db.get_thread_detail(&thread).unwrap().unwrap().messages.len(), 2);
+}
+
+#[test]
+fn discarding_a_reply_by_id_keeps_another_draft_and_the_received_message() {
+    let db = Database::open_in_memory().unwrap();
+    let a = account(&db);
+    let thread = inbox_message(&db, &a, 7, "question");
+    let first = reply_draft(&db, &a, &thread, "<question-7@example.invalid>");
+    let mut second = req(&a);
+    second.thread_id = Some(thread.clone());
+    second.draft_id = None;
+    let second = persist_draft(&db, second, None).unwrap();
+    let done = db.discard_drafts(&[], Some(&first)).unwrap();
+    let items = db.trash_items(&done.trashed_threads, None).unwrap();
+    assert_eq!(items.len(), 1);
+    db.purge_trash_item(&items[0]).unwrap();
+    assert!(db.draft_request(&first).unwrap().is_none());
+    let detail = db.get_thread_detail(&thread).unwrap().unwrap();
+    assert!(detail.summary.is_draft && detail.summary.in_inbox);
+    assert_eq!(detail.messages.len(), 2);
+    assert!(detail.messages.iter().any(|m| m.id == second));
 }
 
 #[test]
@@ -8072,12 +8099,14 @@ fn a_draft_kept_on_the_server_moves_to_its_trash_alone() {
     assert_eq!(db.upsert_message(draft).unwrap(), thread, "the server's draft is part of the conversation");
 
     let done = db.discard_drafts(std::slice::from_ref(&thread), None).unwrap();
-    assert_eq!(done.trashed_messages, [draft_id.clone()]);
-    assert!(done.requests.is_empty() && done.trashed_threads.is_empty());
+    assert_eq!(done.trashed_threads.len(), 1);
+    assert!(done.requests.is_empty() && done.trashed_messages.is_empty());
+    assert!(listed(&db, &a, "trash", None).contains(&done.trashed_threads[0]));
+    assert_eq!(db.trash_items(&done.trashed_threads, Some(&draft_id)).unwrap().len(), 1);
     assert_eq!(done.ops.len(), 1);
     let sent = payload_of(&done.ops[0]);
     assert_eq!(sent.action, "trash");
-    assert_eq!(sent.message_id.as_deref(), Some(draft_id.as_str()));
+    assert_eq!(sent.thread_id, done.trashed_threads[0]);
     assert_eq!(sent.remote_uids, [(db.remote_folder(&a, &drafts).unwrap().unwrap(), 3)], "only the draft is moved on the server");
     let detail = db.get_thread_detail(&thread).unwrap().unwrap();
     assert_eq!(detail.messages.len(), 1, "the discarded draft is no longer shown in the conversation");
@@ -8085,7 +8114,7 @@ fn a_draft_kept_on_the_server_moves_to_its_trash_alone() {
     assert!(!listed(&db, &a, "drafts", None).contains(&thread));
 
     // Undo puts that one message back into Drafts.
-    let ops = db.restore_messages(std::slice::from_ref(&draft_id)).unwrap();
+    let ops = act(&db, &done.trashed_threads[0], "restore");
     assert_eq!(ops.len(), 1);
     let sent = payload_of(&ops[0]);
     assert_eq!((sent.action.as_str(), sent.target_folder_id.as_deref()), ("restore", Some(drafts.as_str())));
@@ -10992,6 +11021,35 @@ fn cloud_letter(a: &str, role: &str, name: &str, answers: Option<&str>) -> Upser
     letter
 }
 
+#[test]
+fn discarding_a_reply_keeps_only_the_draft_in_trash_after_a_cloud_refresh() {
+    for provider in [ProviderKind::Gmail, ProviderKind::Outlook] {
+        let db = Database::open_in_memory().unwrap();
+        let a = own_account(&db, "cloud", provider, AuthMethod::Oauth).id;
+        let mut original = cloud_letter(&a, "inbox", "question", None);
+        original.provider_thread_id = Some("conversation".into());
+        let mut reply = cloud_letter(&a, "drafts", "reply", Some("question"));
+        reply.provider_thread_id = original.provider_thread_id.clone();
+        let thread = db.upsert_message(original.clone()).unwrap();
+        assert_eq!(db.upsert_message(reply.clone()).unwrap(), thread);
+        let done = db.discard_drafts(&[], Some(&reply.id)).unwrap();
+        assert_eq!(payload_of(&done.ops[0]).provider_msg_ids, ["reply"]);
+        let trash = &done.trashed_threads[0];
+        assert_eq!(&db.upsert_message(reply.clone()).unwrap(), trash);
+        db.complete_pending_op(&done.ops[0].op_id).unwrap();
+        reply.folder_id = format!("{a}:trash");
+        reply.is_trash = true;
+        reply.is_draft = false;
+        assert_eq!(&db.upsert_message(reply).unwrap(), trash);
+        assert_eq!(db.upsert_message(original).unwrap(), thread);
+        assert_eq!(db.get_thread_detail(&thread).unwrap().unwrap().messages.len(), 1);
+        assert_eq!(listed(&db, &a, "trash", None), done.trashed_threads);
+        let restore = act(&db, trash, "restore");
+        assert_eq!(payload_of(&restore[0]).provider_msg_ids, ["reply"]);
+        assert_eq!(listed(&db, &a, "drafts", None), [thread]);
+    }
+}
+
 /// Every change to a draft on the server makes another version of it, which the next save does
 /// not know, and a draft that was moved is no longer where it is looked for.
 #[test]
@@ -12204,6 +12262,92 @@ mod imap_rounds {
                 mailbox.assert_settled(&what);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn discarding_a_reply_separates_it_from_the_inbox_across_sync() {
+        for (uploaded, copyuid) in [(false, true), (true, true), (true, false)] {
+            let m = Mailbox::new();
+            if !copyuid { m.server.lock().unwrap().can = "IMAP4rev1 MOVE"; }
+            m.put("INBOX", letter("q@example.invalid", "lin@example.invalid", "question", None), &[]);
+            m.round().await.unwrap();
+            let thread = m.rows("inbox").remove(0).id;
+            let draft = reply_draft(&m.db, &m.a.id, &thread, "<q@example.invalid>");
+            if uploaded { m.settle().await; }
+            let done = m.db.discard_drafts(&[], Some(&draft)).unwrap();
+            let check = || {
+                assert_eq!(m.here("trash"), ["report"], "uploaded={uploaded} copyuid={copyuid}");
+                assert!(m.rows("drafts").is_empty());
+                assert_eq!(m.here("inbox"), ["question"]);
+                assert_eq!(m.db.get_thread_detail(&thread).unwrap().unwrap().messages.len(), 1);
+            };
+            check();
+            m.settle().await;
+            check();
+            assert_eq!(m.there("INBOX"), ["question"]);
+            assert!(m.there("Drafts").is_empty());
+            if uploaded { assert_eq!(m.there("Trash"), ["report"]); }
+            m.change(&done.trashed_threads[0], "restore", None);
+            assert_eq!(m.rows("drafts")[0].id, thread);
+            m.settle().await;
+            assert_eq!(m.rows("drafts")[0].id, thread);
+            assert_eq!(m.db.get_thread_detail(&thread).unwrap().unwrap().messages.len(), 2);
+            assert_eq!(m.there("Drafts"), ["report"]);
+            assert_eq!(m.there("INBOX"), ["question"]);
+            assert!(m.rows("trash").is_empty());
+            m.assert_settled("restore discarded reply");
+        }
+    }
+
+    #[tokio::test]
+    async fn discarding_a_reply_on_gmail_imap_keeps_the_received_mail() {
+        let m = Mailbox::gmail();
+        m.put("INBOX", letter("q@example.invalid", "lin@example.invalid", "question", None), &[]);
+        m.round().await.unwrap();
+        let thread = m.rows("inbox").remove(0).id;
+        let draft = reply_draft(&m.db, &m.a.id, &thread, "<q@example.invalid>");
+        m.settle().await;
+        // All Mail can omit the Draft flag for the same Gmail message.
+        {
+            let mut server = m.server.lock().unwrap();
+            for item in &mut server.folders.get_mut(ALL_MAIL).unwrap().mail {
+                item.flags.remove(r"\Draft");
+            }
+        }
+        m.round().await.unwrap();
+        let done = m.db.discard_drafts(&[], Some(&draft)).unwrap();
+        assert_eq!(m.letters("inbox"), ["question"]);
+        assert_eq!(m.here("trash"), ["report"]);
+        m.settle().await;
+        assert_eq!(m.letters("inbox"), ["question"]);
+        assert_eq!(m.here("trash"), ["report"]);
+        assert_eq!(m.there(GMAIL_TRASH), ["report"]);
+        assert!(m.there(GMAIL_DRAFTS).is_empty());
+        m.assert_settled("Gmail discarded reply");
+        m.change(&done.trashed_threads[0], "restore", None);
+        m.settle().await;
+        assert_eq!(m.there(GMAIL_DRAFTS), ["report"]);
+        assert_eq!(m.rows("drafts")[0].id, thread);
+        m.assert_settled("Gmail restored reply");
+    }
+
+    #[tokio::test]
+    async fn discarding_a_reply_can_be_undone_before_the_server_move() {
+        let m = Mailbox::new();
+        m.put("INBOX", letter("q@example.invalid", "lin@example.invalid", "question", None), &[]);
+        m.round().await.unwrap();
+        let thread = m.rows("inbox").remove(0).id;
+        let draft = reply_draft(&m.db, &m.a.id, &thread, "<q@example.invalid>");
+        m.settle().await;
+        let done = m.db.discard_drafts(&[], Some(&draft)).unwrap();
+        m.change(&done.trashed_threads[0], "restore", None);
+        assert_eq!(m.rows("drafts")[0].id, thread);
+        m.settle().await;
+        assert_eq!(m.rows("drafts")[0].id, thread);
+        assert_eq!(m.there("Drafts"), ["report"]);
+        assert_eq!(m.there("INBOX"), ["question"]);
+        assert!(m.rows("trash").is_empty());
+        m.assert_settled("undo discarded reply");
     }
 
     #[tokio::test]

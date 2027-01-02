@@ -586,8 +586,7 @@ impl WaftApp {
         match done {
             Ok(done) if done.anything() => {
                 let undo = MenuAction::Compose(ComposeAction::UndoDiscard(done));
-                // A draft written here is gone for good once the notice leaves, so it stays
-                // twice as long as the others (`discardedToast`).
+                // Keep the same undo interval as the web client.
                 let lifetime = std::time::Duration::from_millis(8000);
                 self.toast_for(ToastKind::Success, lang.t("已舍弃草稿"), Some((lang.t("撤销"), undo)), lifetime, cx);
             }
@@ -612,6 +611,7 @@ impl WaftApp {
                 if done.is_ok() {
                     // Deleting in Drafts takes them out of the list (`mutateThreads`).
                     app.list_changed(&ids, true, &before, current, cx);
+                    super::reader_window::refresh_drafts(cx);
                     cx.notify();
                 }
                 app.drafts_discarded(done, cx);
@@ -623,6 +623,7 @@ impl WaftApp {
     /// The lists again after drafts changed (`refreshAll`; sample drafts are not listed).
     fn reload_drafts(&mut self, cx: &mut Context<Self>) {
         if self.mailbox.core.is_some() {
+            super::reader_window::refresh_drafts(cx);
             self.refresh_all(None, cx);
         }
         cx.notify();
