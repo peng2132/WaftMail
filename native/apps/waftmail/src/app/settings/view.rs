@@ -618,6 +618,14 @@ impl WaftApp {
                 p,
                 vec![
                     Some(self.toggle_row("block-images", "阻止远程图片", None, v.block_remote_images, |a, on, cx| a.change_setting(Change::BlockRemoteImages(on), cx), cx)),
+                    Some(self.toggle_row(
+                        "sender-avatars",
+                        "显示发件人头像",
+                        Some("先向 Google 查询主域名的网站图标。图标不可用时，用发件地址的 SHA-256 哈希查询 Gravatar。仍无头像则显示首字母。头像在本机缓存 30 天。阻止远程图片时不查询。"),
+                        crate::app::avatars::enabled(cx),
+                        |a, on, cx| crate::app::avatars::set_enabled(a.mailbox.core.as_ref(), on, cx),
+                        cx,
+                    )),
                     Some(self.toggle_row("block-trackers", "阻止跟踪器", None, v.block_trackers, |a, on, cx| a.change_setting(Change::BlockTrackers(on), cx), cx)),
                     Some(self.toggle_row(
                         "ai-phishing",

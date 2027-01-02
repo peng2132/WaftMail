@@ -578,7 +578,10 @@ impl WaftApp {
             // The bodies sanitized again with or without the tracker pixels.
             Change::TextZoom(_) | Change::BlockTrackers(_) => self.reload_body(),
             // The bodies whose pictures this allows or blocks now, made again (`allowByDefault`).
-            Change::BlockRemoteImages(_) => self.refresh_remote_images(),
+            Change::BlockRemoteImages(blocked) => {
+                super::avatars::block_images(*blocked, cx);
+                self.refresh_remote_images();
+            }
             // The list measures its rows again at the new height.
             Change::ListDensity(_) => self.rebuild_rows(),
             _ => {}

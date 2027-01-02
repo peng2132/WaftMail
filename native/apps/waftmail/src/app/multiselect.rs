@@ -673,11 +673,15 @@ impl WaftApp {
         let (tone_bg, tone_fg) = avatar_tone(seed, t.dark);
         let letter: String = th.sender_name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "?".into());
         let id = th.id.clone();
+        let picture = if face.check { None } else { self.thread_picture(th, 28. * face.scale * press, cx) };
+        let background = if checked { t.accent } else if picture.is_some() { gpui::rgb(0xffffff) } else { tone_bg };
         let content = if face.check {
             icon("check-w2_5", 14. * press, gpui::rgb(0xffffff))
                 .with_transformation(Transformation::scale(size(face.scale, face.scale)))
                 .opacity(face.opacity)
                 .into_any_element()
+        } else if let Some(image) = picture {
+            image.opacity(face.opacity).into_any_element()
         } else {
             div()
                 .text_size(px(11.5 * face.scale * press))
@@ -693,7 +697,7 @@ impl WaftApp {
             .justify_center()
             .size(px(28. * press))
             .rounded(px(9999.))
-            .bg(if checked { t.accent } else { tone_bg })
+            .bg(background)
             .text_color(if checked { gpui::rgb(0xffffff) } else { tone_fg })
             .text_size(px(11.5 * press))
             .line_height(px(17.25 * press))

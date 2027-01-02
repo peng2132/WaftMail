@@ -79,6 +79,7 @@ mod released;
 pub(crate) use mail::probe;
 pub(crate) use released::ReleasedView;
 mod thread_reader;
+mod avatars;
 // The reader's mail security: SecurityCard, its dialog, the list's risk shield (app/security.rs).
 mod security;
 // pub(crate): the compose window's toasts share its timing curves.
@@ -336,6 +337,7 @@ impl WaftApp {
         // Read before the first body is laid out, so a dark reader never shows the other way first.
         let darken_messages = mailbox.core.as_ref().and_then(|core| core.settings().ok()).map_or(true, |s| s.darken_messages);
         let settings_state = settings::SettingsState::new(mailbox.core.as_ref(), options.lang, options.theme);
+        avatars::init(mailbox.core.as_ref(), settings_state.values.block_remote_images, cx);
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
         cx.spawn(async move |this, cx| {
             while rx.next().await.is_some() {

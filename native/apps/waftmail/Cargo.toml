@@ -28,7 +28,7 @@ path = "src/main.rs"
 # --packaged checks the packaged binary has none of them.
 default = ["e2e-drivers"]
 e2e-drivers = []
-ui-snapshot = ["gpui/test-support", "dep:gpui_platform_apple", "dep:image"]
+ui-snapshot = ["gpui/test-support", "dep:gpui_platform_apple"]
 # The packaging build of the shipped app only: the desktop's identifier, data directory, keychain
 # service and WebView storage, so it opens the desktop app's mailbox (src/identity.rs). Every crate
 # with test features refuses to compile with it.
@@ -42,7 +42,7 @@ test-icloud = ["waftmail-core/test-icloud"]
 regex = "1"
 # Timing spans written out with WAFT_PERF_TRACE (src/perf_trace.rs).
 tracing = "0.1"
-image = { version = "0.25.6", default-features = false, features = ["png"], optional = true }
+image = { version = "0.25.6", default-features = false, features = ["png", "jpeg", "webp"] }
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["font-kit"] }
 waftmail-mail-html = { path = "../../crates/mail-html" }
@@ -103,7 +103,6 @@ waftmail-core = { path = "../../crates/waftmail-core", features = ["test-tls-roo
 # tests/remote_images_e2e.rs: the pictures come from the test's own HTTPS server
 # (crates/remote-images/tests/support), trusted through SSL_CERT_FILE in test builds only.
 waftmail-remote-images = { path = "../../crates/remote-images", features = ["test-roots"] }
-image = { version = "0.25.6", default-features = false, features = ["png"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 tokio = { version = "1", features = ["full"] }
 tokio-rustls = "0.26"
