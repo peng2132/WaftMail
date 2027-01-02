@@ -19,6 +19,8 @@ pub(super) struct MoveUndo {
     replay: Vec<PendingOp>,
     before: Vec<Position>,
     after: Vec<Position>,
+    // A reply moved from Drafts has its own destination, independent of the received mail.
+    split_replies: Vec<(String, String)>,
     action: String,
     started: i64,
 }
@@ -94,12 +96,68 @@ struct MessagePosition {
     trash: bool,
     sent: bool,
     draft: bool,
+    filed_draft: bool,
+}
+
+pub(super) fn split_reply_rows(conn: &Connection, from: &str, to: &str, ids: Option<&str>) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO threads(id,account_id,last_date,in_inbox,is_draft)
+         SELECT ?2,account_id,last_date,0,1 FROM threads WHERE id=?1", params![from, to],
+    ).map_err(|e| e.to_string())?;
+    move_reply_rows(conn, from, to, ids)
+}
+
+pub(super) fn rejoin_reply_rows(conn: &Connection, draft: &str, original: &str) -> Result<(), String> {
+    let available = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM threads t JOIN threads d ON t.account_id=d.account_id
+         WHERE t.id=?1 AND d.id=?2 AND NOT t.is_trash AND NOT t.is_spam)",
+        params![original, draft], |r| r.get::<_, bool>(0),
+    ).map_err(|e| e.to_string())?;
+    if available { move_reply_rows(conn, draft, original, None)?; }
+    Ok(())
+}
+
+fn move_reply_rows(conn: &Connection, from: &str, to: &str, ids: Option<&str>) -> Result<(), String> {
+    conn.execute(
+        "UPDATE messages SET thread_id=?2 WHERE thread_id=?1 AND is_draft=1 AND is_trash=0
+           AND ((?3 IS NULL AND filed_draft=0 AND is_spam=0) OR id IN (SELECT value FROM json_each(?3)))",
+        params![from, to, ids],
+    ).map_err(|e| e.to_string())?;
+    conn.execute(
+        "UPDATE message_search SET thread_id=?2 WHERE rowid IN (
+            SELECT k.id FROM search_keys k JOIN messages m ON m.id=k.message_id WHERE m.thread_id=?2
+         ) AND thread_id=?1", params![from, to],
+    ).map_err(|e| e.to_string())?;
+    recompute_thread_aggregates(conn, from, &[])?;
+    recompute_thread_aggregates(conn, to, &[])
+}
+
+// Drafts lists conversations, but filing one of its rows targets only the drafts in it.
+// Split before taking the undo snapshot so the source mail keeps its own history and UID.
+fn draft_targets(conn: &Connection, ids: &mut [String]) -> Result<Vec<(String, String)>, String> {
+    let mut split = Vec::new();
+    for id in ids {
+        let (drafts, total, sending): (i64, i64, bool) = conn.query_row(
+            "SELECT count(*) FILTER (WHERE m.is_draft AND NOT m.filed_draft AND NOT m.is_spam AND NOT m.is_trash),
+                    count(*), EXISTS(SELECT 1 FROM draft_payloads d JOIN messages s ON s.id=d.message_id
+                        WHERE s.thread_id=?1 AND s.is_draft AND NOT s.filed_draft AND NOT s.is_spam AND NOT s.is_trash
+                          AND d.state IN ('queued','sending','uncertain'))
+             FROM messages m WHERE m.thread_id=?1", [&*id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).map_err(|e| e.to_string())?;
+        if drafts == 0 { return Err("草稿已变更，请刷新后重试".into()); }
+        if sending { return Err("邮件已进入发送流程，请先查看发送状态".into()); }
+        if drafts == total { continue; }
+        let separate = format!("filed-reply:{}", Uuid::new_v4());
+        split_reply_rows(conn, id, &separate, None)?;
+        split.push((separate.clone(), std::mem::replace(id, separate)));
+    }
+    Ok(split)
 }
 
 impl Position {
     fn read(conn: &Connection, thread: &str, filing: bool) -> rusqlite::Result<Self> {
         let mut stmt = conn.prepare_cached(
-            "SELECT id,folder_id,remote_uid,uid_validity,in_inbox,is_spam,is_trash,is_sent,is_draft
+            "SELECT id,folder_id,remote_uid,uid_validity,in_inbox,is_spam,is_trash,is_sent,is_draft,filed_draft
              FROM messages WHERE thread_id=?1 ORDER BY id",
         )?;
         let messages = stmt
@@ -114,6 +172,7 @@ impl Position {
                     trash: r.get(6)?,
                     sent: r.get(7)?,
                     draft: r.get(8)?,
+                    filed_draft: r.get(9)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -138,7 +197,8 @@ impl Position {
         for (old, new) in self.messages.iter().zip(&after.messages) {
             if old == new && self.archived == after.archived { continue; }
             let role = if old.spam { "spam" } else if old.trash { "trash" } else if self.archived { "archive" }
-                else if old.inbox { "inbox" } else if old.draft { "drafts" } else if old.sent { "sent" } else { "label" };
+                else if old.inbox { "inbox" } else if old.draft && !old.filed_draft { "drafts" }
+                else if old.sent { "sent" } else { "label" };
             report.record(role, self.folder.as_deref().or(Some(&old.folder)), false);
         }
     }
@@ -146,7 +206,8 @@ impl Position {
     fn restore(&self, conn: &Connection) -> Result<(), String> {
         // Leave changes such as marking read or adding a star alone.
         let mut update = conn.prepare_cached(
-            "UPDATE messages SET folder_id=?2,in_inbox=?3,is_spam=?4,is_trash=?5,is_sent=?7 WHERE id=?1 AND thread_id=?6",
+            "UPDATE messages SET folder_id=?2,in_inbox=?3,is_spam=?4,is_trash=?5,is_sent=?7,filed_draft=?8
+             WHERE id=?1 AND thread_id=?6",
         ).map_err(|e| e.to_string())?;
         for m in &self.messages {
             update
@@ -157,7 +218,8 @@ impl Position {
                     m.spam,
                     m.trash,
                     self.thread,
-                    m.sent
+                    m.sent,
+                    m.filed_draft
                 ])
                 .map_err(|e| e.to_string())?;
         }
@@ -707,7 +769,9 @@ impl Database {
                       AND m.rfc_message_id='<'||m.id||'@waftmail.local>'
                  )
                  SELECT s.id,s.thread_id,m.id,m.rfc_message_id,m.remote_uid,m.uid_validity,
-                        h.ambiguous=0 AND (m.thread_id=s.thread_id OR (c.synthetic AND NOT EXISTS (
+                        h.ambiguous=0 AND (m.thread_id=s.thread_id
+                            OR (s.thread_id GLOB 'discarded-reply:*' AND s.is_trash AND m.is_trash AND h.min_uid>0)
+                            OR (c.synthetic AND NOT EXISTS (
                             SELECT 1 FROM messages sibling WHERE sibling.thread_id=m.thread_id AND sibling.id<>m.id)
                             AND NOT EXISTS (SELECT 1 FROM pending_ops p WHERE p.account_id=m.account_id
                                 AND p.slot_key='thread:'||m.thread_id))),
@@ -732,13 +796,15 @@ impl Database {
                 continue;
             }
             if can_bind {
-                // A generated Message-ID changes with the UID, so a unique
-                // synthetic copy may have created its own temporary thread.
+                // A synthetic ID can create a new thread. A discarded reply's References
+                // can also put its new UID back with the received mail until this match.
                 let previous: String = tx.query_row("SELECT thread_id FROM messages WHERE id=?1", [&new], |r| r.get(0))
                     .map_err(|e| e.to_string())?;
                 if previous != thread {
                     tx.execute("UPDATE messages SET thread_id=?2 WHERE id=?1", params![new, thread])
                         .map_err(|e| e.to_string())?;
+                    tx.execute("UPDATE message_search SET thread_id=?2 WHERE rowid=(SELECT id FROM search_keys WHERE message_id=?1)",
+                        params![new, thread]).map_err(|e| e.to_string())?;
                     threads.insert(previous);
                 }
                 bind_fetched_copy(&tx, &old, &thread, &new, target, &rfc, uid, epoch)?;
@@ -879,17 +945,29 @@ impl Database {
         req: &ThreadMutationRequest,
         spam: bool,
     ) -> Result<String, String> {
-        if !matches!(req.action.as_str(), "trash" | "move" | "archive" | "spam")
-            || req.thread_ids.is_empty()
-        {
+        self.move_with_undo_from(req, spam, false)
+    }
+
+    pub(crate) fn move_with_undo_from(
+        &self, req: &ThreadMutationRequest, spam: bool, drafts: bool,
+    ) -> Result<String, String> {
+        let supported = if drafts {
+            !spam && matches!(req.action.as_str(), "move" | "archive" | "moveToInbox")
+        } else {
+            matches!(req.action.as_str(), "trash" | "move" | "archive" | "spam")
+        };
+        if !supported || req.thread_ids.is_empty() {
             return Err("不支持的操作".into());
         }
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let mut request = req.clone();
+        let split_replies = if drafts { draft_targets(&tx, &mut request.thread_ids)? } else { Vec::new() };
+        let req = &request;
         let positions = || {
             req.thread_ids
                 .iter()
-                .map(|id| Position::read(&tx, id, req.action == "move"))
+                .map(|id| Position::read(&tx, id, matches!(req.action.as_str(), "move" | "moveToInbox")))
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(|e| e.to_string())
         };
@@ -920,11 +998,55 @@ impl Database {
                 replay,
                 before,
                 after,
+                split_replies,
                 started,
-                action: req.action.clone(),
+                action: if req.action == "moveToInbox" { "unarchive".into() } else { req.action.clone() },
             },
         );
         Ok(token)
+    }
+
+    // The toast started before this draft had a server identity. Attach the new
+    // operation to that same undo, keeping the uploaded UID even on cancellation.
+    pub(super) fn commit_draft_move(
+        &self,
+        tx: rusqlite::Transaction<'_>,
+        job: &super::drafts::DraftJob,
+        payload: super::MutationOpPayload,
+    ) -> Result<(), String> {
+        let thread = payload.thread_id.clone();
+        let action = payload.action.clone();
+        let op = super::enqueue_mutation(&tx, &job.account, payload)?;
+        recompute_thread_aggregates(&tx, &thread, &[])?;
+        let mut undos = self.move_undos.lock().map_err(|e| e.to_string())?;
+        let now = Utc::now().timestamp_millis();
+        let held = undos.values_mut()
+            .filter(|u| u.until > now && u.action == action)
+            .filter_map(|u| {
+                let index = u.after.iter().position(|p| p.thread == thread
+                    && p.messages.iter().any(|m| m.id == job.id && m.filed_draft && m.uid.is_none()))?;
+                Some((u, index))
+            })
+            .max_by_key(|(u, _)| u.started);
+        let Some((undo, index)) = held else { return tx.commit().map_err(|e| e.to_string()) };
+        let uploaded = tx.query_row(
+            "SELECT folder_id,remote_uid,uid_validity FROM messages WHERE id=?1 AND remote_uid IS NOT NULL",
+            [&job.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get(2)?)),
+        ).optional().map_err(|e| e.to_string())?;
+        tx.execute("UPDATE pending_ops SET next_attempt_at=?2 WHERE op_id=?1", params![op.op_id, undo.until])
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        if let Some((folder, uid, epoch)) = uploaded {
+            for position in [&mut undo.before[index], &mut undo.after[index]] {
+                if let Some(m) = position.messages.iter_mut().find(|m| m.id == job.id) {
+                    m.folder.clone_from(&folder);
+                    m.uid = Some(uid);
+                    m.epoch = epoch;
+                }
+            }
+        }
+        undo.ops.push(op);
+        Ok(())
     }
 
     pub(crate) fn finish_move(&self, token: &str) -> Vec<PendingOp> {
@@ -973,6 +1095,9 @@ impl Database {
                     return Ok(None);
                 }
                 undo.restore_position(&tx, before, after)?;
+            }
+            for (draft, original) in &undo.split_replies {
+                rejoin_reply_rows(&tx, draft, original)?;
             }
             for op in &undo.replay {
                 let changed = tx.query_row(

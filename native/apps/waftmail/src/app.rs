@@ -946,6 +946,7 @@ impl WaftApp {
         let queued = match action {
             ThreadAction::Trash => Some(ThreadChange::Trash),
             ThreadAction::Archive => Some(ThreadChange::Archive),
+            ThreadAction::MoveToInbox if self.folder == "drafts" => Some(ThreadChange::MoveToInbox),
             ThreadAction::Spam => Some(ThreadChange::Spam),
             _ => None,
         };

@@ -46,8 +46,17 @@ const PICKER_W: f32 = 380.;
 
 impl WaftApp {
     /// The conversations `ids` as `moveOptions` reads them (those still loaded).
-    fn move_targets(&self, ids: &[String]) -> Vec<Target> {
-        ids.iter().filter_map(|id| self.mailbox.thread(id)).map(Target::from).collect()
+    pub(super) fn move_targets(&self, ids: &[String]) -> Vec<Target> {
+        ids.iter().filter_map(|id| self.mailbox.thread(id)).map(|thread| {
+            let mut target = Target::from(thread);
+            // The conversation may already be in the destination, but its reply is in Drafts.
+            if self.folder == "drafts" {
+                target.folder_id.clear();
+                target.in_inbox = false;
+                target.is_archived = false;
+            }
+            target
+        }).collect()
     }
 
     /// `moveOptions` for `ids`, leaving out the label or folder open in the sidebar
@@ -142,14 +151,19 @@ impl WaftApp {
     }
 
     pub(super) fn can_queue_move(&self) -> bool {
-        self.mailbox.core.as_ref().is_some_and(|core| core.mail_started())
+        self.mailbox.core.as_ref().is_some_and(|core| self.folder == "drafts" || core.mail_started())
     }
 
     pub(super) fn queue_move(&mut self, ids: &[String], change: ThreadChange, removing: bool, cx: &mut Context<Self>) -> Option<String> {
         let core = self.mailbox.core.clone()?;
         let mut token = None;
         self.change_quietly(ids, removing, |_, folder| {
-            token = Some(core.move_with_undo(ids, change, folder == "spam").map_err(|e| e.to_string())?);
+            let result = if folder == "drafts" && matches!(change, ThreadChange::Archive | ThreadChange::Move { .. } | ThreadChange::MoveToInbox) {
+                core.move_drafts_with_undo(ids, change)
+            } else {
+                core.move_with_undo(ids, change, folder == "spam")
+            };
+            token = Some(result.map_err(|e| e.to_string())?);
             Ok(())
         }, cx);
         token
@@ -189,6 +203,7 @@ impl WaftApp {
                 let change = match &call {
                     MoveCall::Folder(_, folder_id) => Some((ThreadChange::Move { folder_id: folder_id.clone() }, true)),
                     MoveCall::Archive(_) => Some((ThreadChange::Archive, self.removes_from_list(ThreadAction::Archive))),
+                    MoveCall::Inbox(_) if self.folder == "drafts" => Some((ThreadChange::MoveToInbox, true)),
                     MoveCall::Inbox(_) => None,
                 };
                 if let Some((change, removing)) = change {

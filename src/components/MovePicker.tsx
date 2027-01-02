@@ -6,6 +6,7 @@ import { useWaftmailSelect } from "@/store/useWaftmailStore";
 import { SPRING_GENTLE, TRANSITION_FAST } from "@/lib/motion";
 import {
   moveOptions,
+  moveSources,
   recentMoveTargets,
   recentRank,
   type MoveOption,
@@ -44,12 +45,13 @@ export function MovePicker() {
 
 function MovePickerPanel({ threadIds }: { threadIds: string[] }) {
   useUiLanguage();
-  const { threads, activeDetail, folders, activeFolderId, accounts, settings, closeMovePicker, moveThreads } =
+  const { threads, activeDetail, folders, activeFolderId, activeFolderRole, accounts, settings, closeMovePicker, moveThreads } =
     useWaftmailSelect(
       "threads",
       "activeDetail",
       "folders",
       "activeFolderId",
+      "activeFolderRole",
       "accounts",
       "settings",
       "closeMovePicker",
@@ -85,8 +87,8 @@ function MovePickerPanel({ threadIds }: { threadIds: string[] }) {
   }, [threadIds, threads, activeDetail]);
 
   const options = useMemo(
-    () => moveOptions(targets, folders, activeFolderId, accounts, settings.accountOrganization),
-    [targets, folders, activeFolderId, accounts, settings.accountOrganization]
+    () => moveOptions(moveSources(targets, activeFolderRole), folders, activeFolderId, accounts, settings.accountOrganization),
+    [targets, activeFolderRole, folders, activeFolderId, accounts, settings.accountOrganization]
   );
 
   const q = query.trim().toLowerCase();

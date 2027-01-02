@@ -1,5 +1,6 @@
 import { uiText, useUiLanguage } from "@/i18n";
 import { folderPath } from "@/lib/mailboxOrganization";
+import { moveSources } from "@/lib/moveTargets";
 import { threadsInSelectionOrder } from "@/lib/threadSelection";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
@@ -138,6 +139,7 @@ export function CommandPalette() {
     folders,
     threads,
     activeAccountId,
+    activeFolderRole,
     viewMode,
     flowIndex,
     selectedIds,
@@ -159,6 +161,7 @@ export function CommandPalette() {
     "folders",
     "threads",
     "activeAccountId",
+    "activeFolderRole",
     "viewMode",
     "flowIndex",
     "selectedIds",
@@ -457,10 +460,11 @@ export function CommandPalette() {
 
   const buildMoveTargets = (): PaletteCommand[] => {
     const move = (fn: () => Promise<boolean>) => () => runAndClose(() => void fn());
-    const accountIds = new Set(targetThreads.map((t) => t.accountId));
+    const sources = moveSources(targetThreads, activeFolderRole);
+    const accountIds = new Set(sources.map((t) => t.accountId));
     const list: PaletteCommand[] = [];
     // Leave out places the conversation is already in.
-    if (!(targetsKnown && targetThreads.every((t) => t.inInbox))) {
+    if (!(targetsKnown && sources.every((t) => t.inInbox))) {
       list.push({
         id: "move-inbox",
         group: "actions",
@@ -470,7 +474,7 @@ export function CommandPalette() {
         run: move(() => mutateThreads(targetIds, "moveToInbox")),
       });
     }
-    if (!(targetsKnown && targetThreads.every((t) => t.isArchived))) {
+    if (!(targetsKnown && sources.every((t) => t.isArchived))) {
       list.push({
         id: "move-archive",
         group: "actions",
@@ -486,7 +490,7 @@ export function CommandPalette() {
       const [accountId] = accountIds;
       for (const folder of folders) {
         if (folder.accountId !== accountId || folder.role !== "label") continue;
-        if (targetThreads.every((t) => t.folderId === folder.id)) continue;
+        if (sources.every((t) => t.folderId === folder.id)) continue;
         list.push({
           id: `move-${folder.id}`,
           group: "actions",

@@ -748,10 +748,10 @@ impl WaftApp {
     /// where the conversations already are.
     fn palette_move_targets(&self, targets: &[String]) -> Vec<Command> {
         let lang = self.lang;
-        let threads = self.palette_target_threads(targets);
+        let threads = self.move_targets(targets);
         let known = !threads.is_empty() && threads.len() == targets.len();
         let mut list = Vec::new();
-        if !(known && threads.iter().all(|t| crate::move_targets::Target::from(*t).in_inbox)) {
+        if !(known && threads.iter().all(|t| t.in_inbox)) {
             list.push(Command::new(
                 "move-inbox",
                 Group::Actions,
@@ -761,7 +761,7 @@ impl WaftApp {
                 Run::Menu(MenuAction::Thread(targets.to_vec(), ThreadAction::MoveToInbox)),
             ));
         }
-        if !(known && threads.iter().all(|t| t.archived)) {
+        if !(known && threads.iter().all(|t| t.is_archived)) {
             list.push(Command::new(
                 "move-archive",
                 Group::Actions,
@@ -1143,6 +1143,14 @@ impl WaftApp {
 
     /// `mutateThreads(ids, "move", { targetFolderId })`: 已移动会话, without 撤销.
     fn palette_move(&mut self, ids: Vec<String>, folder_id: String, cx: &mut Context<Self>) {
+        if self.folder == "drafts" && self.mailbox.core.is_some() {
+            let change = waftmail_core::ThreadChange::Move { folder_id };
+            if let Some(token) = self.queue_move(&ids, change, true, cx) {
+                let undo = Some((self.lang.t("撤销"), MenuAction::CancelMoves(vec![token])));
+                self.toast(toast::ToastKind::Success, self.lang.t("已移动会话"), undo, cx);
+            }
+            return;
+        }
         let before = self.visible_ids();
         let current = self.selected.clone();
         if let Err(e) = self.mailbox.move_threads(&ids, &folder_id, self.folder) {

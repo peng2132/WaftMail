@@ -47,6 +47,21 @@ struct ReaderWindows {
 
 impl Global for ReaderWindows {}
 
+/// Standalone readers do not receive the main window's list refresh after a draft write.
+pub(super) fn refresh_drafts(cx: &mut App) {
+    let Some(windows) = cx.try_global::<ReaderWindows>() else { return };
+    let open = windows.open.clone();
+    cx.defer(move |cx| {
+        for (_, handle) in open {
+            let _ = handle.update(cx, |app, _, cx| {
+                app.keep_open_at();
+                app.load_thread();
+                cx.notify();
+            });
+        }
+    });
+}
+
 /// How many of these windows are open or opening. The hidden main window is kept while there
 /// is one (src/system/release.rs).
 pub(crate) fn open_count(cx: &App) -> usize {

@@ -600,8 +600,9 @@ pub(super) fn restore(
         }
         conn.execute(
             "UPDATE messages SET is_spam=0,in_inbox=?2,is_trash=?3,is_draft=?4,is_sent=?5,
+                filed_draft=filed_draft AND ?7<>'drafts',
                 folder_id=CASE WHEN remote_uid IS NULL THEN COALESCE(?6,folder_id) ELSE folder_id END WHERE id=?1",
-            params![id, inbox, trash, origin.draft, origin.sent, folder],
+            params![id, inbox, trash, origin.draft, origin.sent, folder, origin.role],
         ).map_err(|e| e.to_string())?;
         conn.execute("DELETE FROM message_spam_undo WHERE message_id=?1", [&id])
             .map_err(|e| e.to_string())?;

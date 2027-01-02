@@ -78,19 +78,21 @@ fn matches_upload(job: &DraftJob, raw: &[u8]) -> bool {
 
 /// Brings the drafts of this computer to the server and removes the versions they replace.
 /// Fails only when the server cannot be reached at all: a draft that cannot go up waits for
-/// its next turn and never keeps new mail away.
+/// its next turn and never keeps new mail away. Returns whether uploads could have
+/// queued a move using a newly assigned server ID.
 pub(super) async fn drain(
     db: &Database,
     account: &Account,
     secret: &crate::credentials::AccountSecret,
     session: &mut Option<imap::ImapSession>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if account.provider == ProviderKind::Demo || account.server_config.pop3.is_some() {
-        return Ok(());
+        return Ok(false);
     }
     let ids = db.draft_upload_ids(&account.id)?;
-    if ids.is_empty() && db.draft_cleanup(&account.id)?.is_empty() {
-        return Ok(());
+    let uploading = !ids.is_empty();
+    if !uploading && db.draft_cleanup(&account.id)?.is_empty() {
+        return Ok(false);
     }
     let api = match (&account.provider, &account.auth_method) {
         (ProviderKind::Gmail, AuthMethod::Oauth) => Some(gmail::GMAIL_BASE),
@@ -129,9 +131,10 @@ pub(super) async fn drain(
             // A timeout or interrupted literal leaves the IMAP command stream ambiguous.
             session.take();
             tracing::warn!("草稿同步中断: {error}");
+            return Ok(false);
         }
     }
-    Ok(())
+    Ok(uploading)
 }
 
 #[cfg(test)]

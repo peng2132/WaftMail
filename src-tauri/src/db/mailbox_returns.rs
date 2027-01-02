@@ -136,13 +136,14 @@ pub(super) fn capture_filing(
     let targets = serde_json::to_string(payload).map_err(|e| e.to_string())?;
     let sql = format!(
         "WITH selected AS (
-            SELECT r.key,m.id,m.account_id,m.rfc_message_id,m.remote_uid,m.folder_id,m.uid_validity FROM json_each(?2,'$.remote_uids') r
+            SELECT r.key,m.id,m.account_id,m.rfc_message_id,m.remote_uid,m.folder_id,m.uid_validity,
+                   CASE WHEN m.is_draft THEN m.filed_draft END AS filed FROM json_each(?2,'$.remote_uids') r
             JOIN folders f ON f.remote_name=json_extract(r.value,'$[0]')
             JOIN json_each(?2,'$.uid_validities') v ON v.key=f.remote_name
             JOIN messages m ON m.folder_id=f.id AND m.uid_validity=v.value AND m.remote_uid=json_extract(r.value,'$[1]')
             WHERE m.thread_id=?1
          ), history AS (
-            SELECT m.key,
+            SELECT m.key,m.filed,
              (SELECT json_group_array(json_object('thread',o.thread_id,'folder',o.folder_id,'uid',o.remote_uid,
                         'epoch',o.uid_validity,'at',o.archived_at,'target',o.target_folder_id,
                         'version',o.target_epoch,'copy',o.target_uid,'floor',o.min_uid)) FROM archive_origins o
@@ -153,8 +154,8 @@ pub(super) fn capture_filing(
                         'version',h.target_epoch,'copy',h.target_uid,'floor',h.min_uid) ORDER BY h.seq)
               FROM mailbox_returns h WHERE {history}) AS steps
             FROM selected m
-         ) SELECT json_group_object(key,json_object('origins',json(origins),'steps',json(steps)))
-           FROM history WHERE origins<>'[]' OR steps<>'[]'",
+         ) SELECT json_group_object(key,json_object('origins',json(origins),'steps',json(steps),'filed',filed))
+           FROM history WHERE origins<>'[]' OR steps<>'[]' OR filed IS NOT NULL",
         scope = super::ARCHIVE_ORIGIN_SCOPE, history = match_sql(),
     );
     let json: String = conn.prepare_cached(&sql)
@@ -198,6 +199,9 @@ pub(super) fn pass_rollback(conn: &Connection, op: &str) -> Result<(), String> {
 }
 
 pub(super) fn restore_filing(conn: &Connection, message: &str, history: &str) -> Result<(), String> {
+    conn.execute("UPDATE messages SET filed_draft=json_extract(?2,'$.filed')
+                  WHERE id=?1 AND json_extract(?2,'$.filed') IS NOT NULL", params![message, history])
+        .map_err(|e| e.to_string())?;
     conn.execute(
         "INSERT OR IGNORE INTO archive_origins(thread_id,folder_id,remote_uid,uid_validity,account_id,rfc_message_id,archived_at,
              target_folder_id,target_epoch,target_uid,min_uid)
@@ -347,8 +351,9 @@ pub(super) fn unarchive_without_origin(
         let folder = folder_for_role(conn, account, &role)?.ok_or("找不到目标文件夹")?;
         report.record(&role, Some(&folder), true);
         for id in &ids {
-            conn.execute("UPDATE messages SET in_inbox=?2,folder_id=CASE WHEN remote_uid IS NULL THEN ?3 ELSE folder_id END WHERE id=?1",
-                params![id, role == "inbox", folder]).map_err(|e| e.to_string())?;
+            conn.execute("UPDATE messages SET in_inbox=?2,folder_id=CASE WHEN remote_uid IS NULL THEN ?3 ELSE folder_id END,
+                filed_draft=filed_draft AND ?4<>'drafts' WHERE id=?1",
+                params![id, role == "inbox", folder, role]).map_err(|e| e.to_string())?;
         }
         if !local_only {
             let mut away = Vec::new();

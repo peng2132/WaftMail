@@ -416,7 +416,13 @@ impl Core {
     /// Move locally and keep the server operation cancellable during the undo toast.
     pub fn move_with_undo(&self, ids: &[String], change: ThreadChange, spam: bool) -> Result<String> {
         let app = self.host().clone();
-        Ok(crate::commands::move_with_undo(app.clone(), app.state::<crate::commands::AppState>(), change.request(ids), spam)?)
+        Ok(crate::commands::move_with_undo(app.clone(), app.state::<crate::commands::AppState>(), change.request(ids), spam, None)?)
+    }
+
+    /// File the drafts of the selected conversations, leaving the mail they answer in place.
+    pub fn move_drafts_with_undo(&self, ids: &[String], change: ThreadChange) -> Result<String> {
+        let app = self.host().clone();
+        Ok(crate::commands::move_with_undo(app.clone(), app.state::<crate::commands::AppState>(), change.request(ids), false, Some(true))?)
     }
 
     pub fn undo_moves(&self, tokens: Vec<String>) -> Result<bool> {

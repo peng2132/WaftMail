@@ -480,10 +480,10 @@ impl Core {
         let ready = if items.iter().all(|item| item.local) { Ok(()) } else { self.mail_ready() };
         when_ready(ready, move || async move {
             let _activity = crate::desktop_update::begin_activity()?;
-            for item in items {
+            for mut item in items {
                 let _lock = crate::mail::sync::account_lock(&item.account).await;
                 if !item.local {
-                    db.check_trash_item(&item)?;
+                    item = crate::mail::sync::prepare_purge_locked(&app, &db, &item).await?;
                     tokio::time::timeout(std::time::Duration::from_secs(90), crate::mail::folders::purge_remote(&db, &item))
                         .await.map_err(|_| "邮件内容已更新，请刷新后重试")??;
                 }

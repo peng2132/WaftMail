@@ -33,6 +33,12 @@ export function inSent(t: ThreadSummary) {
   return t.isSent && !t.inInbox && !t.isTrash && !t.isSpam && !t.isArchived;
 }
 
+/** A reply in Drafts can move to the folder that already contains the original mail. */
+export function moveSources(threads: ThreadSummary[], role: string) {
+  if (role !== "drafts") return threads;
+  return threads.map((t) => ({ ...t, inInbox: false, isArchived: false, folderId: "" }));
+}
+
 export type MoveDestination =
   | { kind: "inbox" }
   | { kind: "archive" }
