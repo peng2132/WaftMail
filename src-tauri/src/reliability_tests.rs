@@ -327,6 +327,36 @@ fn gmail_imap_copies_share_a_display_row_without_losing_folder_uids() {
 }
 
 #[test]
+fn gmail_imap_draft_location_is_independent_of_all_mail_fetch_order() {
+    for all_mail_first in [true, false] {
+        for flagged in [true, false] {
+            let db = Database::open_in_memory().unwrap();
+            let a = account(&db);
+            let drafts = db.upsert_folder(&a, "Drafts", "[Gmail]/Drafts", "drafts", None, 1).unwrap();
+            let archive = db.upsert_folder(&a, "All Mail", "[Gmail]/All Mail", "archive", None, 2).unwrap();
+            let mut draft = source(&a, &drafts, 1, "report");
+            let mut copy = source(&a, &archive, 1, "report");
+            for mail in [&mut draft, &mut copy] {
+                mail.provider_msg_id = Some("gmail-imap:42".into());
+                mail.in_inbox = false;
+            }
+            draft.is_draft = true;
+            copy.is_draft = flagged;
+            let [first, second] = if all_mail_first { [copy, draft] } else { [draft, copy] };
+            let thread = db.upsert_message(first).unwrap();
+            assert_eq!(db.upsert_message(second).unwrap(), thread);
+            let row = db.get_thread_detail(&thread).unwrap().unwrap().summary;
+            assert_eq!(row.folder_id, drafts);
+            assert!(row.is_draft && !row.is_archived);
+            act(&db, &thread, "trash");
+            act(&db, &thread, "restore");
+            assert_eq!(listed(&db, &a, "drafts", None), [thread]);
+            assert!(listed(&db, &a, "archive", None).is_empty());
+        }
+    }
+}
+
+#[test]
 fn automatic_decisions_start_after_initial_sync_and_also_respect_the_enable_time() {
     let dir = scratch();
     let path = dir.join("decisions.sqlite");

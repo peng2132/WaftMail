@@ -5187,7 +5187,7 @@ fn separate_reply_drafts(conn: &Connection, thread: &str) -> Result<(), String> 
     let drafts = reply_drafts_thread(thread);
     let inserted = conn.execute(
         "INSERT INTO threads(id,account_id,last_date,in_inbox,is_draft)
-         SELECT ?2,account_id,last_date,0,1 FROM threads WHERE id=?1 AND is_draft=1
+         SELECT ?2,account_id,last_date,0,1 FROM threads WHERE id=?1 AND is_draft=1 AND message_count>1
            AND EXISTS(SELECT 1 FROM messages WHERE thread_id=?1 AND is_draft=0 AND is_spam=0 AND is_trash=0)
            AND EXISTS(SELECT 1 FROM messages WHERE thread_id=?1 AND is_draft=1 AND is_spam=0 AND is_trash=0)
          ON CONFLICT(id) DO UPDATE SET last_date=excluded.last_date
@@ -6077,9 +6077,24 @@ fn restore_from_trash(
             params![account_id, rfc_message_id, id],
         ).map_err(|e| e.to_string())?;
     }
-    // The Inbox goes first: where the server keeps one message for several copies, the first
-    // move decides where it ends up.
+    // Gmail restores a message only once, even if several UIDs were moved to Trash.
+    // Restore a draft before its All Mail copy, and show Drafts for that single message.
     groups.sort_by_key(|(_, in_inbox, _)| !in_inbox);
+    let mut restoring_draft = false;
+    if groups.len() > 1 && trashed.iter().all(|(_, _, _, _, _, gmail)| *gmail) {
+        let drafts = role_folder("drafts")?;
+        if let Some(index) = groups.iter().position(|(folder, _, _)| folder.is_some() && *folder == drafts) {
+            restoring_draft = conn.query_row(
+                "SELECT count(DISTINCT provider_msg_id)=1 AND count(provider_msg_id)=count(*)
+                 FROM messages WHERE thread_id=?1 AND NOT is_trash",
+                [thread_id], |r| r.get::<_, bool>(0),
+            ).map_err(|e| e.to_string())?;
+            if restoring_draft {
+                groups.swap(0, index);
+                last_folder = drafts;
+            }
+        }
+    }
 
     let mut ops = Vec::new();
     if !local_only {
@@ -6107,10 +6122,11 @@ fn restore_from_trash(
             folder_id = CASE WHEN is_trash=0 AND ?2 IS NOT NULL THEN ?2 ELSE folder_id END,
             snooze_until = COALESCE(?4,snooze_until),
             is_archived = CASE WHEN in_inbox=1 OR is_trash=1 THEN is_archived
+                WHEN ?5 THEN 0
                 WHEN ?3 OR EXISTS(SELECT 1 FROM folders f WHERE f.id=?2 AND f.role='archive') THEN 1
                 ELSE is_archived END
          WHERE id=?1",
-        params![thread_id, last_folder, was_archived, snooze.filter(|until| *until > Utc::now().timestamp_millis())],
+        params![thread_id, last_folder, was_archived, snooze.filter(|until| *until > Utc::now().timestamp_millis()), restoring_draft],
     ).map_err(|e| e.to_string())?;
     Ok(ops)
 }
@@ -7109,6 +7125,21 @@ fn recompute_thread_aggregates(
             None => None,
         }
     };
+    // Gmail can return All Mail before or after Drafts, with or without the Draft flag.
+    // A single logical draft belongs to Drafts even if its All Mail UID was fetched last.
+    let draft_folder = if any_draft && !all_trash && !all_spam && message_count == 1
+        && !gmail_ids.is_empty() && pending_folder.is_none()
+    {
+        conn.query_row(
+            "SELECT f.id FROM messages m JOIN folders f ON f.id=m.folder_id
+             WHERE m.thread_id=?1 AND f.role='drafts' AND m.is_draft AND NOT m.filed_draft
+               AND NOT m.is_trash AND NOT m.is_spam LIMIT 1",
+            [thread_id], |r| r.get::<_, String>(0),
+        ).optional().map_err(|e| e.to_string())?
+    } else {
+        None
+    };
+    let display_folder = pending_folder.or(draft_folder);
     conn.execute(
         r#"
         UPDATE threads SET
@@ -7156,13 +7187,13 @@ fn recompute_thread_aggregates(
             total_trackers,
             latest_otp,
             labels_json,
-            pending_folder.as_ref().unwrap_or(&placed.folder_id),
+            display_folder.as_ref().unwrap_or(&placed.folder_id),
             thread_id,
             last_sent.map(|m| m.id.as_str()),
             last_sent.map(|m| m.date),
             is_answered,
             replied_folder,
-            pending_folder.is_some(),
+            display_folder.is_some(),
         ],
     )
     .map_err(|e| e.to_string())?;
