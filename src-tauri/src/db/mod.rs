@@ -3525,6 +3525,7 @@ impl Database {
             } else {
                 let separate = format!("discarded-reply:{}:{tid}", Uuid::new_v4());
                 move_undo::split_reply_rows(&tx, &tid, &separate, Some(&ids))?;
+                triage::refresh_thread_triage(&tx, &tid)?;
                 separate
             };
             done.ops.extend(mutate_threads_in(&tx, &ThreadMutationRequest {

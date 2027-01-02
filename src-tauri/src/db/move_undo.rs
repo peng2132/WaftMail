@@ -128,11 +128,8 @@ fn move_reply_rows(conn: &Connection, from: &str, to: &str, ids: Option<&str>) -
             SELECT k.id FROM search_keys k JOIN messages m ON m.id=k.message_id WHERE m.thread_id=?2
          ) AND thread_id=?1", params![from, to],
     ).map_err(|e| e.to_string())?;
-    for thread in [from, to] {
-        recompute_thread_aggregates(conn, thread, &[])?;
-        super::triage::refresh_thread_triage(conn, thread)?;
-    }
-    Ok(())
+    recompute_thread_aggregates(conn, from, &[])?;
+    recompute_thread_aggregates(conn, to, &[])
 }
 
 // Drafts lists conversations, but filing one of its rows targets only the drafts in it.
