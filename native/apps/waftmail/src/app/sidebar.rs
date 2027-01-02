@@ -1138,12 +1138,7 @@ impl WaftApp {
     fn drag_hover(&mut self, target: &DropTarget, hovered: bool, cx: &mut Context<Self>) {
         let Some(drag) = self.sidebar.drag.as_ref().filter(|d| d.active) else { return };
         if hovered {
-            let threads: Vec<Target> = drag
-                .ids
-                .iter()
-                .filter_map(|id| self.mailbox.thread(id))
-                .map(Target::from)
-                .collect();
+            let threads = self.move_targets(&drag.ids);
             let next = (!threads.is_empty() && accepts(target, &threads)).then(|| target.clone());
             if self.sidebar.over != next {
                 self.sidebar.over = next;

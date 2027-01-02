@@ -89,7 +89,7 @@ import {
   resolveTranslationTarget,
 } from "@/lib/emailTranslator";
 import { api } from "@/lib/tauri";
-import { moveOptions, recentMoveTargets, recentRank } from "@/lib/moveTargets";
+import { moveOptions, moveSources, recentMoveTargets, recentRank } from "@/lib/moveTargets";
 import { cn } from "@/lib/cn";
 import { TriageTag } from "@/components/TriageTag";
 import { withYearWhenOlder } from "@/lib/listTime";
@@ -1242,7 +1242,7 @@ export const ThreadReader = memo(function ThreadReader({
 
   // Same destinations as the V picker, most recently used first.
   const recentTargets = recentMoveTargets();
-  const moveChoices = moveOptions([summary], folders, activeFolderId, accounts, settings.accountOrganization)
+  const moveChoices = moveOptions(moveSources([summary], activeFolderRole), folders, activeFolderId, accounts, settings.accountOrganization)
     .map((option, index) => ({ option, index, rank: recentRank(option, recentTargets) }))
     .sort((a, b) => a.rank - b.rank || a.index - b.index)
     .map(({ option }) => option);

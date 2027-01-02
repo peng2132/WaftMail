@@ -610,6 +610,7 @@ impl Database {
                 discard_version(&tx, &job.account, &encode(old)?, job.original)?;
             }
         }
+        let mut filing = None;
         if !current || (active && new.is_none()) {
             tx.execute(
                 "DELETE FROM draft_sync_state WHERE account_id=?1 AND kind='upload' AND target=?2",
@@ -624,7 +625,7 @@ impl Database {
         } else {
             if let Some(remote) = new {
                 if active {
-                    bind(&tx, job, remote)?;
+                    filing = bind(&tx, job, remote)?;
                 } else {
                     discard_version(&tx, &job.account, &encode(remote)?, false)?;
                 }
@@ -634,6 +635,9 @@ impl Database {
                 params![job.account, job.id],
             )
             .map_err(|e| e.to_string())?;
+        }
+        if let Some(payload) = filing {
+            return self.commit_draft_move(tx, job, payload);
         }
         tx.commit().map_err(|e| e.to_string())
     }
@@ -726,7 +730,7 @@ impl Database {
     }
 }
 
-fn bind(tx: &Connection, job: &DraftJob, remote: &DraftRemote) -> Result<(), String> {
+fn bind(tx: &Connection, job: &DraftJob, remote: &DraftRemote) -> Result<Option<MutationOpPayload>, String> {
     let mut folder_id = format!("{}:drafts", job.account);
     let mut uid = None;
     let mut epoch = None;
@@ -759,7 +763,35 @@ fn bind(tx: &Connection, job: &DraftJob, remote: &DraftRemote) -> Result<(), Str
         }
         remove_row(tx, &echo)?;
     }
+    // A move made before upload had no UID or provider id to queue. Remember its
+    // destination before pairing the new IMAP UID with its actual Drafts folder.
+    let filing = tx.query_row(
+        "SELECT m.thread_id,m.folder_id,
+                CASE WHEN m.in_inbox THEN 'unarchive' WHEN f.role='archive' THEN 'archive' ELSE 'move' END
+         FROM messages m JOIN folders f ON f.id=m.folder_id
+         WHERE m.account_id=?1 AND m.id=?2 AND m.filed_draft=1 AND m.is_spam=0 AND m.is_trash=0",
+        params![job.account, job.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+    ).optional().map_err(|e| e.to_string())?;
+    if let Some((_, target, _)) = &filing {
+        if uid.is_none() {
+            folder_id.clone_from(target);
+        }
+    }
     tx.execute("UPDATE messages SET folder_id=?3,remote_uid=?4,uid_validity=?5,provider_msg_id=?6,rfc_message_id=?7 WHERE account_id=?1 AND id=?2",
         params![job.account,job.id,folder_id,uid,epoch,provider,format!("<draft-{}@waftmail.local>",job.token)]).map_err(|e|e.to_string())?;
-    Ok(())
+    if let Some((thread_id, target, action)) = filing {
+        if action == "archive" && uid.is_some() {
+            // Unarchive must now return the server copy to the actual Drafts folder.
+            tx.execute("DELETE FROM archive_positions WHERE message_id=?1", [&job.id]).map_err(|e| e.to_string())?;
+            remember_archive_origins(tx, &one_letter(&job.id), Utc::now().timestamp_millis())?;
+        }
+        return Ok(Some(MutationOpPayload {
+            thread_id,
+            message_id: Some(job.id.clone()),
+            target_folder_id: (action == "move").then_some(target),
+            action,
+            ..Default::default()
+        }));
+    }
+    Ok(None)
 }

@@ -5,7 +5,7 @@ import { clearSanitizeCache } from "@/lib/emailSanitizer";
 import { clearDarkHtmlCache } from "@/lib/darkFormatter";
 import { confirmMailAction } from "@/lib/mailConfirmation";
 import { threadsInListOrder } from "@/lib/threadSelection";
-import { destinationName, inSent, rememberMoveTarget, restoreTitle, type MoveDestination, type RestoreReport } from "@/lib/moveTargets";
+import { destinationName, inSent, moveSources, rememberMoveTarget, restoreTitle, type MoveDestination, type RestoreReport } from "@/lib/moveTargets";
 import { jsonEqual } from "@/lib/jsonEqual";
 import { perfMark } from "@/lib/perf";
 import { effectiveTriageFilter } from "@/lib/triage";
@@ -1389,8 +1389,11 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
           discarded = await api.discardDrafts(threadIds);
           return true;
         }
-        if ((!opts?.silent || opts.moveTokens) && ["trash", "archive", "move", "spam"].includes(action)) {
-          const token = await api.moveWithUndo({ threadIds, action, targetFolderId: opts?.targetFolderId ?? null }, origin.activeFolderRole === "spam");
+        const filingDrafts = origin.activeFolderRole === "drafts" && ["archive", "move", "moveToInbox"].includes(action);
+        if (filingDrafts || ((!opts?.silent || opts.moveTokens) && ["trash", "archive", "move", "spam"].includes(action))) {
+          const token = await api.moveWithUndo(
+            { threadIds, action, targetFolderId: opts?.targetFolderId ?? null }, origin.activeFolderRole === "spam", filingDrafts,
+          );
           moveTokens.push(token);
           return true;
         }
@@ -1513,12 +1516,12 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
         ? uiText("将于 {0} 回到收件箱", new Date(opts.snoozeUntil).toLocaleString(getUiLanguage(), { dateStyle: "medium", timeStyle: "short" }))
         : restoreTitle(report, get().folders, get().accounts) ?? uiText(ACTION_LABELS[action] || "操作已完成");
       toast.success(message, {
-        action: undo
+        action: undo || (origin.activeFolderRole === "drafts" && moveTokens.length > 0)
           ? {
               label: uiText("撤销"),
               onClick: () => {
                 if (moveTokens.length) void cancelMoves(moveTokens);
-                else void get().mutateThreads(threadIds, undo, { silent: true });
+                else if (undo) void get().mutateThreads(threadIds, undo, { silent: true });
               },
             }
           : undefined,
@@ -1549,9 +1552,9 @@ export const useWaftmailStore = create<WaftmailState>((set, get) => ({
     const known = new Map(state.threads.map((t) => [t.id, t] as const));
     const open = state.activeDetail?.summary;
     if (open && !known.has(open.id)) known.set(open.id, open);
-    const targets = threadIds
+    const targets = moveSources(threadIds
       .map((id) => known.get(id))
-      .filter((t): t is ThreadSummary => t !== undefined);
+      .filter((t): t is ThreadSummary => t !== undefined), state.activeFolderRole);
     const name = destinationName(destination);
 
     const calls: Array<{ ids: string[]; action: ThreadAction; targetFolderId?: string }> = [];

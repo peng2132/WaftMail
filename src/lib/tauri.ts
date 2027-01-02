@@ -219,8 +219,8 @@ export const api = {
     invoke<RestoreReport>("set_message_spam", { messageId, spam }),
   undoMessageSpam: (messageId: string) =>
     invoke<RestoreReport | null>("undo_message_spam", { messageId }),
-  moveWithUndo: (req: { threadIds: string[]; action: ThreadAction; targetFolderId?: string | null }, spamScope: boolean) =>
-    invoke<string>("move_with_undo", { req, spamScope }),
+  moveWithUndo: (req: { threadIds: string[]; action: ThreadAction; targetFolderId?: string | null }, spamScope: boolean, draftScope = false) =>
+    invoke<string>("move_with_undo", { req, spamScope, draftScope }),
   undoMoves: (tokens: string[]) => invoke<boolean>("undo_moves", { tokens }),
   mutateThreads: (req: {
     threadIds: string[];

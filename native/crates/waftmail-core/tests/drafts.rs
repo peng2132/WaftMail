@@ -85,9 +85,7 @@ fn drafts_save_reopen_and_discard_as_the_app_does() {
     assert!(futures::executor::block_on(core.purge_trash(stale)).is_err());
     assert_eq!(drafts(&core).len(), before.len() + 1);
 
-    // A reply draft in a conversation with other mail: discarding deletes the draft alone and
-    // returns its request; saving that again is the undo. Neither queues anything for the
-    // mail server (the Trash move above does, as in the app; nothing here sends it).
+    // Discard a reply on its own and restore it without moving the received mail.
     let ops_before = core.count_pending_ops(None).unwrap();
     let inbox = core.list_threads(&ThreadQuery::role("inbox")).unwrap();
     let answered = inbox[0].id.clone();
@@ -110,10 +108,13 @@ fn drafts_save_reopen_and_discard_as_the_app_does() {
     let with_draft = core.get_thread_detail(&answered, false).unwrap().unwrap();
     assert_eq!(with_draft.messages.len(), count + 1, "the draft joins the conversation it answers");
     let discarded = core.discard_drafts(&[], Some(&reply_id)).unwrap();
-    assert_eq!(discarded.requests.len(), 1);
-    assert!(discarded.trashed_threads.is_empty());
+    assert_eq!(discarded.trashed_threads.len(), 1);
+    let trash = core.get_thread_detail(&discarded.trashed_threads[0], false).unwrap().unwrap();
+    assert!(trash.summary.is_trash);
+    assert_eq!(trash.messages.len(), 1);
+    assert_eq!(trash.messages[0].id, reply_id);
     assert_eq!(core.get_thread_detail(&answered, false).unwrap().unwrap().messages.len(), count);
-    core.save_draft(discarded.requests[0].clone()).unwrap();
+    core.mutate_threads(&discarded.trashed_threads, ThreadChange::Restore, false).unwrap();
     assert_eq!(core.get_thread_detail(&answered, false).unwrap().unwrap().messages.len(), count + 1);
 
     assert_eq!(core.count_pending_ops(None).unwrap(), ops_before);
@@ -127,6 +128,27 @@ fn drafts_save_reopen_and_discard_as_the_app_does() {
     assert!(core.get_thread_detail(&thread, false).unwrap().is_none());
     assert!(core.trash_items(&[answered.clone()], None).is_err());
     assert_eq!(core.get_thread_detail(&answered, false).unwrap().unwrap().messages.len(), count + 1);
+
+    // The IMAP original is already in Inbox. Moving its reply there from Drafts is still a real move.
+    let source = inbox.iter().find(|t| t.account_id == "acct-work" && !t.is_draft).unwrap();
+    let mail = core.get_thread_detail(&source.id, false).unwrap().unwrap();
+    let reply_id = core.save_draft(ComposeRequest {
+        account_id: source.account_id.clone(),
+        thread_id: Some(source.id.clone()),
+        subject: "File this reply".into(),
+        in_reply_to: Some(mail.messages.last().unwrap().rfc_message_id.clone()),
+        draft_id: None,
+        attachments: vec![],
+        ..req.clone()
+    }).unwrap();
+    let token = core.move_drafts_with_undo(std::slice::from_ref(&source.id), ThreadChange::MoveToInbox).unwrap();
+    assert!(!drafts(&core).contains(&source.id));
+    let refreshed = core.list_threads(&ThreadQuery::role("inbox")).unwrap();
+    assert!(refreshed.iter().any(|t| t.id == source.id && t.message_count == source.message_count));
+    let moved = refreshed.iter().find(|t| t.subject == "File this reply").unwrap();
+    assert_eq!(core.get_thread_detail(&moved.id, false).unwrap().unwrap().messages[0].id, reply_id);
+    assert!(core.undo_moves(vec![token]).unwrap());
+    assert!(drafts(&core).contains(&source.id));
 
     // Address suggestions come from the seeded correspondents.
     let some = core.suggest_contacts("example").unwrap();
